@@ -4,7 +4,8 @@
 """The embedder of `Wiki.search` and `ask`, built from the settings: texts in, one vector each out.
 
 Two protocols: an OpenAI-compatible `POST {base_url}/embeddings` (OpenAI, a gateway, vLLM, LM Studio, llama.cpp) and
-Ollama's `POST {base_url}/api/embed`. The texts go in batches of `BATCH`.
+Ollama's `POST {base_url}/api/embed`. The texts go in batches of `BATCH` texts and `BATCH_CHARS` characters at most;
+a provider that refuses a batch (400, 404 or 413) gets it again in halves, and the smaller size is kept for the next ones.
 """
 
 from __future__ import annotations
@@ -24,6 +25,12 @@ from llmw2.models.client import HttpModel
 from llmw2.models.usage import UsageTracker
 
 BATCH = 16  # texts per request
+BATCH_CHARS = 24_000  # characters per request, but not on Ollama: a request of texts that together run past the window of common models
+# (8,192 tokens, about 4 characters a token) is refused by some providers
+_TOO_BIG = (
+    "too large", "too long", "too big", "too many", "exceed", "maximum", "context", "token", "size", "limit", "length",
+    "no endpoints",
+)
 
 
 class HttpEmbedder(HttpModel):
@@ -34,12 +41,44 @@ class HttpEmbedder(HttpModel):
     def __init__(self, cfg: EmbedderConfig, usage: UsageTracker, *, client: httpx.Client | None = None) -> None:
         super().__init__(cfg.base_url, cfg.model, usage, api_key=cfg.api_key, timeout=cfg.timeout, client=client)
         self.provider = cfg.provider
+        self._size = BATCH  # texts per request, lowered when a call got through only with smaller requests
 
     def __call__(self, texts: list[str]) -> list[list[float]]:
-        out: list[list[float]] = []
-        for i in range(0, len(texts), BATCH):
-            out += self._batch(texts[i : i + BATCH])
+        limit = [self._size]  # this call's size: kept for the next calls only if the call succeeds
+        out = self._run(texts, limit)
+        self._size = min(self._size, limit[0])
         return out
+
+    def _run(self, texts: list[str], limit: list[int]) -> list[list[float]]:
+        """The vectors of `texts`, in requests of at most `limit[0]` texts (and `BATCH_CHARS` characters, but on Ollama)."""
+        out: list[list[float]] = []
+        i = 0
+        while i < len(texts):
+            n, chars = 0, 0
+            while i + n < len(texts) and n < limit[0] and (self.provider == "ollama" or n == 0 or chars + len(texts[i + n]) <= BATCH_CHARS):
+                chars += len(texts[i + n])
+                n += 1
+            out += self._send(texts[i : i + n], limit)
+            i += n
+        return out
+
+    def _send(self, texts: list[str], limit: list[int]) -> list[list[float]]:
+        """One request. Refused as too big (413, or a 400 or 404 that speaks of size), it goes again in two halves, the rest
+        in requests of the size that worked. Ollama truncates, so a refusal there is something else: it is raised as it is."""
+        try:
+            return self._batch(texts)
+        except ModelError as e:
+            text = str(e).lower()
+            if self.provider == "ollama" or not (e.status == 413 or (e.status in (400, 404) and any(w in text for w in _TOO_BIG))):
+                raise
+            if len(texts) == 1:
+                raise ModelError(
+                    f"embedder {self.provider} refused a single text of {len(texts[0])} characters: {e}", status=e.status
+                ) from e
+            half = len(texts) // 2
+            first = self._send(texts[:half], limit)
+            limit[0] = min(limit[0], half)
+            return first + self._run(texts[half:], limit)
 
     def _batch(self, texts: list[str]) -> list[list[float]]:
         if self.provider == "ollama":  # truncate: a text longer than the model's window is cut, not refused

@@ -242,15 +242,27 @@ class Librarian:
             root = self.store.load()
             if self.on_tree is not None:
                 self.on_tree(root)
-            route, pool, theirs, match = self._route_and_match(root, cand, read, planned)
+            route, pool, theirs, match, same = self._route_and_match(root, cand, read, planned)
             created: list[str] = []
-            merging = match is not None and check_consolidate(steps.consolidate(ctx, match, cand))
+            draft: NoteDraft | None = None
+            if same and match is not None:  # the note citing the origin: revised, or merged if consolidate agrees
+                draft = revisions.revise(ctx, match, read) if self.cfg.revisions == "replace" else None
+                merging = draft is not None or check_consolidate(steps.consolidate(ctx, match, cand))
+                if merging:
+                    ctx.decide("route", "code", f"/{match.folder.rel}" if match.folder else "/")
+                    ctx.decide("match", "code", f"{match.rel}, the note that cites the origin")
+                else:  # refused twice: the usual way, with no second question about that note
+                    route, pool, theirs, match, _ = self._route_and_match(root, cand, read, planned, refused=match)
+                    same = False
+            if not same:
+                merging = match is not None and check_consolidate(steps.consolidate(ctx, match, cand))
             if merging:
                 ctx.relate_ahead = None  # the merged note reads otherwise: its relate asks its own questions
             revised, archived = False, ""
             deviated: dict[str, float] | None = None
             if match is not None and merging:
-                draft = revisions.revise(ctx, match, read) if self.cfg.revisions == "replace" else None
+                if not same:
+                    draft = revisions.revise(ctx, match, read) if self.cfg.revisions == "replace" else None
                 if draft is not None:
                     self.store.check_unchanged(match)  # the revision was made from the note as read: not over a hand edit
                     archived = self.store.archive_note(match)
@@ -378,11 +390,18 @@ class Librarian:
         )
 
     def _route_and_match(
-        self, root: Folder, cand: Candidate, read: Source, planned: str | None
-    ) -> tuple[Route, list[Note], dict[str, Any], Note | None]:
+        self, root: Folder, cand: Candidate, read: Source, planned: str | None, refused: Note | None = None
+    ) -> tuple[Route, list[Note], dict[str, Any], Note | None, bool]:
         """The first steps of `file`, which read the tree and write nothing: the route, the notes the match looks at, the document's
-        fields, the note it matches (None: a new note)."""
+        fields, the note it matches (None: a new note), and whether that note is the one that cites the document's origin: then it is
+        revised, or merged if `file` asks consolidate and it agrees, whatever the folder the route would give.
+        `refused`: the note of the origin that the revision and consolidate both turned down; it is not looked for again, and the match
+        does not see it."""
         steps, ctx = self.steps, self.ctx
+        if refused is None and (known := self._of_origin(root, read)) is not None:  # `file` records the decisions, once it is taken
+            ctx.home = known.folder.rel if known.folder else ""
+            route = Route(known.folder or root, False, [known.folder or root])
+            return route, [known], {**read.fields, **cand.fields}, known, True
         placed = root.find(planned.strip("/")) if planned else None
         if placed is not None:
             ctx.decide("route", "code", placed.label)
@@ -394,13 +413,28 @@ class Librarian:
                 route = steps_crow.cap_roots(ctx, root, cand, route)
         ctx.home = route.folder.rel
         pool = unique_objects(n for f in [*route.candidates, route.folder] for n in f.notes)
-        pool = [n for n in pool if n.folder is None or n.folder.is_routable]  # nothing is merged into a closed folder
+        pool = [n for n in pool if n is not refused and (n.folder is None or n.folder.is_routable)]  # nor into a closed folder
         theirs = {**read.fields, **cand.fields}  # the document's fields: its own, and what the summary made of them
         mergeable = [n for n in pool if not fields_conflict(n.frontmatter.get("fields"), theirs)]
         if len(mergeable) < len(pool):  # a note whose fields differ from the document's on a shared key is not merged into
             ctx.decide("match", "code", f"{len(pool) - len(mergeable)} excluded by fields")
         ctx.relate_ahead = self._relate_ahead(root, route, pool, cand)
-        return route, pool, theirs, check_match(steps.match(ctx, mergeable, cand), mergeable)
+        return route, pool, theirs, check_match(steps.match(ctx, mergeable, cand), mergeable), False
+
+    def _of_origin(self, root: Folder, read: Source) -> Note | None:
+        """The note that already cites the document's origin key, in whatever folder it is: a new version of a document belongs to the
+        note the earlier one made, and the route, which reads only the new text, may well choose another folder. The note that cites
+        the latest copy; None for a document with no origin, one no note cites, a note that is not in the tree or is in a closed folder,
+        or one whose `fields` conflict with the document's own (`Source.fields`, not what the summary made of them)."""
+        record = self.store.find_origin(read.origin.key) if read.origin is not None else None
+        if record is None or not record.notes:
+            return None
+        folder, _, name = record.notes[-1].lstrip("/").rpartition("/")  # the note that cites the newest copy
+        where = root.find(folder)
+        note = where.note(name.removesuffix(".md")) if where is not None else None
+        if note is None or where is None or not where.is_routable or fields_conflict(note.frontmatter.get("fields"), read.fields):
+            return None
+        return note
 
     def _relate_ahead(self, root: Folder, route: Route, pool: list[Note], cand: Candidate) -> steps_crow.RelateAhead | None:
         """The notes `file` gives `relate` for the note the document becomes if nothing is merged, found as `file` finds them
@@ -439,8 +473,8 @@ class Librarian:
         ctx = self.ctx
         ctx.source, ctx.candidate, ctx.decisions = read, cand, list(prepared.decisions)
         ctx.flat_answers = {}  # once per document here too: the section then asks, and takes, the same requests
-        _, _, _, match = self._route_and_match(root, cand, read, None)
-        if match is not None:
+        _, _, _, match, same = self._route_and_match(root, cand, read, None)
+        if match is not None and not same:
             check_consolidate(self.steps.consolidate(ctx, match, cand))
 
     def raw_title(self, source: Source, cand: Candidate) -> str:

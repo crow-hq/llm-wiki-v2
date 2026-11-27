@@ -115,6 +115,7 @@ class LLM(HttpModel):
         self.seed = cfg.seed
         self.pin = cfg.pin_provider if cfg.provider == "openrouter" else []
         self._openrouter = cfg.provider == "openrouter"
+        self._require = True  # a pinned provider is asked to take every parameter, until OpenRouter finds no endpoint that does
         self._json_mode = True  # retries ask for response_format json_object, until the provider refuses it
         # Ollama holds a retry to the reply's schema (constrained decoding)
         self._schema_retry = cfg.provider == "ollama"
@@ -148,6 +149,7 @@ class LLM(HttpModel):
         reasoning_resent = False  # each request resends at most once for reasoning
         while True:
             built_switched = self._least_applied  # whether this request's body carries the least-reasoning fields
+            built_required = self._require  # whether this request's body carries require_parameters
             try:
                 data = self._post("/chat/completions", self._body(messages, json_mode, max_tokens, seed))
                 break
@@ -158,6 +160,16 @@ class LLM(HttpModel):
                 elif max_tokens is not None and self._cap and e.status in (400, 404) and any(w in text for w in _CAP_REFUSED):
                     log.info("%s refuses the output cap: sending requests without it from now on", self.model)
                     self._cap = False
+                elif e.status == 404 and self.pin and not json_mode and "no endpoints" in text:  # with json_mode, `_retry` decides first
+                    if not built_required:
+                        self._require = True  # the pin is not what failed: later calls ask for it again
+                        raise ModelError(
+                            f"llm {op or 'chat'}: OpenRouter has no endpoint of {self.pin} for {self.model} with these parameters, "
+                            f"even without require_parameters: check pin_provider (OKF_LLM_PIN_PROVIDER) and the model: {e}",
+                            status=e.status,
+                        ) from e
+                    log.info("%s: no endpoint of %s takes every parameter: sending without require_parameters", self.model, self.pin)
+                    self._require = False
                 elif e.status == 500 and _LOOPED in text:
                     raise ReplyInvalid(f"llm {op or 'chat'}: the server stopped a reply repeating itself: {e}", status=e.status) from e
                 else:
@@ -215,7 +227,8 @@ class LLM(HttpModel):
         max_tokens: int | None = None,
         seed: int | None = None,
     ) -> dict[str, Any]:
-        pin = {"provider": {"order": self.pin, "allow_fallbacks": False, "require_parameters": True}} if self.pin else {}
+        required = {"require_parameters": True} if self._require else {}
+        pin = {"provider": {"order": self.pin, "allow_fallbacks": False, **required}} if self.pin else {}
         seeded = {"seed": seed} if seed is not None else {}
         body = {**pin, **seeded, **self.extra_body, "model": self.model, "messages": messages, "temperature": self.temperature}
         if json_mode:
@@ -224,7 +237,7 @@ class LLM(HttpModel):
                 if isinstance(json_mode, dict)
                 else {"type": "json_object"}
             )
-            if self._openrouter:
+            if self._openrouter and (self._require or not self.pin):
                 body["provider"] = {**body.get("provider", {}), "require_parameters": True}
         if max_tokens is not None and self._cap and not {"max_tokens", "max_completion_tokens"} & body.keys():  # the caller's cap wins
             body[self._cap_field] = max_tokens + (REASONING_ROOM if self._thinks else 0)

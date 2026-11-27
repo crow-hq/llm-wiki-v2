@@ -56,6 +56,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A new version of a document already ingested (an ingest with the same origin key) goes to the note that cites the earlier one, in
+  whatever folder, before the route: the note is revised (`revisions = "replace"`); if the revision refuses (another title, a note
+  of several sources, a changed subject), `consolidate` decides on that note, and on a refusal the document goes the usual way, route
+  and match included, without that note (it is not asked twice). Before, the route read only the new text and could choose another folder, where the match saw only that
+  folder's notes: a second note was made and the first kept its superseded values. Taken is the note that cites the newest copy: if
+  it is in a closed folder, or its `fields` conflict with the `fields` the caller gave (not those a step added), the document goes
+  the usual way. A document with another origin key (a copy of the same text, or another sheet of a spreadsheet) or with no origin
+  is filed as before.
+- With `pin_provider` (`OKF_LLM_PIN_PROVIDER`) on OpenRouter, a request that OpenRouter answers with 404 "No endpoints found that can
+  handle the requested parameters" (the pinned provider does not take every parameter of the body, the switched-off reasoning
+  for one) is sent again once without `require_parameters`, and the client sends the next ones without it. Before, every call
+  failed and nothing was filed. When the pinned provider still has no endpoint, the error says so and names `pin_provider`.
+- The embedder (`HttpEmbedder`), with every provider but Ollama, closes a request at 24,000 characters as well as at 16 texts:
+  sixteen long notes in one request were refused by some providers (404 or 400), and nothing was indexed by meaning. Notes that
+  together run past that take more requests than before, the vectors are the same. A request refused with 413, or with a 400 or
+  404 that speaks of size, context or "no endpoints", goes again in two halves and the rest in requests of the half; the client
+  keeps the smaller size once the call succeeds. A single text that is refused raises an error that says so. Ollama is unchanged
+  (it truncates, and a refusal there is raised as it is).
 - Threads that make the first `remember`, `status` or `drain` of a new `Wiki` at the same time take one reference to the journal
   of the folder, not one each. Before, `close` gave back only one: the journal stayed open in the process, and a new `Wiki` on the
   same folder got it back, so after a restore of the folder in the same process a `remember` returned its receipt and the memory

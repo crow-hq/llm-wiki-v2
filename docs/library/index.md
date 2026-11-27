@@ -143,7 +143,7 @@ steps as `ctx.source.fields` and is written to the note as `fields:` in its fron
 ([steps.md](steps.md#fields)). You choose the keys and the values (`{"team": "ops"}`, `{"project": "x"}`).
 
 A document is never merged into a note when their `fields` have a key in common with different values: it is filed as a
-new note, or merged into another note that agrees. The rule holds for any key and needs no setting. A note without `fields`
+new note, or merged into another note that agrees. The rule holds for any key and needs no setting; for a new version of a document (the same origin key) only the `fields` you gave count, and on a conflict the document goes the usual way. A note without `fields`
 never conflicts, and neither do `fields` with different keys. `where` in `ask` is a filter on what is read, not an access
 control: the page, the See-also links and `index.md` show every note.
 

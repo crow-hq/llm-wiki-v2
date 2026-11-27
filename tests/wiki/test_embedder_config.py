@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from llmw2 import Wiki, WikiConfig
 from llmw2.config import EmbedderConfig
 from llmw2.errors import ModelError
-from llmw2.models.embedder import BATCH, HttpEmbedder
+from llmw2.models.embedder import BATCH, BATCH_CHARS, HttpEmbedder
 from llmw2.models.usage import UsageTracker
 from tests.wiki.fakes import FakeLLM
 
@@ -80,6 +80,116 @@ def test_texts_go_in_batches_of_sixteen(provider: str) -> None:
 
     assert [len(json.loads(r.content)["input"]) for r in seen] == [16, 16, 3]
     assert vectors == [vector_of(t) for t in texts]
+
+
+def refuse_over(texts_max: int, chars_max: int = 10**9, status: int = 404) -> Callable[[httpx.Request], httpx.Response]:
+    def reply(request: httpx.Request) -> httpx.Response:
+        texts = json.loads(request.content)["input"]
+        if len(texts) > texts_max or sum(map(len, texts)) > chars_max:
+            return httpx.Response(status, text="No endpoints found that can handle the requested parameters")
+        return openai_reply(request)
+
+    return reply
+
+
+def test_a_batch_that_is_refused_goes_again_in_halves_and_the_size_is_kept() -> None:
+    cfg = EmbedderConfig(provider="openai", model="m", base_url="http://emb.test")
+    client, seen = serve(refuse_over(4, status=413))
+    embed = HttpEmbedder(cfg, UsageTracker(), client=client)
+    texts = [f"t{n}" for n in range(BATCH)]
+
+    vectors = embed(texts)
+
+    assert vectors == [vector_of(t) for t in texts]  # in the order of the texts
+    assert [len(json.loads(r.content)["input"]) for r in seen] == [16, 8, 4, 4, 4, 4]
+    seen.clear()
+    embed(texts)
+    assert [len(json.loads(r.content)["input"]) for r in seen] == [4, 4, 4, 4]  # the size that worked is remembered
+
+
+@pytest.mark.parametrize("status", [400, 404, 413])
+def test_a_refused_single_text_is_an_explicit_error(status: int) -> None:
+    cfg = EmbedderConfig(provider="openai", model="m", base_url="http://emb.test")
+    client, _ = serve(refuse_over(0, status=status))
+
+    with pytest.raises(ModelError, match="refused a single text of 3 characters"):
+        HttpEmbedder(cfg, UsageTracker(), client=client)(["abc"])
+
+
+def test_other_errors_are_not_halved() -> None:
+    cfg = EmbedderConfig(provider="openai", model="m", base_url="http://emb.test")
+    client, seen = serve(lambda r: httpx.Response(401, text="bad key"))
+
+    with pytest.raises(ModelError, match="401"):
+        HttpEmbedder(cfg, UsageTracker(), client=client)(["a", "b"])
+
+    assert len(seen) == 1
+
+
+def test_a_batch_closes_at_the_character_budget_and_keeps_the_order() -> None:
+    cfg = EmbedderConfig(provider="openai", model="m", base_url="http://emb.test")
+    client, seen = serve(refuse_over(BATCH, BATCH_CHARS))
+    texts = ["a" * 9_000, "b" * 9_000, "c" * 9_000, "d" * 100, "e" * 20_000, "f"]
+
+    vectors = HttpEmbedder(cfg, UsageTracker(), client=client)(texts)
+
+    assert vectors == [vector_of(t) for t in texts]
+    assert [len(json.loads(r.content)["input"]) for r in seen] == [2, 2, 2]  # 9k+9k, 9k+100, 20k+1: a text is never split
+    assert all(sum(map(len, json.loads(r.content)["input"])) <= BATCH_CHARS for r in seen)
+
+
+def test_an_odd_number_of_texts_is_halved_and_the_rest_is_cut_at_the_half() -> None:
+    cfg = EmbedderConfig(provider="openai", model="m", base_url="http://emb.test")
+    client, seen = serve(refuse_over(2))
+    texts = [f"t{n}" for n in range(5)]
+
+    vectors = HttpEmbedder(cfg, UsageTracker(), client=client)(texts)
+
+    assert vectors == [vector_of(t) for t in texts]
+    assert [len(json.loads(r.content)["input"]) for r in seen] == [5, 2, 2, 1]
+
+
+def test_the_size_does_not_drop_when_halving_does_not_help() -> None:
+    cfg = EmbedderConfig(provider="openai", model="m", base_url="http://emb.test")
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        if any(t == "huge" for t in json.loads(request.content)["input"]):
+            return httpx.Response(413, text="payload too large")
+        return openai_reply(request)
+
+    client, seen = serve(reply)
+    embed = HttpEmbedder(cfg, UsageTracker(), client=client)
+
+    with pytest.raises(ModelError, match="refused a single text of 4 characters"):
+        embed(["a", "b", "c", "d", "e", "f", "g", "huge"])
+    seen.clear()
+    embed([f"t{n}" for n in range(BATCH)])
+
+    assert [len(json.loads(r.content)["input"]) for r in seen] == [16]
+
+
+@pytest.mark.parametrize(
+    ("provider", "status", "body"),
+    [("ollama", 404, 'model "m" not found, try pulling it first'), ("openai", 404, "model not found"), ("openai", 400, "invalid model")],
+)
+def test_a_refusal_that_is_not_about_size_is_not_halved(provider: str, status: int, body: str) -> None:
+    cfg = EmbedderConfig(provider=provider, model="m", base_url="http://emb.test")  # type: ignore[arg-type]
+    client, seen = serve(lambda r: httpx.Response(status, text=body))
+
+    with pytest.raises(ModelError, match=str(status)) as caught:
+        HttpEmbedder(cfg, UsageTracker(), client=client)(["a", "b", "c", "d"])
+
+    assert len(seen) == 1 and "single text" not in str(caught.value)
+
+
+def test_ollama_has_no_character_budget() -> None:
+    cfg = EmbedderConfig(provider="ollama", model="m", base_url="http://emb.test")
+    client, seen = serve(ollama_reply)
+    texts = ["x" * 3_400 for _ in range(BATCH)]
+
+    HttpEmbedder(cfg, UsageTracker(), client=client)(texts)
+
+    assert [len(json.loads(r.content)["input"]) for r in seen] == [16]
 
 
 def test_a_wrong_number_of_vectors_is_a_model_error() -> None:

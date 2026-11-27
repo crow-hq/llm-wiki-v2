@@ -41,6 +41,9 @@ def script(llm: FakeLLM, title: str = "Revenue recognition") -> None:
     llm.add("librarian/summarize", {"title": title, "summary": f"About {title}.", "body": "Body."})
     llm.add("librarian/route", {"action": "descend", "subfolder": "finance"}, {"action": "here"})
     llm.add("librarian/find_match", {"match": None}).add("librarian/relate", {"related": []})
+    # a later version of the same origin goes to the note the first made, and is merged there
+    llm.add("librarian/consolidate", {"decision": "modify"})
+    llm.add("librarian/merge", {"title": title, "summary": f"About {title}.", "body": f"Body, as merged for {title}."})
 
 
 def seed(wiki: Wiki) -> Wiki:
@@ -233,7 +236,7 @@ def test_a_removed_item_that_returns_is_filed_again(wiki: Wiki, llm: FakeLLM) ->
 
     report = sync(wiki, Fake(ChangeBatch([upsert("a")], "c3"), files={"a": b"Text a."}))
 
-    assert report.created == 1
+    assert (report.created, report.merged) == (0, 1)  # filed again, in the note the first copy made
 
 
 def test_an_orphan_raw_copy_with_the_incoming_version_does_not_make_sync_skip_the_item(wiki: Wiki, llm: FakeLLM) -> None:

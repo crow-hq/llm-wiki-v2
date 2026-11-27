@@ -222,7 +222,11 @@ and check on held-out questions, and again when the classifier version changes o
   failure or a `ModelError` means the usual merge. If the guard passes, the note is not merged: its body goes to
   `.archive/` (hidden from the tree), the frontmatter gets `previous_version`, and the new body is the summary of the
   source, a "Changes from the previous version" section (each changed value with "previously ...") and a "From the
-  previous version" section with the sentences that still hold (CROW asks `revise/still_holds` for each). The
+  previous version" section with the sentences that still hold (CROW asks `revise/still_holds` for each). A new version of a
+  document the wiki already holds (the same origin key, read from the note's `sources`) does not wait for the match: the
+  note that cites the earlier copy is taken before the route, in whatever folder it is, and the check above is made on it; if it
+  refuses, `consolidate` decides on that note (merge, or the usual route and match). A note in a closed folder, or one whose
+  `fields` conflict with the fields the caller gave, is left to the usual way. The
   researcher, when a selected note has `previous_version` and the question asks about the past (`ask/historical`),
   reads the archived copy after the note, may cite it, and is told to answer with the earlier value
   (`HISTORY_HINT`, added to the question). Whenever the researcher passes two or more notes to the answer, one typed

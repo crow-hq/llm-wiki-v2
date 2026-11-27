@@ -37,6 +37,9 @@ def script(llm: FakeLLM, title: str = "Revenue recognition") -> None:
     llm.add("librarian/summarize", {"title": title, "summary": f"About {title}.", "body": "Body."})
     llm.add("librarian/route", {"action": "descend", "subfolder": "finance"}, {"action": "here"})
     llm.add("librarian/find_match", {"match": None}).add("librarian/relate", {"related": []})
+    # a later version of the same origin goes to the note the first made, and is merged there
+    llm.add("librarian/consolidate", {"decision": "modify"})
+    llm.add("librarian/merge", {"title": title, "summary": f"About {title}.", "body": f"Body, as merged for {title}."})
 
 
 class _Frozen(datetime):
@@ -194,7 +197,7 @@ def test_an_empty_version_does_not_count_as_a_match(wiki: Wiki, llm: FakeLLM) ->
     script(llm, "Second")
     wiki.ingest("One.", origin=Origin("s", "", "i", version=""))
 
-    assert wiki.ingest("Two.", origin=Origin("s", "", "i", version="")).action == "created"
+    assert wiki.ingest("Two.", origin=Origin("s", "", "i", version="")).action == "merged"  # into the note the first made
 
 
 def test_new_text_and_new_version_ingests_again_as_a_second_raw_copy_of_the_key(
