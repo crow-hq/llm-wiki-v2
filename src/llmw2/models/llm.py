@@ -340,29 +340,60 @@ def probe(llm: LLM) -> str:
     return llm.chat([{"role": "user", "content": "Reply with the single word OK."}], op="settings/probe").strip()[:200]
 
 
-def context_warning(cfg: WikiConfig, client: httpx.Client | None = None) -> str | None:
-    """For Ollama: a warning when its context window (`num_ctx`) is smaller than a prompt can be; else None. Never raises."""
+SHOW_TIMEOUT = 3.0  # seconds: a local Ollama answers /api/show in milliseconds, and one that hangs does not hold a wiki as it opens
+
+
+def ollama_num_ctx(cfg: WikiConfig, client: httpx.Client | None = None) -> int | None:
+    """The context window Ollama gives the writer, in tokens (`num_ctx` of its `/api/show`); None for another provider, or when
+    Ollama does not answer or the model sets none. Never raises."""
     if cfg.llm.provider != "ollama":
         return None
     own = client is None
-    http = client or httpx.Client(timeout=10)
+    http = client or httpx.Client(timeout=SHOW_TIMEOUT)
     try:
         url = cfg.llm.base_url.rstrip("/").removesuffix("/v1")
         info = http.post(f"{url}/api/show", json={"model": cfg.llm.model}).raise_for_status().json()
         params = info["parameters"]
         lines = params.splitlines() if isinstance(params, str) else [f"{k} {v}" for k, v in params.items()]
-        num_ctx = next(int(line.split()[1]) for line in lines if line.split()[:1] == ["num_ctx"])
+        return next(int(line.split()[1]) for line in lines if line.split()[:1] == ["num_ctx"])
     except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError, IndexError, StopIteration):
         return None  # no answer, or no num_ctx set: nothing to say
     finally:
         if own:
             http.close()
-    need = cfg.effective_read_chars + 1.2 * cfg.note_ceiling  # a prompt and the note the model writes, in characters
+
+
+def _call_chars(cfg: WikiConfig, read_chars: int) -> float:
+    """Characters one call can take with `read_chars`: a prompt and the note the model writes."""
+    at = cfg.model_copy(update={"llm": cfg.llm.model_copy(update={"read_chars": read_chars})})
+    return at.effective_read_chars + 1.2 * at.note_ceiling
+
+
+def window_read_chars(cfg: WikiConfig, num_ctx: int) -> int:
+    """The largest `read_chars` (from 8,000 up to the provider's default) with which a call fits in a window of `num_ctx` tokens:
+    about 11,200 characters for 4,096 tokens, and the provider's 16,000 from 8,192 on. What a wiki on Ollama takes when
+    `llm.read_chars` is not set and the model's `num_ctx` is known."""
+    lo, hi = 8_000, min(PROVIDERS[cfg.llm.provider].read_chars, max(8_000, int(num_ctx * CHARS_PER_TOKEN)))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if _call_chars(cfg, mid) / CHARS_PER_TOKEN <= num_ctx else (lo, mid - 1)
+    return lo
+
+
+def context_warning(cfg: WikiConfig, client: httpx.Client | None = None) -> str | None:
+    """For Ollama: a warning when its context window (`num_ctx`) is smaller than a prompt can be; else None. Never raises.
+    With `llm.read_chars` not set, the wiki takes it from `num_ctx` (`window_read_chars`), which fits unless the window is
+    smaller than 8,000 characters need."""
+    if (num_ctx := ollama_num_ctx(cfg, client)) is None:
+        return None
+    read_chars = cfg.llm.read_chars if cfg.llm.read_chars is not None else window_read_chars(cfg, num_ctx)
+    need = _call_chars(cfg, read_chars)
     if need / CHARS_PER_TOKEN <= num_ctx:
         return None
     return (
         f"{cfg.llm.model} has a context of {num_ctx} tokens in Ollama, and a call can take about {round(need / CHARS_PER_TOKEN)}: "
-        "Ollama would silently cut the start of long prompts. Raise num_ctx in the model's Modelfile, or lower Characters per call."
+        "Ollama would silently cut the start of long prompts. Raise num_ctx in the model's Modelfile, or lower Characters per call "
+        "(left empty, the wiki takes it from num_ctx)."
     )
 
 

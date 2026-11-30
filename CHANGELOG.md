@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading from 1.x
 
+- With an embedder, `search` and the notes `ask` reads now join the lists by words and by meaning with Reciprocal Rank Fusion (see
+  Changed): the list `search` returns, and so the notes an answer reads, may differ from 1.x's. `OKF_EMBEDDER_FUSION=slots` gives the
+  earlier search back. With no embedder nothing changes. No wiki is rewritten: the notes, the digests and the search index are as they were.
 - Before opening an upgraded wiki to many users, run `llmwiki2 index` (or `Wiki.build_index()`): the search index changed format, so
   without it the first search builds it in the background and, on a large wiki, the searches made meanwhile wait up to 4.75 seconds
   and then answer partial. The step returns, with exit code 0, once the index is whole; from then on no search is partial. The same
@@ -31,12 +34,98 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   call keeps. A reply cut at it is asked once more, shorter; cut again, on Ollama the classifier's best path decides, while
   with any other provider the ingest stops, so leave it unset with a hosted writer. `StepContext.ask_json` takes `max_tokens`,
   the output cap itself, in place of `reply_chars`; giving both raises `ValueError`.
+- `at` in `Wiki.ingest` and `Wiki.ingest_file`, as in `remember`: when the thing the text tells of happened (a datetime with a
+  time zone; `InputError` without, before anything is read), kept in the raw copy as `event_at`; every sheet of a spreadsheet
+  gets it. `remember`, `ingest` and `ingest_file` also keep its day where it happened, in its own time zone, as `event_day` (in
+  the raw copy, and in the journal's entry for `remember`): `event_at` is in UTC, where 00:30 at +01:00 is the day before. A copy
+  saved before has no `event_day`. An `ingest` of an origin already ingested and unchanged
+  does not keep a new `at`. `Wiki.ask(question, at=)` takes when the question is asked (a datetime with a time zone, its day
+  there, or a date): the answer reads the question with a line that says the day; the search reads the question as it is. The HTTP API and the
+  MCP tools do not take `at`.
+- `embedder.query_prefix` and `embedder.document_prefix` (`OKF_EMBEDDER_QUERY_PREFIX`, `OKF_EMBEDDER_DOCUMENT_PREFIX`): the
+  instruction an embedder wants before a query and before the text it indexes, put as is before the texts it embeds, for the
+  embedder of the settings and a callable alike. None by default: the texts embedded and the keys of the vectors are those of
+  before. The library names no model; the providers' guide has a table of the prefixes of common models (bge, bge-m3, Qwen3-Embedding,
+  EmbeddingGemma, nomic, e5). The document prefix is part of the key of a note's vector, so changing it embeds every note again.
+- `embedder.fusion` (`OKF_EMBEDDER_FUSION`): `"rrf"` joins the notes by words and by meaning with Reciprocal Rank Fusion (k = 60,
+  the first 100 of each list, or the first `k` when larger; at the same sum, the note met first going down the two lists, the one by
+  meaning first, and the first note by words and the first by meaning always among the `k` returned), in
+  `Wiki.search` and in the notes `ask` reads. `"slots"` is the order of before (the `k - 1` nearest by meaning,
+  then the best by words); `"rrf"` is the default (see Changed). Without an embedder the search is BM25 alone, as before.
+- The extra `fast` (`llmwiki2[fast]`, numpy 1.26 or later): with it the search by meaning holds the vectors in a numpy matrix,
+  in float32 blocks kept up to date as the notes change, and scores the query against all of them at once; BM25 sums in numpy too
+  when the query's words are in 20,000 notes or more. The results are those of the search in Python, the same notes in the same
+  order: the float32 product only picks the candidates, ranked again in float64 from the same values and, where two cosines are
+  within 1e-12, by the Python sum itself; the BM25 scores are the same to the last bit. The vectors take about the memory they take
+  in Python, plus numpy itself. Without numpy the search is the one of before. The app and a wiki of hundreds of notes need nothing;
+  the `dev` extra installs it, so the tests run both ways.
+- `answer_sources` (`OKF_ANSWER_SOURCES`): the answer reads passages of the sources of the notes the search found, not only of
+  the notes it reads: passages of whole lines of their raw copies, line breaks kept, at most 600 characters each, 6,000 and 20 in all
+  (the latest copy of each origin, none removed or of a spreadsheet; a line longer than 300 characters split at the end of a
+  sentence), ranked by Reciprocal Rank Fusion of their BM25 rank on the question and the rank of the note found that cites the copy
+  (no vector is computed for them), each after the text of the note that cites it, with a line that gives the day of
+  its source, "Source excerpt (2023-07-15):" ("Source excerpt:" with none; the "### path" of the note it is read under names what
+  to cite); a note found but not read is read as its title, its summary and its passages, and counts as read (`Answer.notes`,
+  its citations kept). The notes take the
+  room the passages leave, and the whole is never longer than the notes alone would be, in characters, nor in pieces (the runs of
+  letters, each digit and each other mark of a text, close to its tokens on English text, where a source's raw text takes more tokens a
+  character than a note) than the notes as found: the lines before the passages and the instructions another option adds to the answer's template are
+  paid by the passages, never by the notes. On a
+  hosted provider the last notes are read in part to make room. Off by default: the prompts and the decision hash are those of
+  before. The decision `answer_sources` is traced when a passage is read; reading the copies costs no call. Recommended with a local
+  model, and used in the benchmarks: a token there costs time, not money; with a hosted provider, where a token is spent, it stays a
+  choice (the whole is never longer than the notes alone, in characters nor in pieces; the tokens it adds are not measured apart).
+- `answer_reasoning` (`OKF_ANSWER_REASONING`): the answer's prompt ends with the instruction `researcher/answer_reason` (an
+  override of it too): the model reasons first between `<reasoning>` and `</reasoning>`, then answers. Only the text after the
+  last closing tag (`</reasoning…>` or `</think>`), up to a reasoning opened again, is given; with nothing there, the text before the
+  first `<reasoning`. Nothing of the reasoning reaches `Answer.text` or its citations; a reply that holds only its reasoning gives "The
+  notes were read, but no answer was written after the reasoning." and the decision `answer_reasoning` as a fallback. The output cap
+  stays that of an answer. Off by default: the prompts and the decision hash are those of before. It asks more output and is slower, so
+  it is an option to try on the model in use (a small local reader did worse with it), not a recommendation.
+- `llmw2.agents.tokens.token_bound(text)`: a bound of the tokens of a text from the text alone, never under the count of the tokenizers
+  of Granite 4.1, Gemma 4 and MiniCPM5 on texts of 30 kinds of language and data, and 42 held out (`tests/wiki/test_token_bound.py`;
+  `benchmarks/token_counts` makes the counts from the GGUF files).
+- `errors.PromptOverWindow`, and `StepContext.window`: where the window is known, the prompt of an answer that the bound says
+  does not fit is not sent.
 
 ### Changed
 
 - A reply that is not valid JSON of its schema is asked again twice, not once: in JSON mode, then plainly with both wrong replies named (a document
   was lost to `{"title": ":"}` twice). A valid reply is taken at the first request as before; only a document that would have failed costs
   the third request.
+- `embedder.fusion` is `"rrf"` by default: with an embedder, the notes by words and by meaning are joined with Reciprocal Rank Fusion, the
+  first note of each list always among the ones returned, in place of the slots (the `k - 1` nearest by meaning, then the best by words).
+  On the corpora that are not saturated the notes read held the gold note 3.1 points more often with a small embedder; the tokens read
+  change with the corpus: about the same on documents and news (0.95 to 1.0), more on conversations and agent memories (1.15 to 1.2),
+  where the notes ranked lower are longer. It also changes the order of `search` (the MCP tools too). Not measured with every embedder
+  and with the reranking of CROW's classifier. To go back: `OKF_EMBEDDER_FUSION=slots`. Without an embedder the prompts are identical.
+- The answer's prompt is laid out for the prompt cache of the providers that cache prompts by their start on their own: the notes read by
+  path with the best one last, then the question, so that questions asked close together on the same wiki share the start of their
+  prompt. The hints the answer may add to a question (the notes may disagree, archived versions are read) go in a paragraph before the
+  notes, after the instructions, led by "For the question at the end:", not after the question, where they would close the prompt; a
+  question with hints shares with one without only the instructions. The same notes and words in another order; the notes an answer
+  lists as read keep their ranked order. The quality is within the noise of the measures. The decision hash does not change, so no
+  note is redone. A template of your own whose question is not a paragraph of its own is read as it was, and a custom
+  `Steps.answer` gets the notes in the order they were ranked, as before.
+- With the window of the model known (Ollama's `num_ctx`), the prompt of an answer is kept within it: the bound of its tokens
+  (`token_bound`) and 64 for the chat template must not exceed the window, or the notes are composed again in a smaller room, up to eight
+  times, and with none that fits (the question and the template alone are over the window) no model is called. Ollama cut the start of a
+  prompt over its window in silence, where the notes ranked first are. The prompts that fit are unchanged; a cloud wiki is not touched. A
+  warning goes in the log, and the decision `answer_room` is traced as a fallback, when the tokens an answer reports come within 64
+  of the window.
+- A note read in part (`excerpt`) is cut after the end of a sentence (or of a clause, at ";" or ":") within its pieces of 600
+  characters, and only where a paragraph has none at the last space: the notes read in part no longer show a sentence cut in two, a
+  clause of a contract without its condition. The same pieces are chosen, the prompt is as long.
+- On Ollama, with `llm.read_chars` not set (`OKF_LLM_READ_CHARS` empty), the wiki reads the model's window as it opens, once
+  (`num_ctx` of `/api/show`, the request the settings page's warning already made), and lowers the default when a call at 16,000
+  characters would not fit at about 3.5 a token (about 11,200 for 4,096 tokens, where 16,000 went over the window; from 8,192 on,
+  with no answer from Ollama within 3 seconds, or a model with no `num_ctx`, it stays at the provider's 16,000). The length of the
+  notes written and of the parts a long source is read in follow it when lowered; wikis on 8,192 tokens or more stay unchanged. The
+  value is for that provider and model only, and is read once, when the wiki opens: an Ollama started after it is not asked. A wiki
+  given its own `llm` does not ask. The settings page's warning stays quiet for it and says so when a value set by hand is over the
+  window.
+- The pieces of a text (`reading.pieces`, what `answer_sources` measures the passages in) count each digit on its own, as the tokenizers
+  do, so that a prompt with many figures is not taken for shorter than it is and is not sent over the window.
 - With the client's models (`mcp_models` "client" or "hybrid", what `llmwiki2 setup` picks for Claude Code and Codex), the MCP
   `remember` answers in milliseconds, as with the wiki's own models: the text goes to the journal, with the same receipt (`saved`,
   `id`, `key`, `state`) and the same refusal when the queue is full, and `search`, `recall` and `read_note` find it at once as
@@ -59,6 +148,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An answer reads its notes within `read_chars`, with every provider: what the prompt holds is `read_chars` less the room of the
+  instructions, the question and its hints, counting each note's `### path` line. The notes stay whole, in the order the search
+  ranked them, while they fit; the ones left share the room left, as many as get 800 characters each (the first note always):
+  each is read whole if it fits its share, else as its title, its summary, its opening and the passages nearest to the question
+  (`within` and `excerpt` in `llmw2.agents.reading`), with `[…]` where something is left out. Eight whole notes could take three
+  times the prompt of a small local model, and Ollama cuts the start of a prompt over its window without a word: the notes
+  ranked first went. The decision `answer_room` (code) says how many notes were left out or read in part, and how many characters
+  were read of the room. With the hosted providers' own 100,000 characters the notes found almost always fit and the prompt is the
+  same as before, byte for byte; a prompt that was over the limit now keeps to it. What changes for whoever builds on the wiki:
+  `Answer.notes` and the citations are the notes read, without the ones left out; a custom `Steps.answer` gets the notes as
+  reduced; the history hint is added only when an archived version is among the notes read; a spreadsheet's rows
+  (`_with_rows`) now get the room the notes leave also with a small `read_chars` (Ollama), where before none was left. On the
+  benches, at 16,384 characters, where the answers read up to three times that, the answers that were right lose their gold from
+  the notes read in a few cases in a hundred: the room a small budget leaves is the price of a prompt that never goes over it.
 - A new version of a document already ingested (an ingest with the same origin key) goes to the note that cites the earlier one, in
   whatever folder, before the route: the note is revised (`revisions = "replace"`); if the revision refuses (another title, a note
   of several sources, a changed subject), `consolidate` decides on that note, and on a refusal the document goes the usual way, route

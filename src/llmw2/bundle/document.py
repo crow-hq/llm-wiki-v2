@@ -21,6 +21,7 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import codecs
 import os
 import sys
 import time
@@ -118,6 +119,21 @@ def read_bytes(path: Path) -> bytes:
                 raise
             time.sleep(0.01 * 2**attempt)
     raise AssertionError("not reached")
+
+
+HEAD_BYTES = 65_536  # the most of a file `read_frontmatter` reads
+
+
+def read_frontmatter(path: Path) -> dict[str, Any]:
+    """The frontmatter of a file, from at most its first HEAD_BYTES: {} for a file with none. OKFDocumentError as `OKFDocument.read`,
+    and for a block that does not end within them."""
+    with open_note(path) as f:
+        data = f.read(HEAD_BYTES)
+    try:
+        text = codecs.getincrementaldecoder("utf-8")().decode(data)  # not final: a character cut at the end is left out
+    except UnicodeDecodeError as e:
+        raise OKFDocumentError(f"not UTF-8 text (byte {e.start}): save it as UTF-8") from e
+    return OKFDocument.parse(text.replace("\r\n", "\n").replace("\r", "\n")).frontmatter
 
 
 @dataclass

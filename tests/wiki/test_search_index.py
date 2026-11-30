@@ -16,6 +16,7 @@ import time
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
@@ -24,6 +25,7 @@ from llmw2 import Wiki, WikiConfig
 from llmw2 import searchindex as si
 from llmw2.agents import lexical
 from llmw2.bundle.store import RACY_NS
+from llmw2.config import EmbedderConfig
 from llmw2.models.usage import UsageTracker
 from llmw2.search import NoteSearch, _text_of
 from tests.wiki.fakes import FakeLLM
@@ -503,8 +505,9 @@ def _hash_embedder(texts: list[str]) -> list[list[float]]:
     return [[b / 255 for b in hashlib.sha256(t.encode()).digest()[:8]] for t in texts]
 
 
-def _alpha_wiki(tmp_path: Path, n: int) -> Wiki:
-    wiki = Wiki(WikiConfig(bundle=tmp_path / "wiki", mode="classic"), llm=FakeLLM(UsageTracker()), embedder=_hash_embedder)
+def _alpha_wiki(tmp_path: Path, n: int, fusion: Literal["slots", "rrf"] = "rrf") -> Wiki:
+    cfg = WikiConfig(bundle=tmp_path / "wiki", mode="classic", embedder=EmbedderConfig(fusion=fusion))
+    wiki = Wiki(cfg, llm=FakeLLM(UsageTracker()), embedder=_hash_embedder)
     wiki.init()
     for i in range(n):
         wiki.store.write_note(
@@ -531,8 +534,12 @@ def test_a_note_taken_away_between_the_sync_and_the_hashes_does_not_break_the_em
     assert "note-3.md" not in paths(wiki.search("alpha", 8))
 
 
-def test_a_note_unreadable_when_the_embedder_path_reads_it_is_left_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    wiki = _alpha_wiki(tmp_path, 4)
+@pytest.mark.parametrize(("fusion", "kept"), [("slots", False), ("rrf", True)])
+def test_a_note_unreadable_when_the_embedder_path_reads_it_is_left_out_of_the_ones_by_meaning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fusion: Literal["slots", "rrf"], kept: bool
+) -> None:
+    """With the slots a note that cannot be embedded is left out; with the fusion the index holds its words, and it is found by them."""
+    wiki = _alpha_wiki(tmp_path, 4, fusion)
     real = NoteSearch._read
 
     def failing(self, rel):  # type: ignore[no-untyped-def]
@@ -542,7 +549,7 @@ def test_a_note_unreadable_when_the_embedder_path_reads_it_is_left_out(tmp_path:
 
     monkeypatch.setattr(NoteSearch, "_read", failing)
 
-    assert "note-1.md" not in paths(wiki.search("alpha", 8))
+    assert ("note-1.md" in paths(wiki.search("alpha", 8))) is kept
 
 
 def test_an_error_of_the_wiki_while_listing_does_not_send_the_index_to_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

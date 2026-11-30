@@ -488,7 +488,8 @@ class Librarian:
         """
         title = self.raw_title(source, cand)
         raw = self.store.save_raw(
-            source.text, title=title, resource=source.resource, origin=source.origin, slug=slug, event_at=source.event_at
+            source.text, title=title, resource=source.resource, origin=source.origin, slug=slug, event_at=source.event_at,
+            event_day=source.event_day,
         )
         ref: dict[str, Any] = {"resource": raw, "title": title, "hash": content_hash(source.text)}
         if source.origin is not None:

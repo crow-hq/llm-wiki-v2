@@ -17,6 +17,7 @@ __copyright__ = (
 )
 
 import hashlib
+import importlib
 import logging
 import re
 import sqlite3
@@ -24,16 +25,17 @@ import threading
 import time
 from array import array
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from llmw2.agents import lexical
 from llmw2.bundle.document import OKFDocument, OKFDocumentError
 from llmw2.bundle.store import RACY_NS, WikiStore
 from llmw2.bundle.tree import Note, fields_match
+from llmw2.config import DEFAULT_FUSION
 from llmw2.errors import ConfigError
 
 if TYPE_CHECKING:
@@ -49,6 +51,8 @@ _KEYS_PER_QUERY = 500
 EXACT_POOL = 16  # candidates the exact expressions of a query are looked for in
 EXACT_COMMON = 3  # an expression found in more candidates than this tells them apart no more
 EXACT_KEPT = 512  # texts of candidates a process keeps for the exact expressions: under 1 MB at the mean size of a note's text
+RRF_K = 60  # the constant of Reciprocal Rank Fusion (Cormack, Clarke and Buettcher, SIGIR 2009), as most search engines use it
+RRF_DEPTH = 100  # how far down the list by words and the list by meaning the fusion "rrf" reads
 _QUOTED = re.compile(r'"([^"\n]{3,60})"|«([^»\n]{3,60})»|“([^”\n]{3,60})”|`([^`\n]{3,60})`')
 _CODELIKE = re.compile(r"\b(?=[\w./:-]*(?:\d|[a-z][A-Z]|[\w][-_./:][\w]))[\w][\w./:-]{3,}\b")
 
@@ -130,6 +134,220 @@ def _cosine(a: array[float], b: array[float]) -> float:
     return sum(map(float.__mul__, a, b)) if len(a) == len(b) else 0.0
 
 
+_NUMPY: Any = None  # numpy once looked for (`numpy_or_none`); False when it is not installed
+
+
+def numpy_or_none() -> Any:
+    """numpy when it is installed (the extra `llmwiki2[fast]`), else None: the search by meaning then scores in Python. Looked for
+    at the first search by meaning, not with the package."""
+    global _NUMPY
+    if _NUMPY is None:
+        try:
+            _NUMPY = importlib.import_module("numpy")
+        except ImportError:
+            _NUMPY = False
+    return _NUMPY or None
+
+
+TIE = 1e-12  # cosines closer than this are ranked by Python's own sum: numpy's sums and Python's may differ in their last bits
+BLOCK = 4096  # rows of a block of `_Matrix`: it grows a block at a time, never copying the vectors it holds
+
+
+class _Vectors:
+    """The vectors of the notes of the last search by meaning, by key, scored in Python (no numpy)."""
+
+    def __init__(self) -> None:
+        self._vectors: dict[str, array[float]] = {}
+        self._loaded: dict[str, array[float]] = {}  # read from the file by `load`, held from the next `hold`
+
+    def have(self, keys: list[str], size: int) -> set[str]:
+        """Which of `keys` it holds a vector of `size` of."""
+        return {k for k in keys if (v := self._vectors.get(k)) is not None and len(v) == size}
+
+    def load(self, cache: VectorCache, keys: list[str], size: int) -> set[str]:
+        """Read the vectors of `size` of `keys` that `cache` has; which they are."""
+        self._loaded = {k: v for k, v in cache.get(keys).items() if len(v) == size}
+        return set(self._loaded)
+
+    def hold(self, kept: set[str], added: dict[str, array[float]], size: int) -> None:
+        """Hold the vectors of `kept` (those held or loaded) and `added` (which wins), and no other."""
+        held, loaded, self._loaded = self._vectors, self._loaded, {}
+        self._vectors = {k: loaded[k] if k in loaded else held[k] for k in kept} | added  # one read now wins: its size is the query's
+
+    def ranked(self, asked: array[float], rels: list[str], keys: dict[str, str], want: int) -> list[str]:
+        """The `want` of `rels` with a vector nearest to `asked`, the nearest first; at the same cosine, in the order of `rels`."""
+        score = {rel: _cosine(asked, self._vectors[keys[rel]]) for rel in rels if keys[rel] in self._vectors}
+        return sorted(score, key=lambda rel: -score[rel])[:want]
+
+
+class _Matrix:
+    """`_Vectors` with numpy: the vectors in blocks of `BLOCK` float32 rows, one row a key, a row freed when its key goes and taken
+    again by the next; the query against all of them is a product of each block by a vector. What it gives is what `_Vectors` gives:
+    the cosines in float32 pick the candidates (all those within twice the bound of the float32 sum's error from the `want`-th),
+    and these are ranked by their cosines in float64, from the same float32 values Python reads; neighbours within `TIE` (where the
+    last bits of the two sums might order them otherwise) are ranked by `_cosine` itself, as `_Vectors` ranks them."""
+
+    def __init__(self, np: Any) -> None:
+        self.np = np
+        self.width = -1  # the size of the vectors held
+        self.rows: dict[str, int] = {}  # key -> row
+        self.free: list[int] = []  # rows of keys gone, taken again first
+        self.blocks: list[Any] = []
+        self.used = 0  # rows ever given out: the first free row of the last block
+        self.odd: set[str] = set()  # keys added with a vector of another size: they score 0, as `_cosine` gives them
+
+    def have(self, keys: list[str], size: int) -> set[str]:
+        return {k for k in keys if k in self.rows} if size == self.width else set()
+
+    def load(self, cache: VectorCache, keys: list[str], size: int) -> set[str]:
+        """The vectors read from the file go straight into rows, a few hundred at a time: no array of each is made."""
+        np = self.np
+        self._resize(size)
+        got: set[str] = set()
+        for k, blob in cache.blobs(keys):
+            if len(blob) == 4 * size:
+                row = self.rows.get(k)
+                if row is None:
+                    row = self.rows[k] = self._row()
+                self.blocks[row // BLOCK][row % BLOCK] = np.frombuffer(blob, dtype=np.float32)
+                got.add(k)
+        return got
+
+    def _resize(self, size: int) -> None:
+        if size != self.width:  # another size: none of the rows held serves
+            self.width, self.rows, self.free, self.blocks, self.used = size, {}, [], [], 0
+
+    def hold(self, kept: set[str], added: dict[str, array[float]], size: int) -> None:
+        np = self.np
+        self._resize(size)
+        if not added and len(kept) == len(self.rows):  # `kept` is of the rows: all of them, none gone and none new
+            self.odd = set()
+            return
+        for k in [k for k in self.rows if k not in kept and k not in added]:
+            self.free.append(self.rows.pop(k))
+        self.odd = {k for k, v in added.items() if len(v) != size}
+        for k, v in added.items():
+            if len(v) != size:
+                continue
+            row = self.rows.get(k)
+            if row is None:
+                row = self.rows[k] = self._row()
+            self.blocks[row // BLOCK][row % BLOCK] = np.frombuffer(v, dtype=np.float32)
+        if len(self.free) > max(BLOCK, len(self.rows)):  # most rows freed (a wiki that shrank): the live ones in new blocks
+            self._compact()
+
+    def _row(self) -> int:
+        if self.free:
+            return self.free.pop()
+        if self.used == len(self.blocks) * BLOCK:
+            self.blocks.append(self.np.zeros((BLOCK, self.width), dtype=self.np.float32))  # pages taken only as rows are written
+        self.used += 1
+        return self.used - 1
+
+    def _compact(self) -> None:
+        old, rows = self.blocks, self.rows
+        self.rows, self.free, self.blocks, self.used = {}, [], [], 0
+        for k, row in rows.items():
+            new = self.rows[k] = self._row()
+            self.blocks[new // BLOCK][new % BLOCK] = old[row // BLOCK][row % BLOCK]
+
+    def ranked(self, asked: array[float], rels: list[str], keys: dict[str, str], want: int) -> list[str]:
+        np = self.np
+        present: list[str] = []
+        held: list[int] = []
+        get, odd = self.rows.get, self.odd
+        for rel in rels:
+            key = keys[rel]
+            row = get(key)
+            if row is None:
+                if key not in odd:
+                    continue
+                row = -1
+            present.append(rel)
+            held.append(row)
+        n = len(present)
+        if not n or want <= 0:
+            return []
+        rows = np.array(held, dtype=np.intp)
+        real = rows >= 0
+        q32 = np.frombuffer(asked, dtype=np.float32)
+        candidates = np.arange(n)
+        if want < n and self.blocks:
+            last = self.used - (len(self.blocks) - 1) * BLOCK  # the rows of the last block given out so far
+            # einsum's own loop, not BLAS: one thread, and none of the start of BLAS's threads at each block, which costs more than the sum
+            whole = np.concatenate([np.einsum("ij,j->i", block, q32) for block in [*self.blocks[:-1], self.blocks[-1][:last]]])
+            rough = np.zeros(n)
+            rough[real] = whole[rows[real]]
+            if not np.isfinite(rough).all():  # a vector with no number in it: Python's sort of every note, as `_Vectors` gives it
+                return self._as_python(asked, present, held, want)
+            # the float32 sum of d products of unit vectors is within d * 2**-24 of the real one (a margin over it)
+            bound = 1.1 * self.width * 2.0**-24 + TIE
+            floor = np.partition(rough, n - want)[n - want]
+            candidates = np.flatnonzero(rough >= floor - 2 * bound)
+        exact = np.zeros(len(candidates))
+        picked = rows[candidates]
+        mine = picked >= 0
+        if mine.any():
+            vectors = np.stack([self.blocks[r // BLOCK][r % BLOCK] for r in picked[mine]]).astype(np.float64)
+            exact[mine] = vectors @ q32.astype(np.float64)
+        if not np.isfinite(exact).all():
+            return self._as_python(asked, present, held, want)
+        order = np.argsort(-exact, kind="stable")  # candidates are in the order of rels: a tie keeps it
+        ranked = exact[order]
+        near = np.flatnonzero(ranked[:-1] - ranked[1:] <= TIE)
+        if len(near):  # neighbours this close may be in another order in Python's sums: each run of them is sorted by `_cosine`
+            order = order.tolist()
+            start = end = -2
+            for i in [*near.tolist(), -2]:
+                if i == end:  # the run goes on
+                    end = i + 1
+                    continue
+                if start >= 0:
+                    run = sorted(order[start : end + 1])  # in the order of rels
+                    score = {j: self._cosine_of(asked, held[candidates[j]]) for j in run}
+                    order[start : end + 1] = sorted(run, key=lambda j: -score[j])
+                start, end = i, i + 1
+            order = np.array(order, dtype=np.intp)
+        return [present[i] for i in candidates[order[:want]]]
+
+    def _cosine_of(self, asked: array[float], row: int) -> float:
+        """The cosine Python's sum gives (`_cosine`) of `asked` and the vector of `row` (-1: a vector of another size, 0)."""
+        if row < 0:
+            return 0.0
+        vector: array[float] = array("f")
+        vector.frombytes(self.blocks[row // BLOCK][row % BLOCK].tobytes())
+        return _cosine(asked, vector)
+
+    def _as_python(self, asked: array[float], present: list[str], held: list[int], want: int) -> list[str]:
+        score = {rel: self._cosine_of(asked, row) for rel, row in zip(present, held, strict=True)}
+        return sorted(score, key=lambda rel: -score[rel])[:want]
+
+
+def _primed(fused: list[str], by_words: list[str], by_meaning: list[str], n: int) -> list[str]:
+    """The first `n` of the fusion with the first note by words and the first by meaning always among them: one the `n` do not
+    hold takes the place of the last ones, and is put after the others, in the order the fusion gave. With `n` of 2 or more, the first
+    of the fusion stays in place."""
+    base = fused[:n]
+    if n < 2:
+        return base
+    tops = dict.fromkeys(rel for rel in (by_words[:1] + by_meaning[:1]) if rel not in base)
+    missing = sorted(tops, key=fused.index)[: n - 1]
+    return base[: n - len(missing)] + missing
+
+
+def _fused(by_words: list[str], by_meaning: list[str], depth: int = RRF_DEPTH) -> list[str]:
+    """Reciprocal Rank Fusion of the first `depth` notes of each list: a note scores 1 / (`RRF_K` + its rank), rank 1 the first,
+    in each list that holds it, and the sums rank them. At the same sum, the note met first going down the two lists side by side,
+    the one by meaning before the one by words at each rank."""
+    score: dict[str, float] = {}
+    for rank in range(min(max(len(by_words), len(by_meaning)), depth)):
+        for ranked in (by_meaning, by_words):
+            if rank < len(ranked):
+                rel = ranked[rank]
+                score[rel] = score.get(rel, 0.0) + 1.0 / (RRF_K + rank + 1)
+    return sorted(score, key=lambda rel: -score[rel])
+
+
 class VectorCache:
     """Unit vectors by key in one SQLite file; each call opens its own connection, as the classifier's cache does. The rollback journal
     is kept between writes (`journal_mode=PERSIST`: its header is zeroed at each commit, and the file is not made and deleted at every
@@ -167,18 +385,22 @@ class VectorCache:
         return True
 
     def get(self, keys: Sequence[str]) -> dict[str, array[float]]:
-        if not keys or not self.path.exists():
-            return {}
         found: dict[str, array[float]] = {}
+        for key, blob in self.blobs(keys):
+            vector: array[float] = array("f")
+            vector.frombytes(blob)
+            found[key] = vector
+        return found
+
+    def blobs(self, keys: Sequence[str]) -> Iterator[tuple[str, bytes]]:
+        """The stored bytes of the vectors of `keys` it has (float32), a few hundred read at a time."""
+        if not keys or not self.path.exists():
+            return
         with closing(self._connect()) as db:
             for i in range(0, len(keys), _KEYS_PER_QUERY):
                 chunk = keys[i : i + _KEYS_PER_QUERY]
                 marks = ",".join("?" * len(chunk))
-                for key, blob in db.execute(f"SELECT key, value FROM vectors WHERE key IN ({marks})", chunk):
-                    vector: array[float] = array("f")
-                    vector.frombytes(blob)
-                    found[key] = vector
-        return found
+                yield from db.execute(f"SELECT key, value FROM vectors WHERE key IN ({marks})", chunk)
 
     def put(self, vectors: dict[str, array[float]], keep: set[str]) -> None:
         """Store `vectors`, and drop what no key of `keep` names any more (versions of notes that changed)."""
@@ -192,7 +414,15 @@ class NoteSearch:
     """Ranks notes for a query. Keeps the counted words and the vectors of the notes it has seen, by the hash of their text."""
 
     def __init__(
-        self, vectors: VectorCache | None, embedder: Embedder | None = None, model: str = "", index: SearchIndex | None = None
+        self,
+        vectors: VectorCache | None,
+        embedder: Embedder | None = None,
+        model: str = "",
+        index: SearchIndex | None = None,
+        *,
+        query_prefix: str = "",
+        document_prefix: str = "",
+        fusion: Literal["slots", "rrf"] | None = None,
     ) -> None:
         from llmw2.searchindex import SearchIndex  # imported when a search is made, not with the package
 
@@ -200,10 +430,18 @@ class NoteSearch:
         self.index = index if index is not None else SearchIndex(None)  # the index of a wiki on disk, for `find`
         self.embedder = embedder
         self.model = model  # the embedder's model when the library knows it: vectors of another model are not reused
+        self.query_prefix = query_prefix  # put before the query it embeds (`EmbedderConfig.query_prefix`)
+        self.document_prefix = document_prefix  # put before each note's text it embeds; part of the vectors' keys when not empty
+        if fusion is None:
+            fusion = DEFAULT_FUSION
+        if fusion not in ("slots", "rrf"):
+            raise ValueError(f"fusion must be 'slots' or 'rrf', not {fusion!r}")
+        self.fusion = fusion  # how the lists by words and by meaning are joined (`_order_of`)
         # note path -> (the file's stamp when it was read, or None; hash of its text); the words are in the index
         self._seen: dict[str, tuple[tuple[int, int, int] | None, str]] = {}
         self._index = lexical.Bm25()  # the words of the notes `search` was given: for a list of notes with no wiki on disk
-        self._held: dict[str, array[float]] = {}  # hash of a text -> its unit vector
+        self._held: _Vectors | _Matrix | None = None  # the unit vectors of the notes of the last search by meaning, by key
+        self._known_keys: tuple[tuple[str, str], dict[str, str]] = (("", ""), {})  # (model, document prefix): text hash -> key
         self._kept: dict[str, str] = {}  # hash of a text -> the text in lower case, for the exact expressions; the latest used last
         self._lock = threading.Lock()
         self._root = Path()
@@ -226,7 +464,12 @@ class NoteSearch:
             by_words = sorted((rel for rel in order_of_notes if scores[rel] > 0), key=lambda rel: -scores[rel])
             by_meaning = (
                 self._by_meaning(
-                    query, list(by_rel), hashes, lambda rel: _embedded_with_hash(by_rel[rel]), set(self._seen_hashes(everything))
+                    query,
+                    list(by_rel),
+                    hashes,
+                    lambda rel: _embedded_with_hash(by_rel[rel]),
+                    set(self._seen_hashes(everything)),
+                    self._want(k),
                 )
                 if self.embedder is not None
                 else []
@@ -483,6 +726,8 @@ class NoteSearch:
                             mine.append(entry[0])
             extra = [*mine, *queue]
             pool = max(k, EXACT_POOL)
+            if self.embedder is not None and self.fusion == "rrf":  # the fusion reads further down the list by words
+                pool = max(pool, RRF_DEPTH)
             ranked, others = index.scored(query, pool + len(shadow), where, [p[3] for p in extra])
             ranked = [(rel, s) for rel, s in ranked if rel not in shadow][:pool]
             if self.embedder is None:
@@ -502,6 +747,7 @@ class NoteSearch:
                 hashes,
                 lambda rel: _embedded_with_hash(self._read(rel)),
                 set(hashes.values()),
+                self._want(k),
             )
         picked = self._order_of(k, by_words, by_meaning)
         if exact:  # the notes that hold what the query quotes come first, in the order they had
@@ -538,6 +784,9 @@ class NoteSearch:
     def _order_of(self, n: int, by_words: list[str], by_meaning: list[str]) -> list[str]:
         if self.embedder is None:
             return by_words[:n]
+        if self.fusion == "rrf":
+            fused = _fused(by_words, by_meaning, max(RRF_DEPTH, n))  # a search of more than RRF_DEPTH reads as far as it asks
+            return _primed(fused, by_words, by_meaning, n)
         picked = by_meaning[: max(n - 1, 0)]
         if by_words and by_words[0] not in picked:
             picked.append(by_words[0])
@@ -607,27 +856,61 @@ class NoteSearch:
         return hashes
 
     def _key(self, text_hash: str) -> str:
-        """The key of a note's vector in the cache: its text's hash, and the model's name when there is one."""
+        """The key of a note's vector in the cache: its text's hash, and the model's name when there is one, and the document prefix
+        when there is one (the vector of a text embedded with another prefix is not reused)."""
+        if self.document_prefix:
+            return _hash(f"{self.model}\0{text_hash}\0{self.document_prefix}")
         return _hash(f"{self.model}\0{text_hash}") if self.model else text_hash
 
-    def _by_meaning(
-        self, query: str, rels: list[str], hashes: dict[str, str], embed_text: Callable[[str], tuple[str, str]], keep: set[str]
-    ) -> list[str]:
-        """The notes `rels` nearest to the query by meaning, at most as many as a search can use. `hashes`: the hash of each
-        note's text; `embed_text`: for a note without a vector, the text to embed and the hash of the note's text, both from one
-        read (a file that changed since the index was synced is stored under the hash of what was embedded); `keep`: the
-        hashes of every note of the wiki (the cache drops the vectors of the rest)."""
-        asked = _unit(self._embed([query])[0])
-        size = len(asked)
-        keys = {rel: self._key(hashes[rel]) for rel in rels}
-        wanted = list(dict.fromkeys(keys.values()))
-        known = {h: self._held[h] for h in wanted if h in self._held and len(self._held[h]) == size}
-        missing = [h for h in wanted if h not in known]
-        if missing and self.vectors is not None:
-            known.update({h: v for h, v in self.vectors.get(missing).items() if len(v) == size})
-        todo: dict[str, list[str]] = {}  # the notes with one text share a vector: one of them is read, the next if it cannot be
+    def _keys_of(self, rels: list[str], hashes: dict[str, str], every: int) -> dict[str, str]:
+        """The key of the vector of each of `rels` (`_key`), from those of the last searches while the model and the document prefix
+        stay the same: a hash of each note at every search costs more than the cosines, at tens of thousands of notes. `every`: how
+        many notes the wiki has (the keys kept for notes gone are dropped past twice as many)."""
+        tag = (self.model, self.document_prefix)
+        if self._known_keys[0] != tag or len(self._known_keys[1]) > 2 * every + 1024:  # another model, or keys of notes gone
+            self._known_keys = (tag, {})
+        known = self._known_keys[1]
+        keys: dict[str, str] = {}
         for rel in rels:
-            if keys[rel] not in known:
+            text_hash = hashes[rel]
+            key = known.get(text_hash)
+            if key is None:
+                key = known[text_hash] = self._key(text_hash)
+            keys[rel] = key
+        return keys
+
+    def _want(self, k: int) -> int:
+        """How many of the notes nearest by meaning a search of `k` can use (`_order_of`: the slots and the exact expressions read
+        the first `max(k, EXACT_POOL)`, the fusion "rrf" the first `RRF_DEPTH`)."""
+        return max(k, EXACT_POOL, RRF_DEPTH if self.fusion == "rrf" else 0)
+
+    def _by_meaning(
+        self,
+        query: str,
+        rels: list[str],
+        hashes: dict[str, str],
+        embed_text: Callable[[str], tuple[str, str]],
+        keep: set[str],
+        want: int,
+    ) -> list[str]:
+        """The `want` notes of `rels` nearest to the query by meaning, the nearest first (at the same cosine, in the order of
+        `rels`). `hashes`: the hash of each note's text; `embed_text`: for a note without a vector, the text to embed and the hash
+        of the note's text, both from one read (a file that changed since the index was synced is stored under the hash of what was
+        embedded); `keep`: the hashes of every note of the wiki (the cache drops the vectors of the rest)."""
+        asked = _unit(self._embed([self.query_prefix + query])[0])
+        size = len(asked)
+        if self._held is None:
+            np = numpy_or_none()
+            self._held = _Matrix(np) if np is not None else _Vectors()
+        keys = self._keys_of(rels, hashes, len(keep))
+        wanted = list(dict.fromkeys(keys.values()))
+        have = self._held.have(wanted, size)
+        missing = [h for h in wanted if h not in have]
+        if missing and self.vectors is not None:
+            have |= self._held.load(self.vectors, missing, size)
+        todo: dict[str, list[str]] = {}  # the notes with one text share a vector: one of them is read, the next if it cannot be
+        for rel in rels if len(have) < len(wanted) else ():
+            if keys[rel] not in have:
                 todo.setdefault(keys[rel], []).append(rel)
         fresh: dict[str, array[float]] = {}
         pairs = list(todo.items())
@@ -644,16 +927,14 @@ class NoteSearch:
                         continue
             if not readable:
                 continue
-            vectors = self._embed([text for text, _ in texts])
+            vectors = self._embed([self.document_prefix + text for text, _ in texts])
             for rel, (_, digest), v in zip(readable, texts, vectors, strict=True):
                 keys[rel] = self._key(digest)  # the key follows the text that was embedded, never the one seen before
                 fresh[keys[rel]] = _unit(v)
         if fresh and self.vectors is not None:
             self.vectors.put(fresh, {self._key(h) for h in keep} | set(fresh))
-            known.update(fresh)
-        self._held = known
-        score = {rel: _cosine(asked, known[keys[rel]]) for rel in rels if keys[rel] in known}  # a note with no vector is left out
-        return sorted(score, key=lambda rel: -score[rel])
+        self._held.hold(have, fresh, size)  # the vectors of this search's notes, and no other
+        return self._held.ranked(asked, rels, keys, want)  # a note with no vector is left out
 
     def _seen_hashes(self, notes: list[Note]) -> list[str]:
         """The hash of the text of each of `notes`, as the last `_sync` saw them."""

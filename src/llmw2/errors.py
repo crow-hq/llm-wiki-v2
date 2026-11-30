@@ -14,6 +14,8 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import math
+
 
 class WikiError(Exception):
     """Base of every error llmw2 raises on purpose."""
@@ -46,6 +48,21 @@ class SpendingCap(WikiError):
     It is not a `ModelError` on purpose: the steps that tolerate a failing model (a fallback, a note without links) must
     not take the cap for one, or a document would be filed with a worse decision and never redone.
     """
+
+
+class PromptOverWindow(WikiError):
+    """A prompt would not fit in the context window of the model, so no model was called: the caller makes it shorter. `over` is by how
+    many tokens (a bound, `agents.tokens.token_bound`) it does not fit; `need` what it takes, `window` what the model has."""
+
+    def __init__(self, over: int, *, need: int = 0, window: int = 0, chars: int = 0, tokens: int = 0) -> None:
+        super().__init__(f"the prompt is over the model's window by about {over} tokens ({need} against {window})")
+        self.over, self.need, self.window = over, need, window
+        self.chars, self.tokens = chars, tokens  # the prompt's characters and the tokens it is bounded at: its density
+
+    def chars_to_drop(self) -> int:
+        """About how many characters of the prompt to leave out to bring it within the window (never fewer than 200)."""
+        density = self.tokens / self.chars if self.chars and self.tokens else 1.0
+        return max(200, math.ceil(1.1 * self.over / density))
 
 
 class ReplyInvalid(ModelError):

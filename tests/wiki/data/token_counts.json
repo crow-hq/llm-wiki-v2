@@ -1,0 +1,590 @@
+{
+ "texts_sha256": {
+  "token_texts.json": "9dc5748a93b7bfe65884188c6367685b247d227e56370ae512a46a3fc81eec3d",
+  "token_texts_holdout.json": "32d5165565b755d2989afd8cf0f5af1b8bf85ecb3c2f48b6a836dd10b158124a"
+ },
+ "gguf_sha256": {
+  "granite": "662b0626cd58f443baea23559b469df6576a81d349649c59413b36a9fb32eb29",
+  "gemma": "e8b6a059ba86947a44ace84d6e5679795bc41862c25c30513142588f0e9dba1d",
+  "minicpm": "ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd"
+ },
+ "template_offset": {
+  "granite": 0,
+  "gemma": 0,
+  "minicpm": 13
+ },
+ "counts": {
+  "en": {
+   "calibration": {
+    "granite": 152,
+    "gemma": 150,
+    "minicpm": 163
+   },
+   "check": {
+    "granite": 142,
+    "gemma": 143,
+    "minicpm": 157
+   }
+  },
+  "it": {
+   "calibration": {
+    "granite": 247,
+    "gemma": 189,
+    "minicpm": 276
+   },
+   "check": {
+    "granite": 213,
+    "gemma": 167,
+    "minicpm": 250
+   }
+  },
+  "it_noaccents": {
+   "calibration": {
+    "granite": 228,
+    "gemma": 190,
+    "minicpm": 255
+   },
+   "check": {
+    "granite": 230,
+    "gemma": 192,
+    "minicpm": 262
+   }
+  },
+  "es": {
+   "calibration": {
+    "granite": 206,
+    "gemma": 170,
+    "minicpm": 218
+   },
+   "check": {
+    "granite": 185,
+    "gemma": 159,
+    "minicpm": 196
+   }
+  },
+  "fr": {
+   "calibration": {
+    "granite": 224,
+    "gemma": 193,
+    "minicpm": 230
+   },
+   "check": {
+    "granite": 195,
+    "gemma": 170,
+    "minicpm": 204
+   }
+  },
+  "pt": {
+   "calibration": {
+    "granite": 231,
+    "gemma": 185,
+    "minicpm": 233
+   },
+   "check": {
+    "granite": 240,
+    "gemma": 205,
+    "minicpm": 243
+   }
+  },
+  "de": {
+   "calibration": {
+    "granite": 228,
+    "gemma": 187,
+    "minicpm": 232
+   },
+   "check": {
+    "granite": 196,
+    "gemma": 147,
+    "minicpm": 199
+   }
+  },
+  "nl": {
+   "calibration": {
+    "granite": 234,
+    "gemma": 195,
+    "minicpm": 276
+   },
+   "check": {
+    "granite": 236,
+    "gemma": 196,
+    "minicpm": 279
+   }
+  },
+  "pl": {
+   "calibration": {
+    "granite": 312,
+    "gemma": 247,
+    "minicpm": 382
+   },
+   "check": {
+    "granite": 322,
+    "gemma": 263,
+    "minicpm": 410
+   }
+  },
+  "cs": {
+   "calibration": {
+    "granite": 387,
+    "gemma": 287,
+    "minicpm": 436
+   },
+   "check": {
+    "granite": 384,
+    "gemma": 294,
+    "minicpm": 430
+   }
+  },
+  "tr": {
+   "calibration": {
+    "granite": 310,
+    "gemma": 223,
+    "minicpm": 370
+   },
+   "check": {
+    "granite": 321,
+    "gemma": 229,
+    "minicpm": 397
+   }
+  },
+  "fi": {
+   "calibration": {
+    "granite": 327,
+    "gemma": 277,
+    "minicpm": 355
+   },
+   "check": {
+    "granite": 320,
+    "gemma": 264,
+    "minicpm": 349
+   }
+  },
+  "ru": {
+   "calibration": {
+    "granite": 413,
+    "gemma": 226,
+    "minicpm": 276
+   },
+   "check": {
+    "granite": 383,
+    "gemma": 206,
+    "minicpm": 262
+   }
+  },
+  "uk": {
+   "calibration": {
+    "granite": 493,
+    "gemma": 280,
+    "minicpm": 422
+   },
+   "check": {
+    "granite": 490,
+    "gemma": 285,
+    "minicpm": 415
+   }
+  },
+  "el": {
+   "calibration": {
+    "granite": 653,
+    "gemma": 291,
+    "minicpm": 528
+   },
+   "check": {
+    "granite": 642,
+    "gemma": 293,
+    "minicpm": 518
+   }
+  },
+  "ar": {
+   "calibration": {
+    "granite": 550,
+    "gemma": 265,
+    "minicpm": 721
+   },
+   "check": {
+    "granite": 533,
+    "gemma": 249,
+    "minicpm": 702
+   }
+  },
+  "he": {
+   "calibration": {
+    "granite": 692,
+    "gemma": 320,
+    "minicpm": 787
+   },
+   "check": {
+    "granite": 696,
+    "gemma": 310,
+    "minicpm": 810
+   }
+  },
+  "hi": {
+   "calibration": {
+    "granite": 832,
+    "gemma": 215,
+    "minicpm": 675
+   },
+   "check": {
+    "granite": 749,
+    "gemma": 203,
+    "minicpm": 630
+   }
+  },
+  "th": {
+   "calibration": {
+    "granite": 693,
+    "gemma": 263,
+    "minicpm": 347
+   },
+   "check": {
+    "granite": 653,
+    "gemma": 235,
+    "minicpm": 316
+   }
+  },
+  "ko": {
+   "calibration": {
+    "granite": 710,
+    "gemma": 405,
+    "minicpm": 453
+   },
+   "check": {
+    "granite": 698,
+    "gemma": 392,
+    "minicpm": 439
+   }
+  },
+  "zh": {
+   "calibration": {
+    "granite": 957,
+    "gemma": 517,
+    "minicpm": 433
+   },
+   "check": {
+    "granite": 929,
+    "gemma": 506,
+    "minicpm": 429
+   }
+  },
+  "ja": {
+   "calibration": {
+    "granite": 811,
+    "gemma": 454,
+    "minicpm": 515
+   },
+   "check": {
+    "granite": 839,
+    "gemma": 438,
+    "minicpm": 522
+   }
+  },
+  "emoji": {
+   "calibration": {
+    "granite": 288,
+    "gemma": 233,
+    "minicpm": 309
+   },
+   "check": {
+    "granite": 282,
+    "gemma": 193,
+    "minicpm": 338
+   }
+  },
+  "code": {
+   "calibration": {
+    "granite": 234,
+    "gemma": 281,
+    "minicpm": 264
+   },
+   "check": {
+    "granite": 249,
+    "gemma": 321,
+    "minicpm": 276
+   }
+  },
+  "csv": {
+   "calibration": {
+    "granite": 559,
+    "gemma": 805,
+    "minicpm": 571
+   },
+   "check": {
+    "granite": 562,
+    "gemma": 816,
+    "minicpm": 563
+   }
+  },
+  "json_escaped": {
+   "calibration": {
+    "granite": 524,
+    "gemma": 595,
+    "minicpm": 549
+   },
+   "check": {
+    "granite": 932,
+    "gemma": 1387,
+    "minicpm": 965
+   }
+  },
+  "ids": {
+   "calibration": {
+    "granite": 388,
+    "gemma": 591,
+    "minicpm": 409
+   },
+   "check": {
+    "granite": 394,
+    "gemma": 594,
+    "minicpm": 407
+   }
+  },
+  "urls": {
+   "calibration": {
+    "granite": 428,
+    "gemma": 567,
+    "minicpm": 456
+   },
+   "check": {
+    "granite": 428,
+    "gemma": 560,
+    "minicpm": 452
+   }
+  },
+  "base64": {
+   "calibration": {
+    "granite": 578,
+    "gemma": 558,
+    "minicpm": 519
+   },
+   "check": {
+    "granite": 593,
+    "gemma": 582,
+    "minicpm": 538
+   }
+  },
+  "hex": {
+   "calibration": {
+    "granite": 446,
+    "gemma": 678,
+    "minicpm": 461
+   },
+   "check": {
+    "granite": 429,
+    "gemma": 658,
+    "minicpm": 444
+   }
+  }
+ },
+ "holdout": {
+  "en": {
+   "granite": 221,
+   "gemma": 219,
+   "minicpm": 232
+  },
+  "it": {
+   "granite": 349,
+   "gemma": 308,
+   "minicpm": 368
+  },
+  "it_noaccents": {
+   "granite": 330,
+   "gemma": 272,
+   "minicpm": 373
+  },
+  "es": {
+   "granite": 307,
+   "gemma": 249,
+   "minicpm": 321
+  },
+  "fr": {
+   "granite": 308,
+   "gemma": 269,
+   "minicpm": 314
+  },
+  "pt": {
+   "granite": 292,
+   "gemma": 244,
+   "minicpm": 292
+  },
+  "de": {
+   "granite": 311,
+   "gemma": 263,
+   "minicpm": 311
+  },
+  "nl": {
+   "granite": 295,
+   "gemma": 250,
+   "minicpm": 341
+  },
+  "pl": {
+   "granite": 362,
+   "gemma": 275,
+   "minicpm": 461
+  },
+  "cs": {
+   "granite": 396,
+   "gemma": 295,
+   "minicpm": 433
+  },
+  "tr": {
+   "granite": 379,
+   "gemma": 261,
+   "minicpm": 453
+  },
+  "fi": {
+   "granite": 363,
+   "gemma": 301,
+   "minicpm": 399
+  },
+  "ru": {
+   "granite": 452,
+   "gemma": 246,
+   "minicpm": 307
+  },
+  "uk": {
+   "granite": 507,
+   "gemma": 294,
+   "minicpm": 413
+  },
+  "el": {
+   "granite": 754,
+   "gemma": 338,
+   "minicpm": 605
+  },
+  "ar": {
+   "granite": 549,
+   "gemma": 251,
+   "minicpm": 735
+  },
+  "he": {
+   "granite": 713,
+   "gemma": 323,
+   "minicpm": 816
+  },
+  "hi": {
+   "granite": 708,
+   "gemma": 193,
+   "minicpm": 582
+  },
+  "th": {
+   "granite": 702,
+   "gemma": 250,
+   "minicpm": 347
+  },
+  "ko": {
+   "granite": 827,
+   "gemma": 446,
+   "minicpm": 494
+  },
+  "zh": {
+   "granite": 1035,
+   "gemma": 552,
+   "minicpm": 475
+  },
+  "ja": {
+   "granite": 985,
+   "gemma": 515,
+   "minicpm": 582
+  },
+  "id": {
+   "granite": 311,
+   "gemma": 209,
+   "minicpm": 367
+  },
+  "sv": {
+   "granite": 299,
+   "gemma": 266,
+   "minicpm": 350
+  },
+  "hu": {
+   "granite": 375,
+   "gemma": 310,
+   "minicpm": 431
+  },
+  "ro": {
+   "granite": 373,
+   "gemma": 306,
+   "minicpm": 468
+  },
+  "vi": {
+   "granite": 440,
+   "gemma": 240,
+   "minicpm": 607
+  },
+  "da": {
+   "granite": 301,
+   "gemma": 267,
+   "minicpm": 352
+  },
+  "mixed_en_nl": {
+   "granite": 244,
+   "gemma": 223,
+   "minicpm": 283
+  },
+  "numbers_prose": {
+   "granite": 276,
+   "gemma": 338,
+   "minicpm": 289
+  },
+  "markdown_table": {
+   "granite": 563,
+   "gemma": 664,
+   "minicpm": 549
+  },
+  "log_lines": {
+   "granite": 1002,
+   "gemma": 1527,
+   "minicpm": 1026
+  },
+  "yaml": {
+   "granite": 253,
+   "gemma": 306,
+   "minicpm": 271
+  },
+  "html": {
+   "granite": 358,
+   "gemma": 402,
+   "minicpm": 375
+  },
+  "emoji": {
+   "granite": 733,
+   "gemma": 529,
+   "minicpm": 780
+  },
+  "code": {
+   "granite": 279,
+   "gemma": 337,
+   "minicpm": 314
+  },
+  "csv": {
+   "granite": 702,
+   "gemma": 1030,
+   "minicpm": 717
+  },
+  "json_escaped": {
+   "granite": 540,
+   "gemma": 631,
+   "minicpm": 553
+  },
+  "ids": {
+   "granite": 384,
+   "gemma": 695,
+   "minicpm": 395
+  },
+  "urls": {
+   "granite": 398,
+   "gemma": 574,
+   "minicpm": 430
+  },
+  "base64": {
+   "granite": 597,
+   "gemma": 580,
+   "minicpm": 531
+  },
+  "hex": {
+   "granite": 461,
+   "gemma": 697,
+   "minicpm": 479
+  }
+ }
+}

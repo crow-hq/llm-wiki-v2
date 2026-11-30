@@ -84,7 +84,7 @@ The **retrieval** steps (`Researcher.ask` = `select` then `answer`):
 |---|---|---|---|---|---|
 | note finding | LLM `researcher/navigate`. It opens folders from a frontier, at most `OKF_MAX_STEPS` (12), and stops once it has `OKF_MAX_NOTES` (8) notes, or says it is done after selecting at least one (a "done" with nothing selected only closes that folder). | `Wiki.search` (BM25, and the embedder if there is one) finds 16 notes, with no model call. The tree is walked only when the search finds nothing (see Fallback). | none (code) | - | when the search finds no note (no embedder, and no word in common with any note), the LLM navigates the folders as the classic step does (`select` with `fallback: true`) |
 | note reordering | same `navigate` call, which also selects notes | `classifier/retrieval_note`: the search's first note stays first; one batched Noul for each of the other 15 (the note's title, summary and the 600-character passage of its body that best matches the question by BM25) reorders them. The first `k` are read. Off with `rerank`: the search's order. | Noul | `rerank`, `k` | the search's order, on error |
-| answer | LLM `researcher/answer`, citing `[path.md]`; a quotation the notes read do not have loses its quotation marks, in code (`quote_unquoted`) | same LLM step | - | - | - |
+| answer | LLM `researcher/answer`, citing `[path.md]`, from the notes read within `read_chars` (in code, `answer_room`: whole in their order while they fit, the rest in part, by their title, summary, opening and the passages nearest to the question); a quotation the notes read do not have loses its quotation marks, in code (`quote_unquoted`) | same LLM step | - | - | - |
 
 ## Thresholds
 
@@ -192,6 +192,9 @@ choice, confidence, fallback)`. You can read it from
 | `consolidate` | `modify` or `new` | Choice confidence | `tau_cons` |
 | `select` | `"the search found no note: the LLM navigates the folders"`, `fallback: true` (followed by the classic `navigate` decisions) | | |
 | `relate`, `retrieve_note` | the paths chosen (`retrieve_note`: every note after the first, reordered) | per-item probabilities in `scores` | `tau_link` |
+| `answer_room` | `"L of N notes left out, C read in part: R of S characters"`: the notes found did not all fit in what the answer's prompt holds (`read_chars` less the instructions and the question); none when they fit | | `read_chars` |
+| `answer_room`, as a fallback | `"prompt over the window by about N tokens: C characters less"` or `"no prompt fits the window of W tokens: no answer"`: the model's window is known (Ollama's `num_ctx`) and the bound of the prompt's tokens did not fit in it, so its notes were composed again in a smaller room (up to eight times), or, with the question and the template alone over the window, no model was called | | |
+| `answer_room`, as a fallback | `"the prompt took N tokens of the window of W: the model may have cut its start"`, fallback: the answer's prompt came to within 64 tokens of the window by the tokens the model reported (Ollama cuts a prompt over its window in silence; with a prompt cache the count may be lower, so it may stay quiet) | | |
 
 A `route` decision is the Choice among every folder's when its choice is a plain path, and the per-level
 routing's when it ends in `(Here)` or `(New subfolder)`. `plan` and `plan_more` are not per document: they

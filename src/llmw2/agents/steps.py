@@ -43,11 +43,12 @@ from llmw2.agents import steps_classic as classic
 from llmw2.agents import steps_crow as crow
 from llmw2.agents.base import Decision
 from llmw2.agents.data import Candidate, NoteDraft, Route, Source
-from llmw2.agents.prompts import Prompts
+from llmw2.agents.prompts import ANSWER_REASON, Prompts
 from llmw2.agents.state import STATE_VERSION, source_state
+from llmw2.agents.tokens import token_bound
 from llmw2.bundle.tree import Folder, Note, slugify
 from llmw2.config import PROVIDERS, WikiConfig
-from llmw2.errors import StepError
+from llmw2.errors import PromptOverWindow, StepError
 from llmw2.models.classifier import ChoiceAnswer, Classifier
 from llmw2.models.llm import LLM, reply_tokens
 
@@ -58,6 +59,10 @@ R = TypeVar("R")
 
 log = logging.getLogger(__name__)
 
+
+# The prompts of the answer (`researcher/answer`, and the ones it is written as): the ones kept within the model's window.
+ANSWER_PROMPTS = "researcher/answer"
+WINDOW_MARGIN = 64  # tokens kept for the chat template around the messages (`token_bound` counts the text alone)
 
 # The Length bullet of `shared/note_rules`, with its "- " and its newline: `{{length_rule}}` stands at the start of a line,
 # with no newline after it, so an empty value leaves no bullet and no blank line.
@@ -109,6 +114,9 @@ class StepContext:
     # the notes `relate` will be given if the document becomes a new note: CROW's `match` asks about them in its own request,
     # and `relate` takes those answers for the same state and question (None: each step asks its own)
     relate_ahead: crow.RelateAhead | None = field(default=None, repr=False)
+    # while asking, on a model whose window is known (Ollama's `num_ctx`): the window in tokens. The prompt of the answer that
+    # `token_bound` says does not fit in it is not sent: `PromptOverWindow`, and the researcher makes it shorter. None: no guard
+    window: int | None = None
 
     def ask_json(
         self,
@@ -167,8 +175,14 @@ class StepContext:
         `seed`: replaces the configured seed for this request, so that a repeat of the request differs.
         """
         system = self.prompts.render(system_prompt or self.system_prompt)
+        answering = prompt.startswith(ANSWER_PROMPTS)
         cap = reply_tokens(self.cfg.effective_note_chars if reply_chars is None else reply_chars)
         user = self.prompts.render(prompt, **self._values(values)) + self._language_line(prompt, language_of)
+        if answering and self.window is not None:
+            tokens = token_bound(system) + token_bound(user)
+            need = tokens + WINDOW_MARGIN
+            if need > self.window:
+                raise PromptOverWindow(need - self.window, need=need, window=self.window, chars=len(system) + len(user), tokens=tokens)
         extra: dict[str, Any] = {} if cut is None else {"cut": cut}
         if seed is not None:
             extra["seed"] = seed
@@ -354,9 +368,10 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
     model (CROW only), temperature, seed, pinned providers, the CROW thresholds, `max_depth`, `max_links`, `mode`,
     `summarize`, the size of the state routing reads (`state_chars`, `STATE_VERSION`), how much one
     call reads and how long a note may be (`effective_read_chars`, `effective_note_chars`, and `note_length` unless fixed),
-    `SUMMARY_VERSION`, and `relate_rare_values`, `answer_conflicts` and `strict_new_folders` when switched off, `link_scope` and
-    `overflow_folder` when set. Keys, addresses, timeouts, `crow.joint_match_relate`, output caps (`crow.fallback_reply_tokens`),
-    attempts, other sizes, concurrency and logs do not change the decisions: not in it.
+    `SUMMARY_VERSION`, and `relate_rare_values`, `answer_conflicts` and `strict_new_folders` when switched off, `answer_sources` when on,
+    the template `answer_reasoning` reads when on, `link_scope` and `overflow_folder` when set. Keys, addresses, timeouts,
+    `crow.joint_match_relate`, output caps (`crow.fallback_reply_tokens`), attempts, other sizes, concurrency and logs do not change the
+    decisions: not in it.
     """
     decisive = {
         "steps": steps.hash,
@@ -390,6 +405,10 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
         decisive["answer_conflicts"] = False
     if not cfg.strict_new_folders:
         decisive["strict_new_folders"] = False
+    if cfg.answer_sources:
+        decisive["answer_sources"] = True
+    if cfg.answer_reasoning:
+        decisive["answer_reasoning"] = prompts.load(ANSWER_REASON)
     if cfg.link_scope != "wiki":
         decisive["link_scope"] = cfg.link_scope
     if cfg.overflow_folder:

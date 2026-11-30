@@ -11,6 +11,7 @@ import pytest
 
 from llmw2 import InputError, Wiki, WikiConfig
 from llmw2.agents import lexical
+from llmw2.config import EmbedderConfig
 from llmw2.models.usage import UsageTracker
 from llmw2.search import VECTORS_FILE, NoteSearch, VectorCache
 from tests.wiki.fakes import FakeLLM
@@ -38,7 +39,9 @@ class Embedder:
 
 
 def make(tmp_path: Path, embedder: Embedder | None = None) -> Wiki:
-    wiki = Wiki(WikiConfig(bundle=tmp_path / "wiki", mode="classic"), llm=FakeLLM(UsageTracker()), embedder=embedder)
+    # the fusion of these tests is the one by slots; the default, "rrf", has its own tests (test_search_fusion.py)
+    cfg = WikiConfig(bundle=tmp_path / "wiki", mode="classic", embedder=EmbedderConfig(fusion="slots"))
+    wiki = Wiki(cfg, llm=FakeLLM(UsageTracker()), embedder=embedder)
     wiki.init()
     for title, summary, body, team in NOTES:
         wiki.store.write_note(

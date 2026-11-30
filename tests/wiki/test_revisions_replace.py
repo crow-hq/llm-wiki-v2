@@ -1257,7 +1257,7 @@ def test_historical_question_adds_the_archived_note_right_after_its_note(bundle:
     assert answer.notes == ["finance/pricing-tiers.md", archived.lstrip("/")]
     prompt = answer_prompt(llm)
     assert "Price is 120 per unit." in prompt and "Price was 100 per unit." in prompt
-    assert prompt.index("Price is 120") < prompt.index("Price was 100")
+    assert prompt.index("Price was 100") < prompt.index("Price is 120")  # by path, the first one ranked last
     assert answer.citations == [archived.lstrip("/")]  # the archive's path is a valid citation
     [call] = [c for c in classifier.calls if c[0] == HISTORY_OP]
     assert call[1] == QUESTION and list(call[2]) == ["q"]

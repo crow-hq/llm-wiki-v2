@@ -87,6 +87,14 @@ def client(classic_wiki: Wiki) -> TestClient:
 
 
 @pytest.fixture(autouse=True)
+def no_ollama_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wiki on Ollama asks the model's window as it opens (`ollama_num_ctx`): not of an Ollama that may run on this computer."""
+    from llmw2 import wiki
+
+    monkeypatch.setattr(wiki, "ollama_num_ctx", lambda cfg: None)
+
+
+@pytest.fixture(autouse=True)
 def listing_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """The tests edit notes by hand and search at once: a reader lists the wiki at every search here. The window a reader trusts its
     last listing for (`LISTING_LOOK`) has a test of its own, which sets it back."""

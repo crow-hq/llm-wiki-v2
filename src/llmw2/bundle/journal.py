@@ -367,6 +367,7 @@ def entry_meta(
     event_at: str | None,
     state: dict[str, Any] | None,
     boot: Any = _NOW,
+    event_day: str | None = None,
 ) -> dict[str, Any]:
     """The metadata of the record of an entry: the one place that makes it, so that the size an admission counts is the size written.
     `boot` ([the boot's id, seconds since it began], `boot_clock`): when it was acknowledged by a clock the wall clock does not move;
@@ -383,6 +384,8 @@ def entry_meta(
     }
     if event_at:
         meta["event_at"] = event_at
+    if event_day:
+        meta["event_day"] = event_day
     if boot is _NOW:
         now = boot_clock()
         boot = [now[0], round(now[1], 3)] if now is not None else None
@@ -398,7 +401,7 @@ def entry_size(text: str, **fields: Any) -> int:
     the id, with a placeholder for it)."""
     meta = entry_meta(fields.pop("ident", "0" * 16), fields.pop("key", ""), fields.pop("hash", ""), fields.pop("title", None),
                       fields.pop("origin", None), fields.pop("fields", None), fields.pop("author", None), fields.pop("at", None),
-                      fields.pop("event_at", None), fields.pop("state", None))
+                      fields.pop("event_at", None), fields.pop("state", None), event_day=fields.pop("event_day", None))
     return _align(HEAD_SIZE + len(encode_body(meta, text.encode("utf-8", errors="surrogatepass"))))
 
 
@@ -1224,6 +1227,7 @@ class Journal:
         author: str | None = None,
         at: str | None = None,
         event_at: str | None = None,
+        event_day: str | None = None,
         id: str | None = None,
         state: dict[str, Any] | None = None,
         sync: bool = True,
@@ -1233,10 +1237,11 @@ class Journal:
     ) -> Ref:
         """An entry (`E`): what `remember` is asked to keep. The id is 16 hex characters, new each time. `at` is when it was acknowledged
         and `event_at` (only when given) when the thing it tells of happened; both are written by `format_at`, as the raw copy writes
-        `event_at`. `state` (only when the compaction copies an entry forward) is what the filer had written about it (`F`, the attempts,
-        `X`): the copy is one record, so that a cut in the middle of it cannot leave an entry without its state."""
+        `event_at`; `event_day` (only when given) is the day of that event where it happened (`format_day`). `state` (only when the
+        compaction copies an entry forward) is what the filer had written about it (`F`, the attempts, `X`): the copy is one record,
+        so that a cut in the middle of it cannot leave an entry without its state."""
         ident = id or secrets.token_hex(8)
-        meta = entry_meta(ident, key, hash, title, origin, fields, author, at, event_at, state, boot)
+        meta = entry_meta(ident, key, hash, title, origin, fields, author, at, event_at, state, boot, event_day)
         return self.append(T_ENTRY, meta, text.encode("utf-8"), sync=sync, admit=admit, admit_wait=admit_wait)
 
     # -- the flush (group commit) ------------------------------------------------------------------------------------------

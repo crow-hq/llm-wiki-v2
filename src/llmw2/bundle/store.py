@@ -47,7 +47,7 @@ from typing import Any, NamedTuple
 import yaml
 
 from llmw2.bundle import logfile, txn
-from llmw2.bundle.document import DELIMITER, OKFDocument, OKFDocumentError, read_bytes
+from llmw2.bundle.document import DELIMITER, OKFDocument, OKFDocumentError, read_bytes, read_frontmatter
 from llmw2.bundle.filelock import FileLock, WaitBudget
 from llmw2.bundle.origin import Origin, OriginRecord, content_hash
 from llmw2.bundle.origin_index import OriginIndex
@@ -1131,12 +1131,13 @@ class WikiStore:
         origin: Origin | None = None,
         slug: str | None = None,
         event_at: str | None = None,
+        event_day: str | None = None,
     ) -> str:
         """Keep a copy of an ingested source; returns its bundle-absolute path ("/raw/…").
 
         The frontmatter records the text's hash and, when given, where the original lives and `event_at`, the time of the event it tells
-        of (a top-level key, written only when given: a copy without it is as it has always been). `slug`: the file name `declare_filing`
-        chose.
+        of, and `event_day`, its day where it happened (top-level keys, written only when given: a copy without them is as it has always
+        been). `slug`: the file name `declare_filing` chose.
         """
         slug = slug or self.raw_slug(title)
         fm: dict[str, Any] = {"type": SOURCE_TYPE, "title": title}
@@ -1148,6 +1149,8 @@ class WikiStore:
             fm["seq"] = 1 + max((c.seq for c in self._origins.copies(origin.key)), default=0)  # save order per key
         if event_at:
             fm["event_at"] = event_at
+        if event_day:
+            fm["event_day"] = event_day
         fm["generated"] = {"by": self.actor, "at": now_iso()}
         txn.mkdir(self.root / RAW, exist_ok=True)
         before = self._origins.raw_time()
@@ -1237,6 +1240,16 @@ class WikiStore:
         with contextlib.suppress(OSError, OKFDocumentError):
             value = OKFDocument.read(self.root / raw.lstrip("/")).frontmatter.get("event_at")
             return str(value) if value else None
+        return None
+
+    def raw_day(self, raw: str) -> str | None:
+        """The day of the event a raw copy ("/raw/…") tells of, where it happened: its `event_day`; None without one (a copy saved with
+        `event_at` only, in UTC, whose evening may be the next day there), or when it cannot be read. Reads its frontmatter only."""
+        if not raw.startswith(f"/{RAW}/") or ".." in raw:
+            return None
+        with contextlib.suppress(OSError, OKFDocumentError):
+            value = read_frontmatter(self.root / raw.lstrip("/")).get("event_day")
+            return str(value)[:10] if value else None
         return None
 
     def origin_keys(self, prefix: str) -> set[str]:

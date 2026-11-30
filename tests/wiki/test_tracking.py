@@ -20,7 +20,7 @@ import httpx
 import pytest
 
 from llmw2 import Wiki
-from llmw2.agents.prompts import Prompts
+from llmw2.agents.prompts import OPTIONAL, Prompts
 from llmw2.agents.steps import CLASSIC, CROW, STEP_NAMES, Steps, decision_hash
 from llmw2.bundle.document import OKFDocument
 from llmw2.config import ClassifierConfig, CrowConfig, LLMConfig, WikiConfig
@@ -261,7 +261,7 @@ def test_decision_hash_when_a_step_is_a_partial_it_follows_the_wrapped_function(
     assert digest(tmp_path, steps=one) == digest(tmp_path, steps=replace(CROW, summarize=other_summarize))
 
 
-@pytest.mark.parametrize("name", Prompts.names())
+@pytest.mark.parametrize("name", [n for n in Prompts.names() if n not in OPTIONAL])  # those of an option off by default: their own test
 def test_decision_hash_changes_when_any_prompt_template_changes(tmp_path: Path, name: str) -> None:
     override = tmp_path / "prompts"
     target = override / f"{name}.md"

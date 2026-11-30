@@ -173,6 +173,7 @@ class Entry:
     at: str  # when it was acknowledged
     event_at: str | None
     seg: int
+    event_day: str | None = None  # the day of the event where it happened (`format_day`), when `remember` was given an `at`
     seen: float = field(default_factory=time.monotonic)  # when this process first read it
     age0: float = 0.0  # how old it was then, by the wall clock (`at`): the one time its age trusts that clock (`Hub.age`)
     boot: tuple[str, float] | None = None  # when it was acknowledged by the boot clock (`journal.boot_clock`); None: written without
@@ -335,6 +336,7 @@ class Hub:
                 meta.get("event_at") if isinstance(meta.get("event_at"), str) else None,
                 rec.seg,
             )
+            e.event_day = meta.get("event_day") if isinstance(meta.get("event_day"), str) else None
             e.cost = Hub.entry_cost(rec.size)
             e.age0 = wall_age(e.at)
             boot = meta.get("boot")
@@ -1237,7 +1239,8 @@ def carry(hub: Hub, e: Entry, *, notes_gone: bool = False) -> J.Ref:
         state["failed"] = e.failed
     return hub.journal.append_entry(
         e.text, key=e.key, hash=e.hash, title=e.title or None, origin=e.origin, fields=e.fields, author=e.author, at=e.at,
-        event_at=e.event_at, id=e.id, state=state or None, sync=False, boot=list(e.boot) if e.boot is not None else None,
+        event_at=e.event_at, event_day=e.event_day, id=e.id, state=state or None, sync=False,
+        boot=list(e.boot) if e.boot is not None else None,
     )
 
 

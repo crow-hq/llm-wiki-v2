@@ -62,7 +62,7 @@ fall back to the LLM, one decision at a time.
 | `OKF_LLM_SEED` | — | sent with every request when set |
 | `OKF_LLM_PIN_PROVIDER` | — | OpenRouter only, comma-separated: only these providers answer, in order, with no fallback |
 | `OKF_LLM_TIMEOUT` | `120` | seconds per request |
-| `OKF_LLM_READ_CHARS` | by provider | characters one request may hold, text and rules together (at least 8000): 100000 on OpenRouter, OpenAI and Gemini, 16000 on Ollama and custom. Longer sources are read in parts. With Ollama, set the model's `num_ctx` to hold it (about 3.5 characters a token): testing the model in the settings page warns when it is smaller |
+| `OKF_LLM_READ_CHARS` | by provider | characters one request may hold, text and rules together (at least 8000): 100000 on OpenRouter, OpenAI and Gemini, 16000 on custom. On Ollama, when it is not set, the wiki reads the model's `num_ctx` once as it opens (`/api/show`) and lowers the 16000 default when a call at 16000 would not fit at about 3.5 characters a token (about 11200 for 4096 tokens; from 8192 on, or when unknown, it stays 16000). Longer sources are read in parts. Set by hand with Ollama, the model's `num_ctx` must hold it: testing the model in the settings page warns when it is smaller |
 | `OKF_LLM_EXTRA_BODY` | — | JSON merged into every request, e.g. OpenRouter provider pinning |
 
 | Provider | Base URL | Key variable | Default model |
@@ -157,9 +157,41 @@ endpoint rejects the `typesafe/` prefix, set the bare id in `OKF_CLASSIFIER_MODE
 | `OKF_EMBEDDER_MODEL` | none | required with a provider |
 | `OKF_EMBEDDER_API_KEY` | none | optional bearer key |
 | `OKF_EMBEDDER_TIMEOUT` | 60 | seconds per request |
+| `OKF_EMBEDDER_QUERY_PREFIX` | none | put as is before each query it embeds: the instruction the model wants for a query (table below) |
+| `OKF_EMBEDDER_DOCUMENT_PREFIX` | none | put as is before each note's text it embeds; changing it embeds every note again |
+| `OKF_EMBEDDER_FUSION` | `rrf` | how the notes by words and by meaning make one list: `rrf` (Reciprocal Rank Fusion of the first 100 of each list, or `k` when larger, with k = 60, the first note of each list always among the ones returned), or `slots` (the `k - 1` nearest by meaning, then the best by words: the order of before) |
 
 The texts go 16 to a request; Ollama's request asks to truncate a text longer than the model's window. The settings file
-takes the same keys in an `embedder` object. A callable passed as `Wiki(..., embedder=)` wins over these settings.
+takes the same keys in an `embedder` object. A callable passed as `Wiki(..., embedder=)` wins over these settings, and gets
+the prefixes too.
+
+### Prefixes for common models
+
+Many embedders are trained with an instruction before the query, and some with another before the text they index; without
+it they find a little less (Qwen3-Embedding's card says 1 to 5 %). The library knows no model: it puts the two prefixes
+before the texts as they are written, with nothing added, and none by default. From the models' cards:
+
+| Model | `query_prefix` | `document_prefix` |
+|---|---|---|
+| bge-small/base/large-en-v1.5 | `Represent this sentence for searching relevant passages: ` | none |
+| bge-m3 | none | none |
+| Qwen3-Embedding (0.6B, 4B, 8B) | `Instruct: Given a web search query, retrieve relevant passages that answer the query` + a line break + `Query:` | none |
+| EmbeddingGemma | `task: search result \| query: ` | `title: none \| text: ` |
+| nomic-embed-text (v1, v1.5) | `search_query: ` | `search_document: ` |
+| multilingual-e5, e5-v2 | `query: ` | `passage: ` |
+| multilingual-e5-large-instruct | `Instruct: Given a web search query, retrieve relevant passages that answer the query` + a line break + `Query: ` | none |
+
+Mind the space at the end: in `.env` put the value in quotes (`OKF_EMBEDDER_QUERY_PREFIX="search_query: "`), or the space is
+lost. A line break (Qwen3) does not fit on a line of `.env`: write it in the settings file, as `\n` in its JSON.
+
+The query prefix costs nothing to change: only the queries are embedded with it. The document prefix is part of the text each
+vector was made from, so its key in `.llmw2/cache/embeddings.sqlite` holds it: with another document prefix (or none) the next
+search embeds every note again, which on a large wiki takes as long as the first time and, with a hosted embedder, is paid
+again; the vectors of the old prefix are then dropped. Set it before the first search, or when you change the model anyway.
+
+The prefixes are a setting of the embedder, chosen with its model, not a way to make the answers better: on the benches they
+change the notes found little, a few in a thousand more on the whole, and on one bench a few less. A wiki whose notes are embedded
+already can set only the query prefix, which embeds no note again.
 
 ## Everything on your computer, with small models
 
@@ -180,6 +212,14 @@ served by Ollama on your machine. Nothing leaves the computer and nothing is pai
   a batch in code instead of asking the writer for a plan; `llm.note_steps` writes a note in short steps that code
   checks; `llm.note_language` keeps the note in the language of the source. Try them on a sample of your documents and
   keep what helps: they are off by default because a strong writer does better without them.
+- **Read more of the sources when answering: `answer_sources`.** With a local model a token costs time, not money, so the passages of
+  the sources of the notes the search found (`OKF_ANSWER_SOURCES=true`) are worth reading: the answer sees the words a note
+  summarised. It is off by default because with a hosted provider the prompt is paid by its tokens; the whole is never longer than the
+  notes alone, in characters nor in pieces. Recommended here, and what the benchmarks use.
+- **The window is kept.** The wiki reads the model's window (`num_ctx`) as it opens and keeps every answer's prompt within it: the notes
+  are composed again in a smaller room when a prompt would not fit, and no model is called with one that cannot. Nothing to set.
+- **Reasoning before the answer: `answer_reasoning`.** An option, off: the model writes its reasoning first, so the answer takes more
+  output and more time, and a small reader did worse with it. Try it on the model in use.
 - **Match and relate apart, with a small classifier.** By default `match` and `relate` share one classifier request for a
   new note (`crow.joint_match_relate`): it saves money with a hosted classifier, but a small local one gains no time from it
   and may file a few notes differently. With a small writer and classifier on one Ollama, filing 40 documents one by one

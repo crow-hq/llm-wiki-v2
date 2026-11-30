@@ -50,7 +50,7 @@ import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, ParamSpec, Self, TypeVar
 
@@ -81,7 +81,7 @@ from llmw2.bundle import txn
 from llmw2.bundle.check import Problem, check
 from llmw2.bundle.filelock import FileLock, WaitBudget
 from llmw2.bundle.files import is_spreadsheet, sheet_sources, title_of
-from llmw2.bundle.origin import Origin, OriginRecord, content_hash, format_at
+from llmw2.bundle.origin import Origin, OriginRecord, content_hash, format_at, format_day
 from llmw2.bundle.proposals import CONFIRMED, DISMISSED, OPEN, Proposal, notes_count, read_proposals, write_proposals
 from llmw2.bundle.store import CACHE_FILE, Deleted, LockBusy, WikiStore, authored, current_author, raw_sources
 from llmw2.bundle.tree import INDEX, LOG, Folder, Note, fields_match, slugify, within_area, within_folder
@@ -101,7 +101,7 @@ from llmw2.filer import PENDING, PENDING_SUMMARY, Filing, Hub, Pending, Receipt,
 from llmw2.models.cache import SqliteCache
 from llmw2.models.classifier import Classifier
 from llmw2.models.embedder import HttpEmbedder
-from llmw2.models.llm import LLM
+from llmw2.models.llm import LLM, ollama_num_ctx, window_read_chars
 from llmw2.models.usage import UsageReport, UsageTracker
 from llmw2.search import VECTORS_FILE, Embedder, Hit, Hits, NoteSearch, VectorCache
 from llmw2.search import Pending as SearchPending
@@ -190,6 +190,18 @@ def _raw_item(fm: dict[str, Any], text: str) -> Item:
     filename = f"{str(fm.get('title') or 'untitled').replace('/', ' ')}.md"  # the title is title_of(filename) again
     resource = fm.get("resource") if isinstance(fm.get("resource"), str) else None
     return Item(filename, text=text, origin=_origin_of(fm), resource=resource)
+
+
+_SourceOf = Callable[[StepContext], Source]
+
+
+def _when(at: datetime | None) -> Callable[[_SourceOf], _SourceOf]:
+    """How a source gets the time of the event it tells of, `at`, as `remember` keeps it (`event_at` and `event_day`); none with no
+    `at`. `InputError` here, before anything is read, for an `at` with no zone."""
+    if at is None:
+        return lambda source: source
+    event_at, event_day = format_at(at), format_day(at)
+    return lambda source: lambda ctx: replace(source(ctx), event_at=event_at, event_day=event_day)
 
 
 def batch_order(item: Item) -> tuple[bool, str, str]:
@@ -286,6 +298,11 @@ class Wiki:
             self.store.link_reach = within_area if cfg.link_scope == "root" else within_folder
         self.prompts = Prompts(cfg.prompts_dir)
         self.llm = llm or LLM(cfg.llm, self.tracker)
+        if llm is None and cfg.window_tokens is None and (num_ctx := ollama_num_ctx(cfg)):
+            # a prompt over Ollama's window loses its start in silence: the answer's prompt is kept within it (`StepContext.window`)
+            cfg._window_tokens = (cfg.llm.provider, cfg.llm.model, num_ctx)
+            if cfg.llm.read_chars is None:
+                cfg._window_chars = (cfg.llm.provider, cfg.llm.model, window_read_chars(cfg, num_ctx))
         self.classifier = classifier
         self._embedder: HttpEmbedder | None = None  # the one built from the settings, closed with the wiki
         if embedder is None and cfg.embedder.enabled:
@@ -293,7 +310,15 @@ class Wiki:
         model = cfg.embedder.model or "" if self._embedder is not None else ""  # a callable's model is not known
         from llmw2.searchindex import INDEX_FILE, SearchIndex  # not with the package: `import llmw2` stays light
 
-        self._search = NoteSearch(VectorCache(cfg.bundle / VECTORS_FILE), embedder, model, SearchIndex(cfg.bundle / INDEX_FILE))
+        self._search = NoteSearch(
+            VectorCache(cfg.bundle / VECTORS_FILE),
+            embedder,
+            model,
+            SearchIndex(cfg.bundle / INDEX_FILE),
+            query_prefix=cfg.embedder.query_prefix,
+            document_prefix=cfg.embedder.document_prefix,
+            fusion=cfg.embedder.fusion,
+        )
         # what a section of this process writes goes into the search index before the call returns (and before the journal is told)
         self.store.on_written = lambda written: self._search.written(self.store, written)
         self._preparing = threading.BoundedSemaphore(cfg.concurrency)
@@ -403,8 +428,10 @@ class Wiki:
         processes it is known when it is filed (`Receipt.wait()` gives action "unchanged" and the note that holds the text).
 
         `at` is when the thing the text tells of happened (a datetime with a time zone, `InputError` without): it is kept in the raw
-        copy as `event_at`, in UTC with microseconds, and does not change the text's hash. The same text with another `at` is unchanged
-        (no model is called): the new time is in the `F` record of its entry and in a "Seen again" line of the log.
+        copy as `event_at`, in UTC with microseconds, and its day where it happened (its own time zone) as `event_day`, which the
+        passages of an answer name; it does not change the text's hash. The same text
+        with another `at` is unchanged (no model is called): the new time is in the `F` record of its entry and in a "Seen again" line
+        of the log.
 
         The queue limit (`QUEUE_LIMIT`) counts the entries that are open and the ones given up (X, after three failures that belong to the
         entry): those are never filed and nobody resolves them yet, so a system with no operator, whose entries keep failing, ends with a
@@ -433,12 +460,14 @@ class Wiki:
         except (TypeError, ValueError) as e:
             raise InputError(f"`fields` must be JSON: {e}") from e
         event_at = format_at(at) if at is not None else None
+        event_day = format_day(at) if at is not None else None
         limit = self._journal().journal.segment_size // 2
         text_key = key if key is not None else sha_key(text)
         origin = Origin("remember", "", key).to_dict() if key is not None else None
         who = author or current_author() or self.author or ""
         size = J.entry_size(
-            text, key=text_key, hash=content_hash(text), title=title, origin=origin, fields=fields, author=who, event_at=event_at
+            text, key=text_key, hash=content_hash(text), title=title, origin=origin, fields=fields, author=who, event_at=event_at,
+            event_day=event_day,
         )
         cost = Hub.entry_cost(size)  # the record as it will be written: text, title, fields, all of it
         if cost > limit:  # before anything is written: the journal keeps at most half a segment of live backlog
@@ -531,6 +560,7 @@ class Wiki:
                         author=name,
                         at=stamp,
                         event_at=event_at,
+                        event_day=event_day,
                         id=ident,
                         admit=admit,
                         admit_wait=None if deadline is None else max(0.0, deadline - time.monotonic()) + _filer.ADMIT_MARGIN,
@@ -700,7 +730,7 @@ class Wiki:
         text, title, fields, event_at = entry.text, entry.title or None, dict(entry.fields), entry.event_at
 
         def source(ctx: StepContext) -> Source:
-            return Source(text, title, None, origin, fields, event_at=event_at)
+            return Source(text, title, None, origin, fields, event_at=event_at, event_day=entry.event_day)
 
         with authored(entry.author or self.author), holding(self._preparing):
             return self._prepare(source)
@@ -745,17 +775,19 @@ class Wiki:
         origin: Origin | None = None,
         fields: dict[str, Any] | None = None,
         author: str | None = None,
+        at: datetime | None = None,
     ) -> IngestResult:
         """File a text. With an `origin` already ingested with the same hash or version, nothing is done.
 
-        That case returns action "unchanged" (no model call, no file written) with the note that cites the copy.
+        That case returns action "unchanged" (no model call, no file written) with the note that cites the copy, and an `at` is not
+        kept. `at` is when the thing the text tells of happened, kept in the raw copy as `remember` keeps it (`event_at`, `event_day`).
         `fields` is user data the steps may read (`ctx.source.fields`). Called from several threads, up to `cfg.concurrency`
         of them read and summarize at once and the rest wait; filing is one at a time, under the bundle's lock.
 
         In CROW mode, a document that makes a folder hold `SPLIT_AT` direct notes or more (and a new multiple of it
         since the last attempt) is followed by one attempt to split that folder (see `_split`).
         """
-        return self._ingest(lambda ctx: Source(text, title, resource, origin, dict(fields or {})))
+        return self._ingest(_when(at)(lambda ctx: Source(text, title, resource, origin, dict(fields or {}))))
 
     @by_author
     def ingest_file(
@@ -767,16 +799,19 @@ class Wiki:
         origin: Origin | None = None,
         fields: dict[str, Any] | None = None,
         author: str | None = None,
+        at: datetime | None = None,
     ) -> IngestResult:
-        """Ingest a file (see `files.READABLE` for the types the default `extract` step reads); its name is the title.
+        """Ingest a file (see `files.READABLE` for the types the default `extract` step reads); its name is the title. `at` as in
+        `ingest` (every sheet of a spreadsheet gets it).
 
         A spreadsheet gives one note per sheet: the result is the first sheet's, the others are in its `parts`.
         """
+        when = _when(at)
         item = Item(filename, data=data, resource=resource, origin=origin, fields=dict(fields or {}))
         items = self._sheet_items(item)
         if items == [item]:
-            return self._ingest(self._source_of(item))
-        results = [self._ingest(self._source_of(one)) for one in items]
+            return self._ingest(when(self._source_of(item)))
+        results = [self._ingest(when(self._source_of(one))) for one in items]
         self._after_sheets(item, items, results)
         first = results[0]
         first.parts = results[1:]
@@ -1343,9 +1378,12 @@ class Wiki:
         folder = "/" + rel.rpartition("/")[0]
         return IngestResult("unchanged", rel, title, folder, [], [], [], UsageReport())
 
-    def ask(self, question: str, where: dict[str, Any] | None = None) -> Answer:
+    def ask(self, question: str, where: dict[str, Any] | None = None, *, at: datetime | date | None = None) -> Answer:
         """Answer a question from the wiki. `where` (field -> value) restricts it to the notes whose `fields` hold all of
         them, compared as text. It filters what is read: the rest of the wiki (its pages, links and index) shows every note.
+
+        `at` is when the question is asked (a datetime with a time zone, its day in that zone; or a date): the answer is told that day.
+        The search reads the question as it is.
 
         In CROW mode, what `remember` keeps is read before it is filed, as `search` finds it: an entry of the journal whose note the
         index does not have yet may be read and cited as `pending:<id>` (`Answer.citations`, `read_note`), until the index has its
@@ -1356,9 +1394,17 @@ class Wiki:
         if not question.strip():
             raise InputError("empty question")
         self._require_classifier()
+        if isinstance(at, datetime):
+            day: date | None = date.fromisoformat(format_day(at))
+        elif at is None or isinstance(at, date):
+            day = at
+        else:
+            raise InputError("`at` is a datetime with a time zone, or a date")
         chars = self.cfg.effective_note_chars  # an entry is read as long as a note may be
         pending = [(self._pending_hit(p), self._pending_note(p, chars)) for p in self._pending(where)] if self.cfg.mode == "crow" else []
-        return self.researcher().ask(question, where, pending)
+        if day is None:  # as before: a Researcher whose `ask` takes no `day` still answers
+            return self.researcher().ask(question, where, pending)
+        return self.researcher().ask(question, where, pending, day=day)
 
     def search(self, query: str, k: int = 8, where: dict[str, Any] | None = None) -> Hits:
         """The best `k` notes for `query` (8 by default, as the command line, the HTTP API and the MCP tool), with no model call

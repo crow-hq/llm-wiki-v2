@@ -62,6 +62,7 @@ BATCH = 4096  # notes read, hashed and counted together: a build touches each pa
 CHECKPOINT_PAGES = 16000  # the WAL is written into the file this often (8 MB at 512-byte pages): fewer checkpoints, fewer bytes per note
 BUILD_CACHE_KB = 65536  # page cache of the connection that builds the index from many notes (the default is 2 MB)
 HOT_ENTRIES = 1_500_000  # postings a process keeps in memory, 8 bytes each (12 MB); beyond that the least recently asked for go
+NUMPY_POSTINGS = 20_000  # with numpy installed (`llmwiki2[fast]`), a query whose words are in this many notes or more sums in numpy
 BUSY_S = 180  # seconds a writer waits for the lock at most each time: one lot of a build (BATCH notes) per process ahead of it
 LOCK_TRIES = 5  # and how many times it waits that long before the error is its caller's
 WRITTEN_WAIT = 1.0  # seconds a section waits at most for the locks to put in what it wrote (it holds the bundle's): else the next look does
@@ -332,6 +333,8 @@ class SearchIndex:
         self._hot_n = 0
         self._norm: dict[int, float] = {}
         self._norm_avg = -1.0
+        self._norm_np: Any = ()  # `_norm` as a numpy array by id, for `_best_np`
+        self._norm_np_avg = -1.0
         self._groups: dict[str, array[int]] | None = None  # a `fields` text -> the notes that have it, until the file changes
         self._listed_at = None
         self._partial = False  # a writer's section took from the file only its own notes: the rest is to read again before a search
@@ -718,7 +721,7 @@ class SearchIndex:
         self._hidden = set()
         self._partial = False
         self._token = object()
-        self._hot, self._hot_n, self._norm, self._norm_avg = {}, 0, {}, -1.0
+        self._hot, self._hot_n, self._norm, self._norm_avg, self._norm_np, self._norm_np_avg = {}, 0, {}, -1.0, (), -1.0
         self._groups = None
         # the listing (`_raw`) stays: it says what the files were when they were listed, whoever wrote the file since; a reader that
         # listed a moment ago does not list again because another process wrote (`LISTING_LOOK`)
@@ -1107,7 +1110,7 @@ class SearchIndex:
         self._stamps.update(changes.stamps)
         self._gen = gen
         if changes.dirty:
-            self._norm, self._norm_avg = {}, -1.0
+            self._norm, self._norm_avg, self._norm_np, self._norm_np_avg = {}, -1.0, (), -1.0
             self._groups = None
             for w in changes.words:
                 posting = self._hot.pop(w, None)
@@ -1337,32 +1340,96 @@ class SearchIndex:
             norm = self._norm
         else:
             norm = {i: _K1 * (1 - _B + _B * self._len[i] / avg) for i in allowed}
-        total: dict[int, float] = {}
-        get = total.get
         postings = self._postings(words)
         others = [0.0] * len(extra)
         sizes = [_K1 * (1 - _B + _B * sum(c.values()) / avg) for c in extra]
-        for w in words:
-            docs, counts = postings[w]
-            pairs: Iterable[tuple[int, int]] = zip(docs, counts, strict=True)
-            found_in = len(docs)
-            if allowed is not None:
-                pairs = [(d, f) for d, f in pairs if d in allowed]
-                found_in = len(pairs)
-            idf = math.log(1 + (count - found_in + 0.5) / (found_in + 0.5))
-            for j, c in enumerate(extra):
-                if f := c.get(w, 0):
-                    others[j] += idf * f * (_K1 + 1) / (f + sizes[j])
-            for key, f in pairs:
-                total[key] = get(key, 0.0) + idf * f * (_K1 + 1) / (f + norm[key])
-        if self._hidden:  # gone from the listing while a writer holds the file: not served
-            total = {k: s for k, s in total.items() if k not in self._hidden}
-        if len(total) > n:
-            floor = heapq.nlargest(n, total.values())[-1]  # nothing under the n-th score can be among them
-            total = {k: s for k, s in total.items() if s >= floor}
+        from llmw2.search import numpy_or_none  # imported when a search is made, as this module is
+
+        np = numpy_or_none() if sum(len(postings[w][0]) for w in words) >= NUMPY_POSTINGS else None
+        best = self._best_np(np, words, postings, allowed, count, avg, n) if np is not None else None
+        if best is not None:  # the same sums, in numpy: the candidates at or over the n-th score, as below
+            total, idfs = best
+            for w, idf in idfs.items():
+                for j, c in enumerate(extra):
+                    if f := c.get(w, 0):
+                        others[j] += idf * f * (_K1 + 1) / (f + sizes[j])
+        else:
+            total = {}
+            get = total.get
+            for w in words:
+                docs, counts = postings[w]
+                pairs: Iterable[tuple[int, int]] = zip(docs, counts, strict=True)
+                found_in = len(docs)
+                if allowed is not None:
+                    pairs = [(d, f) for d, f in pairs if d in allowed]
+                    found_in = len(pairs)
+                idf = math.log(1 + (count - found_in + 0.5) / (found_in + 0.5))
+                for j, c in enumerate(extra):
+                    if f := c.get(w, 0):
+                        others[j] += idf * f * (_K1 + 1) / (f + sizes[j])
+                for key, f in pairs:
+                    total[key] = get(key, 0.0) + idf * f * (_K1 + 1) / (f + norm[key])
+            if self._hidden:  # gone from the listing while a writer holds the file: not served
+                total = {k: s for k, s in total.items() if k not in self._hidden}
+            if len(total) > n:
+                floor = heapq.nlargest(n, total.values())[-1]  # nothing under the n-th score can be among them
+                total = {k: s for k, s in total.items() if s >= floor}
         rels = self._rels
         found = sorted(total, key=lambda i: (-total[i], *_in_tree(rels[i])))[:n]  # at the same score, in the order of the tree
         return [(self._rels[i], total[i]) for i in found], others
+
+    def _best_np(
+        self, np: Any, words: dict[str, None], postings: dict[str, tuple[array[int], array[int]]], allowed: set[int] | None, count: int,
+        avg: float, n: int,
+    ) -> tuple[dict[int, float], dict[str, float]] | None:
+        """`_rank`'s sums with numpy, the same to the last bit: each term is the same operations in the same order on the same numbers,
+        and a note's terms are added in the order of the query's words, as the loop of `_rank` adds them. The notes at or over the
+        `n`-th score, with their score (those of the loop's `total`, the notes gone from the listing left out); None when the ids of the
+        notes are too sparse for an array of them (`_rank` then sums in Python). And the idf of each word."""
+        if not self._len:
+            return None
+        size = max(self._len) + 1
+        if size > 4 * len(self._len) + 1_000_000:
+            return None
+        if allowed is None:
+            if self._norm_np_avg != avg or len(self._norm_np) != size:  # kept while no note changes, as `_norm`
+                ids = np.fromiter(self._len.keys(), dtype=np.int64, count=len(self._len))
+                lengths = np.fromiter(self._len.values(), dtype=np.int64, count=len(self._len))
+                self._norm_np = np.zeros(size)
+                self._norm_np[ids] = _K1 * (1 - _B + _B * lengths / avg)
+                self._norm_np_avg = avg
+            norm = self._norm_np
+            keep = None
+        else:
+            ids = np.fromiter(allowed, dtype=np.int64, count=len(allowed))
+            norm = np.zeros(size)
+            norm[ids] = _K1 * (1 - _B + _B * np.fromiter((self._len[i] for i in allowed), dtype=np.int64, count=len(allowed)) / avg)
+            keep = np.zeros(size, dtype=bool)
+            keep[ids] = True
+        total = np.zeros(size)
+        hit = np.zeros(size, dtype=bool)
+        idfs: dict[str, float] = {}
+        for w in words:
+            docs = np.frombuffer(postings[w][0], dtype=np.uint32)
+            counts = np.frombuffer(postings[w][1], dtype=np.uint32)
+            if len(docs) and int(docs.max()) >= size:
+                return None
+            if keep is not None:
+                mine = keep[docs]
+                docs, counts = docs[mine], counts[mine]
+            found_in = len(docs)
+            idf = idfs[w] = math.log(1 + (count - found_in + 0.5) / (found_in + 0.5))
+            total[docs] += idf * counts * (_K1 + 1) / (counts + norm[docs])  # a note once in a word's list: (word, doc) is its key
+            hit[docs] = True
+        if self._hidden:  # gone from the listing while a writer holds the file: not served
+            gone = np.fromiter((i for i in self._hidden if i < size), dtype=np.int64)
+            hit[gone] = False
+        found = np.flatnonzero(hit)
+        scores = total[found]
+        if len(found) > n:
+            floor = np.partition(scores, len(found) - n)[len(found) - n]  # nothing under the n-th score can be among them
+            found, scores = found[scores >= floor], scores[scores >= floor]
+        return dict(zip(found.tolist(), scores.tolist(), strict=True)), idfs
 
     def meta(self, rels: Sequence[str]) -> dict[str, tuple[str, str]]:
         """(title, summary) of each of `rels`, from the file."""

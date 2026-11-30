@@ -43,6 +43,13 @@ def format_at(moment: datetime) -> str:
         raise InputError(f"`at` is out of range: {e}") from e
 
 
+def format_day(moment: datetime) -> str:
+    """The day of an event where it happened: the date of `moment` in its own time zone ("2023-05-08"), which `format_at` may move to
+    another day (00:30 at +01:00 is the day before in UTC). Refused as `format_at` refuses."""
+    format_at(moment)
+    return moment.date().isoformat()
+
+
 @dataclass(frozen=True)
 class Origin:
     source: str  # connector name: "local", "onedrive", "outlook"
