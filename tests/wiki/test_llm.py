@@ -149,13 +149,13 @@ def test_json_retries_once_without_the_broken_reply(tracker: UsageTracker) -> No
     assert "response_format" not in sent(requests[0]) and sent(requests[1])["response_format"] == {"type": "json_object"}
 
 
-def test_json_raises_after_two_invalid_replies(tracker: UsageTracker) -> None:
+def test_json_raises_after_three_invalid_replies(tracker: UsageTracker) -> None:
     llm, requests = make_llm(tracker, completion("I would rather not answer in JSON."))
 
     with pytest.raises(ModelError, match="invalid"):
         llm.json("system", "Name it.", Title)
 
-    assert len(requests) == 2
+    assert len(requests) == 3
 
 
 @pytest.mark.parametrize(

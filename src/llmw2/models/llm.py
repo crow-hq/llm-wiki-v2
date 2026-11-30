@@ -39,6 +39,7 @@ MIN_REPLY_TOKENS = 1_024  # no cap is ever lower
 REASONING_ROOM = 32_000  # tokens added to the cap when the model may think: they count against it
 
 _CAP_REFUSED = ("max_tokens", "max_completion_tokens", "context length", "maximum context", "max_model_len")
+INVALID_RETRIES = 2  # a reply that is not valid JSON of the schema is asked again this many times (`LLM.json`)
 _LOOPED = "token repeat limit"  # Ollama's 500 when it stops a model that keeps repeating itself: a bad reply, not an outage
 
 
@@ -277,17 +278,22 @@ class LLM(HttpModel):
     def json(self, system: str, user: str, schema: type[T], *, op: str = "", max_tokens: int | None = None) -> T:
         """Ask for one JSON object and validate it; one retry that asks for JSON mode, then ModelError.
 
-        With `max_tokens`, one more retry when the reply is cut at the limit; three requests at most.
+        With `max_tokens`, one more retry when the reply is cut at the limit; four requests at most.
+
+        A reply that is not valid is asked again twice: first in JSON mode, then plainly with what was wrong said again (a model that
+        answers `{"title": ":"}` in both leaves a document with no note, and the third request is the only cost of it); a valid
+        reply is taken at the first request, as it always was. The cut retry and the invalid ones are counted apart.
         """
         user = f"{user}\n\nReply with a single JSON object and nothing else."
         notes = ""  # what the retries add to the user message
-        cut_retried = invalid_retried = False
+        cut_retried = False
+        invalid = 0  # the invalid replies so far (INVALID_RETRIES + 1 of them end the request)
         while True:
             messages = [{"role": "system", "content": system}, {"role": "user", "content": user + notes}]
             try:
-                if invalid_retried:
+                if invalid == 1:
                     reply = self._retry(messages, op, max_tokens, schema.model_json_schema() if self._schema_retry else None)
-                else:
+                else:  # the first request, and the last retry (plain, with the note of what was wrong)
                     reply = self.chat(messages, op=op, max_tokens=max_tokens)
             except ReplyCut:
                 if max_tokens is None or cut_retried:
@@ -299,9 +305,9 @@ class LLM(HttpModel):
             try:
                 return schema.model_validate(no_surrogates(json.loads(extract_json(reply))))
             except (ValueError, ValidationError) as e:
-                if invalid_retried:
+                if invalid >= INVALID_RETRIES:
                     raise ReplyInvalid(f"llm {op or 'json'} reply invalid after retry: {_short(e)}") from e
-                invalid_retried = True
+                invalid += 1
                 notes += f"\n\nA previous reply to this request was not valid: {_short(e)} Reply with only the JSON object."
 
     def _retry(self, messages: list[dict[str, str]], op: str, max_tokens: int | None = None, schema: dict[str, Any] | None = None) -> str:

@@ -348,7 +348,7 @@ def test_relate_when_the_llm_keeps_failing_then_the_written_note_is_still_logged
     add_folder(wiki, "/", "fruit", "Fruit and its prices.")
     add_note(wiki, "/fruit", "Apple")
     llm.add(SUMMARIZE, draft("Fruit prices")).add(ROUTE, {"action": "descend", "subfolder": "fruit"}, {"action": "here"})
-    llm.add(FIND_MATCH, {"match": None}).add(RELATE, "not JSON", "still not JSON")
+    llm.add(FIND_MATCH, {"match": None}).add(RELATE, "not JSON", "still not JSON", "nor this")
 
     result = wiki.ingest("Fruit got dearer.")
 

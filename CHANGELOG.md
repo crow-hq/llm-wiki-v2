@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A reply that is not valid JSON of its schema is asked again twice, not once: in JSON mode, then plainly with both wrong replies named (a document
+  was lost to `{"title": ":"}` twice). A valid reply is taken at the first request as before; only a document that would have failed costs
+  the third request.
 - With the client's models (`mcp_models` "client" or "hybrid", what `llmwiki2 setup` picks for Claude Code and Codex), the MCP
   `remember` answers in milliseconds, as with the wiki's own models: the text goes to the journal, with the same receipt (`saved`,
   `id`, `key`, `state`) and the same refusal when the queue is full, and `search`, `recall` and `read_note` find it at once as

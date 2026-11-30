@@ -113,7 +113,7 @@ def test_model_error_during_ingest_is_a_502(
 def test_invalid_llm_json_during_ask_is_a_502(client: TestClient, classic_wiki: Wiki, llm: FakeLLM) -> None:
     script_ingest(llm)
     classic_wiki.ingest("Booked on delivery.")
-    llm.add("researcher/navigate", "not json", "still not json")
+    llm.add("researcher/navigate", "not json", "still not json", "nor this")
 
     response = client.post("/ask", json={"question": "When is revenue booked?"})
 
