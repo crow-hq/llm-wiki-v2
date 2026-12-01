@@ -204,15 +204,15 @@ def test_within_keeps_tail_note_with_long_frontmatter_when_room_allows(bundle: P
 
 
 def test_within_excerpts_short_tail_note_to_give_rank_zero_more_depth(bundle: Path, llm: FakeLLM) -> None:
-    # Explicit tradeoff: rank-1 (1,100 chars) may be read in part instead of whole so rank-0 gets extra depth
-    _, notes = make_wiki(bundle, llm, [12_000, 1_100, 800])
+    # Explicit tradeoff: rank-1 (~1,500 chars) is read in part instead of whole so rank-0 gets extra depth
+    _, notes = make_wiki(bundle, llm, [12_000, 1_400, 1_400])
 
-    got = within(QUESTION, notes, 4_096)
+    got = within(QUESTION, notes, 4_600)
 
     assert [n.rel for n in got] == [n.rel for n in notes]
-    assert chars(got) <= 4_096
+    assert chars(got) <= 4_600
     assert chars(got[:1]) > NOTE_LEAST * 2  # rank-0 gets substantial depth above its floor
-    assert chars(got[1:2]) >= NOTE_LEAST  # rank-1 keeps at least its readable floor
+    assert NOTE_LEAST <= chars(got[1:2]) < chars(notes[1:2])  # rank-1 is excerpted, keeping its readable floor
 
 
 def test_excerpt_keeps_the_opening_and_the_passage_nearest_to_the_question() -> None:
