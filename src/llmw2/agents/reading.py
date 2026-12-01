@@ -51,11 +51,9 @@ def pieces_of(note: Note) -> int:
 def within(question: str, notes: Sequence[Note], room: int) -> list[Note]:
     """The notes an answer reads in `room` characters of its prompt (each note's text with its "### path" line), in the order they
     were ranked: whole while they fit; then the ones left share the room left, as many as get NOTE_LEAST each (the first note of all
-    always). Each note in the tail keeps a readable floor so shorter tail notes cannot crowd out higher-ranked ones; room left above
-    those floors goes in rank order (up to half of what remains per note on a first pass so top multi-hop notes share depth, then any
-    leftover in rank order). A note within its share is read whole, a longer one as its title, its summary and an `excerpt` of its
-    body (its opening, then the passages nearest to the question). A note whose share leaves less than half NOTE_LEAST for its body is
-    left out, unless it is the first. The notes are returned in their order; the ones cut are copies, the files untouched."""
+    always), the shortest first: a note within its share is read whole, a longer one as its title, its summary and an `excerpt` of
+    its body (its opening, then the passages nearest to the question). A note whose share leaves less than half NOTE_LEAST for its
+    body is left out, unless it is the first. The notes are returned in their order; the ones cut are copies, the files untouched."""
     out: list[Note] = []
     for note in notes:
         if (size := room_of(note)) > room:
@@ -67,37 +65,18 @@ def within(question: str, notes: Sequence[Note], room: int) -> list[Note]:
         return out
     rest = rest[: max(0 if out else 1, room // NOTE_LEAST)]
     sizes = [room_of(n) for n in rest]
-    bare = [room_of(replace(n, body="")) + 2 for n in rest]
-    share = [min(s, NOTE_LEAST, room) for s in sizes]  # clamp to room when room < NOTE_LEAST (first note alone)
-    left = max(0, room - sum(share))
-    for i in sorted(range(len(rest)), key=sizes.__getitem__):  # readable floor first so tail notes are not dropped
-        need = min(sizes[i], bare[i] + NOTE_LEAST // 2) - share[i]
-        if 0 < need <= left:
-            share[i] += need
-            left -= need
-    for i in range(len(rest)):  # rank-weighted surplus (50% cap) so top multi-hop notes share depth
-        if left <= 0:
-            break
-        want = sizes[i] - share[i]
-        if want <= 0:
-            continue
-        limit = left // 2 if i < len(rest) - 1 else left
-        more = min(want, limit)
-        share[i] += more
-        left -= more
-    read = [i for i in range(len(rest)) if sizes[i] <= share[i] or share[i] - bare[i] >= NOTE_LEAST // 2 or (i == 0 and not out)]
-    left = max(0, room - sum(share[i] for i in read))  # remaining surplus (plus room from dropped notes) in rank order
-    for i in read:
-        if left <= 0:
-            break
-        more = min(sizes[i] - share[i], left)
-        share[i] += more
-        left -= more
-    for i in read:
+    share, left, waiting = {}, room, len(rest)
+    for i in sorted(range(len(rest)), key=sizes.__getitem__):  # shortest first: each takes its size, or an equal part of what is left
+        share[i] = min(sizes[i], left // waiting)
+        left -= share[i]
+        waiting -= 1
+    for i, note in enumerate(rest):
         if sizes[i] <= share[i]:
-            out.append(rest[i])
-        else:
-            out.append(replace(rest[i], body=excerpt(rest[i].main_body(), question, max(0, share[i] - bare[i]))))
+            out.append(note)
+            continue
+        body = share[i] - room_of(replace(note, body="")) - 2  # the title, the summary and the path line, which every reading keeps
+        if body >= NOTE_LEAST // 2 or not out:
+            out.append(replace(note, body=excerpt(note.main_body(), question, max(0, body))))
     return out
 
 
