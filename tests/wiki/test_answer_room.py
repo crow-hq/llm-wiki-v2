@@ -166,6 +166,43 @@ def test_within_reads_the_first_note_in_part_when_it_alone_is_over_the_room(bund
     assert chars(got) <= 1_500 and got[0].main_body().startswith("Fact 0.0.0 of note 0")
 
 
+def test_within_does_not_starve_first_note_behind_short_tail_notes(bundle: Path, llm: FakeLLM) -> None:
+    _, notes = make_wiki(bundle, llm, [12_000] + [1_050] * 8)
+
+    got = within(QUESTION, notes, 9_750)
+
+    assert len(got) == len(notes)  # preserves 100% of tail notes
+    assert chars(got) <= 9_750
+    assert chars(got[:1]) > NOTE_LEAST * 2  # rank-0 gets real depth instead of equal-split shredding
+
+
+def test_within_shares_surplus_with_second_note_for_multihop(bundle: Path, llm: FakeLLM) -> None:
+    _, notes = make_wiki(bundle, llm, [10_000, 10_000] + [950] * 4)
+
+    got = within(QUESTION, notes, 9_750)
+
+    assert len(got) == len(notes)
+    assert chars(got) <= 9_750
+    assert chars(got[:1]) > NOTE_LEAST * 2
+    assert chars(got[1:2]) > NOTE_LEAST * 2  # rank-1 is not starved to NOTE_LEAST by rank-0
+
+
+def test_within_keeps_tail_note_with_long_frontmatter_when_room_allows(bundle: Path, llm: FakeLLM) -> None:
+    _, notes = make_wiki(bundle, llm, [8_000, 1_400])
+    # Give the second note a longer summary so bare + NOTE_LEAST // 2 > NOTE_LEAST
+    tail = notes[1]
+    tail_long_hdr = Note(
+        path=tail.path,
+        rel=tail.rel,
+        frontmatter={**tail.frontmatter, "summary": "S " * 220},
+        body=tail.body,
+    )
+    got = within(QUESTION, [notes[0], tail_long_hdr], 4_000)
+
+    assert [n.rel for n in got] == [notes[0].rel, tail_long_hdr.rel]
+    assert chars(got) <= 4_000
+
+
 def test_excerpt_keeps_the_opening_and_the_passage_nearest_to_the_question() -> None:
     text = body(0, 9_000, "The zebra protocol requires two signatures.")
 
