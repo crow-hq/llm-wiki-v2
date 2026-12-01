@@ -150,9 +150,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An answer reads its notes within `read_chars`, with every provider: what the prompt holds is `read_chars` less the room of the
   instructions, the question and its hints, counting each note's `### path` line. The notes stay whole, in the order the search
-  ranked them, while they fit; the ones left share the room left, as many as get 800 characters each (the first note always):
-  each is read whole if it fits its share, else as its title, its summary, its opening and the passages nearest to the question
-  (`within` and `excerpt` in `llmw2.agents.reading`), with `[…]` where something is left out. Eight whole notes could take three
+  ranked them, while they fit; the ones left share the room left, as many as get 800 characters each (the first note always). Each
+  tail note keeps a readable floor so the number of notes read is preserved, and any room left above those floors goes in rank
+  order (up to half of what remains per note on a first pass so top multi-hop notes share depth, then the rest in rank order); a
+  shorter tail note may be read in part so higher-ranked notes keep more of their body. Each note is read whole if it fits its
+  share, else as its title, its summary, its opening and the passages nearest to the question (`within` and `excerpt` in
+  `llmw2.agents.reading`), with `[…]` where something is left out. Eight whole notes could take three
   times the prompt of a small local model, and Ollama cuts the start of a prompt over its window without a word: the notes
   ranked first went. The decision `answer_room` (code) says how many notes were left out or read in part, and how many characters
   were read of the room. With the hosted providers' own 100,000 characters the notes found almost always fit and the prompt is the

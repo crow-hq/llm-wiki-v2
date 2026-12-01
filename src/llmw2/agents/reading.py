@@ -68,7 +68,7 @@ def within(question: str, notes: Sequence[Note], room: int) -> list[Note]:
     rest = rest[: max(0 if out else 1, room // NOTE_LEAST)]
     sizes = [room_of(n) for n in rest]
     bare = [room_of(replace(n, body="")) + 2 for n in rest]
-    share = [min(s, NOTE_LEAST) for s in sizes]
+    share = [min(s, NOTE_LEAST, room) for s in sizes]  # clamp to room when room < NOTE_LEAST (first note alone)
     left = max(0, room - sum(share))
     for i in sorted(range(len(rest)), key=sizes.__getitem__):  # readable floor first so tail notes are not dropped
         need = min(sizes[i], bare[i] + NOTE_LEAST // 2) - share[i]
@@ -85,15 +85,11 @@ def within(question: str, notes: Sequence[Note], room: int) -> list[Note]:
         more = min(want, limit)
         share[i] += more
         left -= more
-    for i in range(len(rest)):  # any remaining surplus in rank order
+    read = [i for i in range(len(rest)) if sizes[i] <= share[i] or share[i] - bare[i] >= NOTE_LEAST // 2 or (i == 0 and not out)]
+    left = max(0, room - sum(share[i] for i in read))  # remaining surplus (plus room from dropped notes) in rank order
+    for i in read:
         if left <= 0:
             break
-        more = min(sizes[i] - share[i], left)
-        share[i] += more
-        left -= more
-    read = [i for i in range(len(rest)) if sizes[i] <= share[i] or share[i] - bare[i] >= NOTE_LEAST // 2 or (i == 0 and not out)]
-    left = room - sum(share[i] for i in read)
-    for i in read:
         more = min(sizes[i] - share[i], left)
         share[i] += more
         left -= more
