@@ -237,6 +237,12 @@ and check on held-out questions, and again when the classifier version changes o
   disagree; above 0.4 the question gets `CONFLICT_HINT` (after the history hint), asking the answer to report every
   value and say which note gives which and which source is more recent. `answer_conflicts = false`
   (`OKF_ANSWER_CONFLICTS`) skips the question and the hint (0.3.0's answer input). In classic the `jev` checks are absent: code decides alone.
+- **Update arcs (an extension).** When a document is filed, `match` also asks, in the same request, whether it amends, replaces or
+  withdraws the notes whose sources it names or that share rare values with it (`classifier/update`, a Noul and a Choice each, at
+  most 10 notes). Above 0.6 the code writes `changes` and `changed_by` in the frontmatter of both notes (`checked_on` on the
+  others whose sources it names, only once the wiki has an arc and when it names those of at most 3 notes). At answer time the researcher reads, in code, the notes of the
+  later documents after the notes they changed, inside the room of the notes, and a status line for each note with arcs; no LLM
+  call is added. See the library guide, "Update arcs".
 - **`relate` extends the preprint.** See-also links were outside the preprint;
   the paper describes them. The candidates also include up to 10 notes anywhere in the wiki
   that share rare values (codes, amounts, dates, names held by few notes) with the note, skipping notes that

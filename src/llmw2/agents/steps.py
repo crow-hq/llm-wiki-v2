@@ -38,12 +38,12 @@ from typing import Any, Literal, TypeVar
 import yaml
 from pydantic import BaseModel
 
-from llmw2.agents import lexical, linking
+from llmw2.agents import arcs, lexical, linking
 from llmw2.agents import steps_classic as classic
 from llmw2.agents import steps_crow as crow
 from llmw2.agents.base import Decision
 from llmw2.agents.data import Candidate, NoteDraft, Route, Source
-from llmw2.agents.prompts import ANSWER_REASON, Prompts
+from llmw2.agents.prompts import ANSWER_REASON, UPDATE, Prompts
 from llmw2.agents.state import STATE_VERSION, source_state
 from llmw2.agents.tokens import token_bound
 from llmw2.bundle.tree import Folder, Note, slugify
@@ -114,6 +114,8 @@ class StepContext:
     # the notes `relate` will be given if the document becomes a new note: CROW's `match` asks about them in its own request,
     # and `relate` takes those answers for the same state and question (None: each step asks its own)
     relate_ahead: crow.RelateAhead | None = field(default=None, repr=False)
+    # the notes the document may change (`agents.arcs`): CROW's `match` asks about them in its own request (None: no question)
+    update_ahead: arcs.UpdateAhead | None = field(default=None, repr=False)
     # while asking, on a model whose window is known (Ollama's `num_ctx`): the window in tokens. The prompt of the answer that
     # `token_bound` says does not fit in it is not sent: `PromptOverWindow`, and the researcher makes it shorter. None: no guard
     window: int | None = None
@@ -368,8 +370,9 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
     model (CROW only), temperature, seed, pinned providers, the CROW thresholds, `max_depth`, `max_links`, `mode`,
     `summarize`, the size of the state routing reads (`state_chars`, `STATE_VERSION`), how much one
     call reads and how long a note may be (`effective_read_chars`, `effective_note_chars`, and `note_length` unless fixed),
-    `SUMMARY_VERSION`, and `relate_rare_values`, `answer_conflicts` and `strict_new_folders` when switched off, `answer_sources` when on,
-    the template `answer_reasoning` reads when on, `link_scope` and `overflow_folder` when set. Keys, addresses, timeouts,
+    `SUMMARY_VERSION`, and `relate_rare_values`, `answer_conflicts`, `strict_new_folders` and `answer_sources` when switched off,
+    the template `answer_reasoning` reads when on, in CROW the questions about update arcs with their threshold (`agents.arcs`),
+    `link_scope` and `overflow_folder` when set. Keys, addresses, timeouts,
     `crow.joint_match_relate`, output caps (`crow.fallback_reply_tokens`), attempts, other sizes, concurrency and logs do not change the
     decisions: not in it.
     """
@@ -405,10 +408,12 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
         decisive["answer_conflicts"] = False
     if not cfg.strict_new_folders:
         decisive["strict_new_folders"] = False
-    if cfg.answer_sources:
-        decisive["answer_sources"] = True
+    if not cfg.answer_sources:
+        decisive["answer_sources"] = False
     if cfg.answer_reasoning:
         decisive["answer_reasoning"] = prompts.load(ANSWER_REASON)
+    if cfg.mode == "crow":  # the update arcs CROW's match asks about: the questions, the threshold and the start of the document read
+        decisive["updates"] = {"prompt": prompts.load(UPDATE), "tau": arcs.TAU, "source_chars": arcs.SOURCE_CHARS}
     if cfg.link_scope != "wiki":
         decisive["link_scope"] = cfg.link_scope
     if cfg.overflow_folder:

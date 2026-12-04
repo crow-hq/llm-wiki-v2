@@ -316,7 +316,8 @@ class Memory:
 
             Use it for a name, a code, a quoted phrase or keywords when you will read the notes yourself with `read_note`; to
             get an answer to a question, use `recall`. Fast: no model is called. Returns up to k notes, each with
-            its path, title, summary and rank. While the memory's index is being built (once, on a large memory) the notes may be
+            its path, title, summary and rank, and `passages`: the words of its sources that match the query best, as written there
+            (facts the note may have left out). While the memory's index is being built (once, on a large memory) the notes may be
             partial: a last line of the result says so (and `partial` beside the structured `result`).
             """
             return cast(list[dict[str, Any]], listed(guarded(lambda: self.live().search(query, k=k, where=where))))
@@ -804,13 +805,17 @@ def counts(st: dict[str, Any]) -> dict[str, Any]:
 
 def with_client(wiki: Wiki, relay: Relay, kind: type[Wiki] | None = None) -> Wiki:
     """`wiki` with the client's models, whose calls `relay` hands to the client, as a `kind` (a `Wiki`). In hybrid, with a classifier
-    ready in the settings, the client writes and the wiki's own classifier decides: only the writing comes back as requests."""
+    ready in the settings, the client writes and the wiki's own classifier decides: only the writing comes back as requests. It shares the
+    raw copies' passages that `wiki`'s answers keep (`researcher.Sources`)."""
     make = kind or Wiki
     tracker = UsageTracker()  # the client's plan pays: nothing to count here
     if wiki.cfg.mcp_models == "hybrid" and wiki.cfg.classifier.ready:
         cfg = wiki.cfg.model_copy(update={"mode": "crow", "llm": LLM_CONFIG.model_copy()})
-        return make(cfg, llm=RelayLLM(relay, tracker))
-    return make(relayed(wiki.cfg), llm=RelayLLM(relay, tracker), classifier=RelayClassifier(relay, tracker))
+        made = make(cfg, llm=RelayLLM(relay, tracker))
+    else:
+        made = make(relayed(wiki.cfg), llm=RelayLLM(relay, tracker), classifier=RelayClassifier(relay, tracker))
+    made._sources = wiki._sources  # `answer_sources`: the passages already counted, not counted again for each job
+    return made
 
 
 def tool(server: MCPServer, annotations: ToolAnnotations) -> Callable[[F], F]:

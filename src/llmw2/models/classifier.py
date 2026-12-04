@@ -17,6 +17,7 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import re
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -57,6 +58,7 @@ class Classifier(HttpModel):
         self.attempts = cfg.attempts
         self.provider = NAMES.get(cfg.provider, cfg.provider)
         self.cache = cache  # answers kept by the hash of the request; neither text nor errors are stored
+        self.most: int | None = None  # the questions a request may hold, once the server said it (`_asked`); None: not known
 
     def require_key(self) -> None:
         """ConfigError, not ModelError, when the key is missing: every caller falls back to the LLM on a ModelError,
@@ -106,50 +108,92 @@ class Classifier(HttpModel):
         if not 2 <= len(options) <= MAX_OPTIONS:
             raise ModelError(f"a choice needs 2..{MAX_OPTIONS} options, got {len(options)}")
         answer = self.ask(state, {"q": {"type": "choice", "instructions": instructions, "criteria": options}}, op=op)["q"]
-        try:
-            probabilities = {str(k): float(v) for k, v in answer["probabilities"].items()}
-            return ChoiceAnswer(str(answer["choice"]), probabilities, confidence(probabilities, len(options)))
-        except (KeyError, TypeError, ValueError, AttributeError) as e:
-            raise ModelError(f"malformed choice answer: {answer!r}") from e
+        return _choice(answer, len(options))
 
     def nouls(self, state: str, questions: dict[str, str], *, op: str = "") -> dict[str, float]:
         """Probability that each statement holds, batched so every request fits the context."""
-        result: dict[str, float] = {}
-        for batch in self._batches(state, questions):
-            result.update(self._nouls(state, batch, op))
-        return result
+        answers = self._batched(state, {k: {"type": "noul", "instructions": q} for k, q in questions.items()}, op)
+        return {key: _noul(answer) for key, answer in answers.items()}
 
-    def _nouls(self, state: str, batch: dict[str, str], op: str) -> dict[str, float]:
-        """One batch. A server that refuses it for more questions than it takes (the local one takes 64), or for a context
-        it exceeds (characters are a guess at tokens), gets it in halves."""
+    def nouls_and_choices(
+        self, state: str, nouls: dict[str, str], choices: dict[str, tuple[str, dict[str, str]]], *, op: str = ""
+    ) -> tuple[dict[str, float], dict[str, ChoiceAnswer]]:
+        """`nouls` (key -> statement) and `choices` (key -> (instructions, options)) against the same state, batched as `nouls` batches
+        them: one request when they fit. The probability of each statement, and the answer of each Choice."""
+        specs: dict[str, dict[str, Any]] = {k: {"type": "noul", "instructions": q} for k, q in nouls.items()}
+        for key, (instructions, options) in choices.items():
+            if not 2 <= len(options) <= MAX_OPTIONS:
+                raise ModelError(f"a choice needs 2..{MAX_OPTIONS} options, got {len(options)}")
+            specs[key] = {"type": "choice", "instructions": instructions, "criteria": options}
+        answers = self._batched(state, specs, op)
+        return {k: _noul(answers[k]) for k in nouls}, {k: _choice(answers[k], len(choices[k][1])) for k in choices}
+
+    def _batched(self, state: str, questions: dict[str, dict[str, Any]], op: str) -> dict[str, dict[str, Any]]:
+        answers: dict[str, dict[str, Any]] = {}
+        for batch in self._batches(state, questions):
+            answers.update(self._asked(state, batch, op))
+        return answers
+
+    def _asked(self, state: str, batch: dict[str, dict[str, Any]], op: str) -> dict[str, dict[str, Any]]:
+        """One batch. A server that refuses it for more questions than it takes (the local one takes 64) gets it in requests of that
+        many, the number its refusal names, kept (`most`) so that `_batches` never sends it more again; when the refusal names no
+        number, or for a context it exceeds (characters are a guess at tokens), it gets it in halves."""
         try:
-            answers = self.ask(state, {k: {"type": "noul", "instructions": q} for k, q in batch.items()}, op=op)
+            return self.ask(state, batch, op=op)
         except ModelError as e:
-            if len(batch) < 2 or not (_too_many_questions(e) or "context size has been exceeded" in str(e).lower()):
+            too_many = _too_many_questions(e)
+            if len(batch) < 2 or not (too_many or "context size has been exceeded" in str(e).lower()):
                 raise
             keys = list(batch)
-            half = len(keys) // 2
-            first, second = {k: batch[k] for k in keys[:half]}, {k: batch[k] for k in keys[half:]}
-            return {**self._nouls(state, first, op), **self._nouls(state, second, op)}
-        out: dict[str, float] = {}
-        for key, answer in answers.items():
-            try:
-                out[key] = float(answer["noul"])
-            except (KeyError, TypeError, ValueError) as e:
-                raise ModelError(f"malformed noul answer: {answer!r}") from e
-        return out
+            size = len(keys) // 2
+            parts = [keys[:size], keys[size:]]
+            if too_many and (most := _most_questions(e)) is not None and most < len(keys):
+                self.most = most if self.most is None else min(self.most, most)
+                parts = [keys[at : at + most] for at in range(0, len(keys), most)]
+            out: dict[str, dict[str, Any]] = {}
+            for part in parts:
+                out.update(self._asked(state, {k: batch[k] for k in part}, op))
+            return out
 
-    def _batches(self, state: str, questions: dict[str, str]) -> list[dict[str, str]]:
+    def _batches(self, state: str, questions: dict[str, dict[str, Any]]) -> list[dict[str, dict[str, Any]]]:
+        """The questions in groups that fit `request_chars` with the state, and the number of questions the server takes once it said
+        it (`most`): a question counts its text and its options."""
         budget = max(self.request_chars - len(state), 1)
-        batches: list[dict[str, str]] = [{}]
+        batches: list[dict[str, dict[str, Any]]] = [{}]
         used = 0
         for key, question in questions.items():
-            if batches[-1] and used + len(question) > budget:
+            size = len(question["instructions"]) + sum(len(k) + len(v) for k, v in (question.get("criteria") or {}).items())
+            if batches[-1] and (used + size > budget or (self.most is not None and len(batches[-1]) >= self.most)):
                 batches.append({})
                 used = 0
             batches[-1][key] = question
-            used += len(question)
+            used += size
         return [b for b in batches if b]
+
+
+def _noul(answer: Any) -> float:
+    try:
+        return float(answer["noul"])
+    except (KeyError, TypeError, ValueError) as e:
+        raise ModelError(f"malformed noul answer: {answer!r}") from e
+
+
+def _choice(answer: Any, options: int) -> ChoiceAnswer:
+    try:
+        probabilities = {str(k): float(v) for k, v in answer["probabilities"].items()}
+        return ChoiceAnswer(str(answer["choice"]), probabilities, confidence(probabilities, options))
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise ModelError(f"malformed choice answer: {answer!r}") from e
+
+
+_MOST = re.compile(r"must (?:contain|be an object of) 1\s*(?:-|\N{EN DASH}|\\[u]2013|\.\.)\s*(\d+)")
+
+
+def _most_questions(e: ModelError) -> int | None:
+    """The questions a request may hold, as a refusal for too many names them ("1-64 fields", "1..16 questions"); None if it names
+    none."""
+    found = _MOST.search(str(e).lower())
+    return int(found.group(1)) if found and int(found.group(1)) > 0 else None
 
 
 def _too_many_questions(e: ModelError) -> bool:

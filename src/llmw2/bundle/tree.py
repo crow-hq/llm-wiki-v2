@@ -86,6 +86,9 @@ class Note:
     # the file as the store last read or wrote it (modification time, size, inode): None for a note not on disk yet.
     # The store writes a note only if its file still has this stamp (see `WikiStore._save`)
     stamp: tuple[int, int, int] | None = field(default=None, repr=False)
+    # the lines its update arcs give a reader (`agents.arcs.status`), set only on the copies an answer reads: "" everywhere else, so
+    # the text the ingestion reads (ranking, consolidation, the writer's prompts) never holds them
+    status: str = field(default="", repr=False)
 
     @property
     def slug(self) -> str:
@@ -115,7 +118,7 @@ class Note:
         return split_see_also(self.body)[0]
 
     def full_text(self) -> str:
-        return f"Title: {self.title}\nSummary: {self.summary}\n\n{self.main_body()}".strip()
+        return f"Title: {self.title}\nSummary: {self.summary}\n{self.status}\n{self.main_body()}".strip()
 
     def compact(self, max_chars: int) -> str:
         return self.full_text()[:max_chars]
@@ -238,6 +241,62 @@ def matching(root: Folder, where: dict[str, Any]) -> Folder:
         return out
 
     return copy(root, None)
+
+
+CHANGES, CHANGED_BY = "changes", "changed_by"  # the update arcs of a note's frontmatter, both ways (see `agents.arcs`)
+ARC_TYPES = ("amends", "replaces", "withdraws")
+
+
+def _points(entry: Any) -> bool:
+    """Whether an entry of an arc list names a note (a mapping whose `note` is a bundle path), whatever else it holds."""
+    return isinstance(entry, dict) and isinstance(entry.get("note"), str) and bool(entry["note"])
+
+
+def arcs_of(frontmatter: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """The update arcs of a note under `key` (`changes` or `changed_by`) that can be read: a mapping with the `note` it points to and
+    a `type` of ARC_TYPES. Any other entry (damaged, or written another way) is left out; a note without the key has none."""
+    entries = frontmatter.get(key)
+    return [e for e in entries if _points(e) and e.get("type") in ARC_TYPES] if isinstance(entries, list) else []
+
+
+def arc_targets(frontmatter: dict[str, Any]) -> list[str]:
+    """The notes the arcs of a note name, sorted, once each (its own path for an arc between two of its sources)."""
+    return sorted({e["note"] for key in (CHANGES, CHANGED_BY) if isinstance(v := frontmatter.get(key), list) for e in v if _points(e)})
+
+
+def arcs_remapped(frontmatter: dict[str, Any], remap: Callable[[str], str]) -> dict[str, list[Any]]:
+    """The arc lists of a note whose entries name a note `remap` moves, with those entries pointed through it (copies, the
+    frontmatter untouched); {} when no entry moves."""
+    out: dict[str, list[Any]] = {}
+    for key in (CHANGES, CHANGED_BY):
+        entries = frontmatter.get(key)
+        if isinstance(entries, list):
+            moved = [{**e, "note": remap(e["note"])} if _points(e) else e for e in entries]
+            if moved != entries:
+                out[key] = moved
+    return out
+
+
+def arcs_without(frontmatter: dict[str, Any], gone: Callable[[str], bool]) -> dict[str, list[Any]]:
+    """The arc lists of a note with the entries that name a note `gone` says left out (copies; an empty list: the key goes);
+    {} when no entry names one."""
+    out: dict[str, list[Any]] = {}
+    for key in (CHANGES, CHANGED_BY):
+        entries = frontmatter.get(key)
+        if isinstance(entries, list):
+            kept = [e for e in entries if not (_points(e) and gone(e["note"]))]
+            if len(kept) < len(entries):
+                out[key] = kept
+    return out
+
+
+def set_arcs(frontmatter: dict[str, Any], lists: dict[str, list[Any]]) -> None:
+    """Put the arc lists `arcs_remapped` or `arcs_without` gave in a frontmatter: an empty one takes its key away."""
+    for key, entries in lists.items():
+        if entries:
+            frontmatter[key] = entries
+        else:
+            frontmatter.pop(key, None)
 
 
 def split_see_also(body: str) -> tuple[str, list[str]]:

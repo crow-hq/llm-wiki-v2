@@ -58,14 +58,18 @@ Noul = dict[str, float] | Callable[[str], float]
 
 def step_of(op: str, key: str) -> str:
     """The step a question of a request is for: a request of CROW's match that also asks the relate questions of the note to be
-    (op JOINT_OP) has match questions under keys m* and relate questions under keys r*; any other request is for its op."""
-    return ("match" if key.startswith("m") else "relate") if op == JOINT_OP else op
+    (op JOINT_OP) has match questions under keys m* and relate questions under keys r*, and the questions about the notes the
+    document may change (`agents.arcs`) under keys u* (a Noul) and v* (a Choice), step "update"; any other request is for its op."""
+    if op != JOINT_OP:
+        return op
+    return {"m": "match", "u": "update", "v": "update"}.get(key[:1], "relate")
 
 
 class FakeClassifier(Classifier):
     """Scripted typed answers.
 
-    `choices[op]` is a queue of (choice, probabilities, confidence).
+    `choices[op]` is a queue of (choice, probabilities, confidence); the Choice of the update arcs (step "update") is the first
+    option, "amend", when none is queued.
     `nouls[op]` maps a substring of the question (e.g. a note title) to a probability,
     first match wins, default 0.0; or is a function of the question text.
     """
@@ -95,9 +99,14 @@ class FakeClassifier(Classifier):
         answers: dict[str, dict[str, Any]] = {}
         for key, question in questions.items():
             if question["type"] == "choice":
-                if not self.choices.get(op):
-                    raise AssertionError(f"FakeClassifier: no scripted choice left for {op!r}")
-                choice, probabilities, confidence = self.choices[op].pop(0)
+                step = step_of(op, key)
+                if step == "update" and not self.choices.get(step):
+                    first = next(iter(question["criteria"]))
+                    answers[key] = {"type": "choice", "choice": first, "probabilities": {first: 1.0}, "confidence": 1.0}
+                    continue
+                if not self.choices.get(step):
+                    raise AssertionError(f"FakeClassifier: no scripted choice left for {step!r}")
+                choice, probabilities, confidence = self.choices[step].pop(0)
                 unknown = {choice, *probabilities} - set(question["criteria"])
                 if unknown:
                     raise AssertionError(f"FakeClassifier: {unknown} not among options {list(question['criteria'])}")

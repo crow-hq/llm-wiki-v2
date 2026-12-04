@@ -51,8 +51,10 @@ def raws(bundle: Path) -> list[Path]:
 
 
 def snapshot(bundle: Path) -> dict[str, bytes]:
-    """Every file of the bundle, to prove a failed operation wrote nothing."""
-    files = [p for p in sorted(bundle.rglob("*")) if p.is_file() and p.relative_to(bundle).as_posix() != LOCK_FILE]
+    """Every file of the bundle, to prove a failed operation wrote nothing; the caches aside (`.llmw2/cache`: the index of the passages
+    an answer reads is made by its first answer, whatever comes of it)."""
+    rels = [(p, p.relative_to(bundle).as_posix()) for p in sorted(bundle.rglob("*")) if p.is_file()]
+    files = [p for p, rel in rels if rel != LOCK_FILE and not rel.startswith(".llmw2/cache/")]
     return {str(p.relative_to(bundle)): p.read_bytes() for p in files}
 
 

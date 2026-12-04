@@ -45,6 +45,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
@@ -55,13 +56,13 @@ from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any, ParamSpec, Self, TypeVar
 
 from llmw2 import filer as _filer
-from llmw2.agents import echo, grouping, lexical, steps_crow
+from llmw2.agents import echo, grouping, lexical, reading, steps_crow
 from llmw2.agents.ahead import Answers, Late
 from llmw2.agents.base import Decision
 from llmw2.agents.data import Candidate, FolderPlan, Source, SplitPlan
 from llmw2.agents.librarian import IngestResult, Librarian, Prepared
 from llmw2.agents.prompts import Prompts
-from llmw2.agents.researcher import Answer, Researcher
+from llmw2.agents.researcher import Answer, Researcher, Sources
 from llmw2.agents.steps import CLASSIC, CROW, StepContext, Steps, check_extract, holding
 from llmw2.audit import (
     AUDIT_MIN,
@@ -103,6 +104,7 @@ from llmw2.models.classifier import Classifier
 from llmw2.models.embedder import HttpEmbedder
 from llmw2.models.llm import LLM, ollama_num_ctx, window_read_chars
 from llmw2.models.usage import UsageReport, UsageTracker
+from llmw2.passageindex import MAKING_S, Making
 from llmw2.search import VECTORS_FILE, Embedder, Hit, Hits, NoteSearch, VectorCache
 from llmw2.search import Pending as SearchPending
 
@@ -110,6 +112,7 @@ if TYPE_CHECKING:
     from llmw2.searchindex import Linked
 
 PLAN_DEPTH = 3  # levels `plan` may lay out (and never below max_depth)
+SEARCH_PASSAGES = 3_000  # `search_passages`: the characters of the passages of its sources a hit of `search` carries at most
 PLAN_OPENING = 220  # characters of each document's opening `plan` reads
 PLAN_REPLY_CHARS = 8_000  # about 40 folders, each a path and a one-line description
 PLAN_BATCH = 50  # documents per plan: the batch size the plan was measured with
@@ -320,7 +323,8 @@ class Wiki:
             fusion=cfg.embedder.fusion,
         )
         # what a section of this process writes goes into the search index before the call returns (and before the journal is told)
-        self.store.on_written = lambda written: self._search.written(self.store, written)
+        self._sources = Sources(self.store.root)  # `answer_sources`, `search_passages`: the passages of the raw copies, on disk
+        self.store.on_written = self._written
         self._preparing = threading.BoundedSemaphore(cfg.concurrency)
         self._hub: Hub | None = None  # the journal of this bundle in this process, taken by the first `remember`, `status` or `drain`
         self._hub_lock = threading.Lock()  # threads that first use the wiki together take one reference to the hub, not one each
@@ -330,6 +334,13 @@ class Wiki:
         if cfg.mode == "crow" and classifier is None:
             cache = SqliteCache(cfg.bundle / CACHE_FILE) if cfg.classifier.cache else None
             self.classifier = Classifier(cfg.classifier, self.tracker, cache=cache)
+
+    def _written(self, written: list[str] | None) -> None:
+        """What a section of this process wrote: into the search index and the passages' index before the call returns (and before
+        the journal is told)."""
+        self._search.written(self.store, written)
+        if self.cfg.answer_sources or self.cfg.search_passages:  # with neither, the passages' index is never made
+            self._sources.written(self.store, written)
 
     def close(self) -> None:
         """Stop the filer of this wiki (the section it is in is let to end; an entry it is still preparing, before the wiki's lock, is
@@ -349,6 +360,7 @@ class Wiki:
             if hub is not None:
                 release(hub)
         self._search.close()
+        self._sources.close()
         self.llm.close()
         if self.classifier is not None:
             self.classifier.close()
@@ -374,7 +386,9 @@ class Wiki:
 
     def researcher(self) -> Researcher:
         """A fresh Researcher for one question, running this wiki's steps."""
-        return Researcher(self.store, self.llm, self.prompts, self.cfg, self.steps, self.classifier, self._search)
+        return Researcher(
+            self.store, self.llm, self.prompts, self.cfg, self.steps, self.classifier, self._search, self._sources, self.redact
+        )
 
     def init(self) -> None:
         self.store.init()
@@ -1389,8 +1403,10 @@ class Wiki:
         index does not have yet may be read and cited as `pending:<id>` (`Answer.citations`, `read_note`), until the index has its
         note or a purge forgets it. With no `where`, CROW reads only the notes the search finds, from their files: the tree of the wiki is
         loaded only when the search finds none and the answer navigates the folders, which it does not while the search index is being
-        built (`Answer.partial`: none found, the answer says so). In classic mode the answer navigates the folders, and does not see
-        what `remember` keeps."""
+        built (`Answer.partial`: none found, the answer says so), and with `answer_sources` (on by default), once, for the sources the
+        wiki's notes cite, whose passages the answer reads too (ranked in the passages' index on disk, `passageindex.PassageIndex`; while
+        it is being made, MAKING_S seconds of the answer at most, or when its file fails, the passages of the copies of the notes found,
+        read then, a fallback in the trace). In classic mode the answer navigates the folders, and does not see what `remember` keeps."""
         if not question.strip():
             raise InputError("empty question")
         self._require_classifier()
@@ -1406,9 +1422,17 @@ class Wiki:
             return self.researcher().ask(question, where, pending)
         return self.researcher().ask(question, where, pending, day=day)
 
-    def search(self, query: str, k: int = 8, where: dict[str, Any] | None = None) -> Hits:
+    def search(self, query: str, k: int = 8, where: dict[str, Any] | None = None, passages: int | None = None) -> Hits:
         """The best `k` notes for `query` (8 by default, as the command line, the HTTP API and the MCP tool), with no model call
         of the library. `where` restricts it as in `ask`.
+
+        With `search_passages` (on by default; `passages`, when given, says how many characters, 0 for none), each hit also carries in
+        `Hit.passages` at most SEARCH_PASSAGES characters of the sources its note cites, word for word: the passages of its latest raw
+        copies (`reading.windows`) that match the query best by BM25 over those copies, best first, none its note already says word for
+        word, as `answer_sources` reads them (the same index on disk, `passageindex.PassageIndex`, which a search gives MAKING_S seconds
+        at most to be made or brought up to the raw folder: past them, or when its file fails, the copies of the hits are read then), each
+        through `redact` as the hit's title and summary. A note rewrites its sources: a caller that reads the hits instead of asking gets
+        the facts the rewriting left out. The order of the hits does not change, and no model is called; a pending entry has none.
 
         BM25 on each note (title, summary and body, without See also). With an `embedder` the first `k - 1` come from the
         nearest by meaning and one from BM25, no note twice, the rest filled in the order of meaning; the vectors are kept
@@ -1444,8 +1468,33 @@ class Wiki:
                 self.store, query, k, where, lambda building: [self._pending_hit(p) for p in self._pending(where, building)], began
             )
         hits = Hits(Hit(rel, title, summary, i) for i, (rel, title, summary) in enumerate(found, 1))
+        chars = (SEARCH_PASSAGES if self.cfg.search_passages else 0) if passages is None else passages
+        if chars > 0 and hits:
+            try:  # the index made, or brought up to the raw folder, in MAKING_S seconds at most
+                best = self._sources.best(self.store, time.monotonic() + MAKING_S)
+                hits = Hits(replace(h, passages=self._passages(query, h.path, chars, best, self._sources.copies)) for h in hits)
+            except (sqlite3.Error, Making) as e:  # being made, or its file failed (locked past its wait, a full disk): copies read now
+                level = logging.INFO if isinstance(e, Making) else logging.WARNING
+                log.log(level, "the search reads the sources of its hits without the passages' index: %s", e)
+                read = self._sources.read
+                hits = Hits(replace(h, passages=self._passages(query, h.path, chars, reading.best_passages, read)) for h in hits)
         hits.partial = found.partial
         return hits
+
+    def _passages(
+        self, query: str, path: str, chars: int, best: Callable[..., list[tuple[Any, int, str]]], sourced: Callable[..., Any]
+    ) -> tuple[str, ...]:
+        """`search` with passages: those of the sources of the note at `path` (`sourced`: `Sources.copies`, or `Sources.read` without
+        the index) that match `query` best, in at most `chars` characters (`best`: `Sources.best`, or `reading.best_passages`), each
+        through `redact` as the hit's title and summary; none for a pending entry or a note gone or not readable since the search."""
+        if path.startswith(PENDING):
+            return ()
+        try:
+            note = self.store.read(path)
+        except (OSError, ValueError, InputError):
+            return ()
+        copies, _ = sourced(self.store, [note])
+        return tuple(self._redacted(text) for _, _, text in best(query, copies, chars))
 
     def build_index(self) -> None:
         """Build the search index and return once it is whole, however long that takes. The step to run before a wiki is opened to
@@ -1455,8 +1504,13 @@ class Wiki:
         it, and goes on from its lots if that one stops. Run while users search, it only ends their partial answers sooner. With the
         index already whole, it returns at once. `OSError` when the index file cannot be written (a folder that cannot be written, a
         full disk, a file where the folder goes): the index would be kept in memory only. The vectors of an `embedder` are not part of
-        it: a search embeds the notes that have none yet."""
+        it: a search embeds the notes that have none yet. With `answer_sources` or `search_passages`, the passages' index of the raw
+        copies (`passageindex.PassageIndex`) is brought up to the raw folder too, with what each note says of its copies, so that no first
+        answer splits them or reads them."""
         self._search.complete(self.store)
+        if self.cfg.answer_sources or self.cfg.search_passages:
+            self._sources.passages.sync(self.store, again=True)
+            self._sources.prime(self.store, self.store.load().all_notes(), sync=False)
 
     def _pending(self, where: dict[str, Any] | None = None, building: bool | None = None) -> list[Pending]:
         """The entries of the journal a search shows (`Hub.searchable`), less those whose note the index has, and those done whose note
@@ -2224,6 +2278,7 @@ class Wiki:
                     hub.files_done.add(tomb[0])
                 with waits.wait() as wait:
                     index_done = self._search.forget(self.store, wait)  # and the vectors' journal is cut
+                index_done &= self._sources.forget(self.store)  # the passages of the copies purged, from the files of their index
                 # the journal (seal, reuse, `O`) is the filer's, as for a delete: the tombstone is durable, the call does not pay the seal
                 report.pending = [*([] if wiped else ["undo"]), "journal", *([] if index_done else ["index"])]
                 self._hand_over()
@@ -2329,6 +2384,7 @@ class Wiki:
         else:
             with waits.wait() as wait:
                 index_done = self._search.forget(self.store, wait)
+        index_done &= self._sources.forget(self.store)  # the passages of the copies purged, from the files of their index
         return _filer.close_forget(hub, tomb, complete=index_done) and index_done
 
     def _purge(

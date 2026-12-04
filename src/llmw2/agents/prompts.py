@@ -24,10 +24,11 @@ from pathlib import Path
 _PLACEHOLDER = re.compile(r"\{\{\s*([\w/]+)\s*\}\}")
 _HEADER = re.compile(r"\A<!--.*?-->\r?\n", re.DOTALL)
 _PACKAGE = resources.files("llmw2.agents") / "prompts"
-# the template only an option off by default reads (`answer_reasoning`): not in `fingerprint`, so the hash of the default stays what it
-# was; `decision_hash` takes it when the option is on
+# the templates only some configurations read: not in `fingerprint`, so the hash of the others stays what it was; `decision_hash` takes
+# each where it is read: the one of `answer_reasoning` when the option is on, the questions about update arcs in CROW mode
 ANSWER_REASON = "researcher/answer_reason"  # `answer_reasoning`: put after the answer's template
-OPTIONAL = frozenset({ANSWER_REASON})
+UPDATE = "classifier/update"  # CROW: what the match asks about the notes a new document may change (`agents.arcs`)
+OPTIONAL = frozenset({ANSWER_REASON, UPDATE})
 
 
 class Prompts:

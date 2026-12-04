@@ -637,6 +637,8 @@ def _run(wiki: Wiki, args: argparse.Namespace) -> int:
             print(json.dumps([h.to_dict() for h in hits], indent=2))
         for h in [] if args.json else hits:
             print(f"{h.rank}. {h.path} — {h.title}" + (f": {h.summary}" if h.summary else ""))
+            for passage in h.passages:  # `search_passages`: the words of its sources, indented under it
+                print("\n".join("   > " + line for line in passage.splitlines()))
     elif args.command == "index":
         wiki.build_index()
         print("search index complete")

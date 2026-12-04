@@ -80,7 +80,8 @@ class Answers:
 
 
 class AheadClassifier:
-    """The classifier as a step sees it, its `choice` and `nouls` going through `answers` (ahead, or in the section)."""
+    """The classifier as a step sees it, its `choice`, `nouls` and `nouls_and_choices` going through `answers` (ahead, or in the
+    section)."""
 
     def __init__(self, inner: Any, answers: Answers, *, ahead: bool) -> None:
         self._inner = inner
@@ -100,6 +101,14 @@ class AheadClassifier:
     def nouls(self, state: str, questions: dict[str, str], *, op: str = "") -> dict[str, float]:
         key = ("nouls", op, state, tuple(questions.items()))
         return dict(self._through(key, lambda: self._inner.nouls(state, questions, op=op)))
+
+    def nouls_and_choices(
+        self, state: str, nouls: dict[str, str], choices: dict[str, tuple[str, dict[str, str]]], *, op: str = ""
+    ) -> tuple[dict[str, float], dict[str, Any]]:
+        asked = tuple((k, i, tuple(o.items())) for k, (i, o) in choices.items())
+        key = ("nouls_and_choices", op, state, tuple(nouls.items()), asked)
+        probs, picked = self._through(key, lambda: self._inner.nouls_and_choices(state, nouls, choices, op=op))
+        return dict(probs), dict(picked)
 
 
 class AheadLLM:

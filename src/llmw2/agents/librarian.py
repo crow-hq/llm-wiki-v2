@@ -19,10 +19,10 @@ __copyright__ = (
 import logging
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any, Literal
 
-from llmw2.agents import echo, linking, note_checks, revisions, steps_classic, steps_crow
+from llmw2.agents import arcs, echo, linking, note_checks, revisions, steps_classic, steps_crow
 from llmw2.agents.ahead import AheadClassifier, AheadLLM, Answers
 from llmw2.agents.base import Decision, clean_tags, fields_conflict, omitted_headings, unique_objects
 from llmw2.agents.data import Candidate, NoteDraft, Route, Source
@@ -41,7 +41,7 @@ from llmw2.agents.steps import (
 )
 from llmw2.bundle.origin import content_hash
 from llmw2.bundle.sheets import brief
-from llmw2.bundle.store import WikiStore
+from llmw2.bundle.store import WikiStore, utc_now
 from llmw2.bundle.tree import Folder, Note, slugify, within_area, within_folder
 from llmw2.config import WikiConfig
 from llmw2.errors import ModelError, ReplyInvalid, StepError
@@ -364,6 +364,10 @@ class Librarian:
             related = related[: self.cfg.max_links]
             for other in related:
                 self.store.link(note, other)
+            updates, ctx.update_ahead = ctx.update_ahead, None
+            # the arcs of the notes the document changes (`agents.arcs`)
+            if updates is not None and updates.answers and (written := arcs.write(self.store, root, updates, note, ref["title"])):
+                ctx.decide("arcs", "code", f"{written} update arcs written")
             verb = ("Revised" if revised else "Merged") if action == "merged" else "Created"
             via = f", via {','.join(self.cfg.llm.pin_provider)}" if self.cfg.llm.pin_provider else ""
             kept = f", previous version archived at {archived}" if revised else ""
@@ -398,6 +402,7 @@ class Librarian:
         `refused`: the note of the origin that the revision and consolidate both turned down; it is not looked for again, and the match
         does not see it."""
         steps, ctx = self.steps, self.ctx
+        ctx.update_ahead = None  # a new version of a document the wiki holds is no other document: no question about what it changes
         if refused is None and (known := self._of_origin(root, read)) is not None:  # `file` records the decisions, once it is taken
             ctx.home = known.folder.rel if known.folder else ""
             route = Route(known.folder or root, False, [known.folder or root])
@@ -419,6 +424,7 @@ class Librarian:
         if len(mergeable) < len(pool):  # a note whose fields differ from the document's on a shared key is not merged into
             ctx.decide("match", "code", f"{len(pool) - len(mergeable)} excluded by fields")
         ctx.relate_ahead = self._relate_ahead(root, route, pool, cand)
+        ctx.update_ahead = self._update_ahead(root, route, read, cand)
         return route, pool, theirs, check_match(steps.match(ctx, mergeable, cand), mergeable), False
 
     def _of_origin(self, root: Folder, read: Source) -> Note | None:
@@ -462,6 +468,20 @@ class Librarian:
         if cfg.link_scope != "wiki":
             others = [n for n in others if near(n)]
         return steps_crow.RelateAhead(list(others), None if opened else folder.rel, rare=rare)
+
+    def _update_ahead(self, root: Folder, route: Route, read: Source, cand: Candidate) -> arcs.UpdateAhead | None:
+        """The notes the document may change (`agents.arcs`), found on the tree as it is before the document is filed, in the reach of
+        `link_scope` from the folder it is routed to: CROW's `match` asks about them. None unless the match is CROW's own and there is a
+        classifier, or when no note shares a rare value with the document."""
+        if self.steps.match is not steps_crow.match or self.ctx.classifier is None:
+            return None
+        allow: Callable[[Note], bool] | None = None
+        if self.cfg.link_scope != "wiki":
+            folder = route.folder
+            here = Note(folder.path / ".to-be.md", f"{folder.rel}/.to-be.md".lstrip("/"), {}, "", folder)
+            allow = partial(within_area if self.cfg.link_scope == "root" else within_folder, here)
+        found, naming = arcs.candidates(root, read.title or cand.title, read.text, allow)
+        return arcs.ahead_of(found, read.event_day or utc_now().date().isoformat(), naming)
 
     def rehearse(self, prepared: Prepared, root: Folder) -> None:
         """What `file` would ask the models first for `prepared` on `root` (the route, its LLM fallback, the match, the consolidation),

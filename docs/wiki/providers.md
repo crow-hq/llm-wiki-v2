@@ -212,10 +212,11 @@ served by Ollama on your machine. Nothing leaves the computer and nothing is pai
   a batch in code instead of asking the writer for a plan; `llm.note_steps` writes a note in short steps that code
   checks; `llm.note_language` keeps the note in the language of the source. Try them on a sample of your documents and
   keep what helps: they are off by default because a strong writer does better without them.
-- **Read more of the sources when answering: `answer_sources`.** With a local model a token costs time, not money, so the passages of
-  the sources of the notes the search found (`OKF_ANSWER_SOURCES=true`) are worth reading: the answer sees the words a note
-  summarised. It is off by default because with a hosted provider the prompt is paid by its tokens; the whole is never longer than the
-  notes alone, in characters nor in pieces. Recommended here, and what the benchmarks use.
+- **The answer reads the sources too: `answer_sources`.** On by default, with every provider: the answer reads the passages of the
+  wiki's sources that match the question best, so it sees the words a note summarised, and the whole is never longer than the notes
+  alone, in characters nor in pieces. `OKF_ANSWER_SOURCES=false` gives the notes alone. The hits of a search carry the passages of
+  their note's sources too (`search_passages`, `OKF_SEARCH_PASSAGES=false` to leave them out): with no model call, but a client
+  model that reads them finds less of its prompt in the provider's cache.
 - **The window is kept.** The wiki reads the model's window (`num_ctx`) as it opens and keeps every answer's prompt within it: the notes
   are composed again in a smaller room when a prompt would not fit, and no model is called with one that cannot. Nothing to set.
 - **Reasoning before the answer: `answer_reasoning`.** An option, off: the model writes its reasoning first, so the answer takes more

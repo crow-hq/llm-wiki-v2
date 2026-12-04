@@ -349,6 +349,7 @@ IRRELEVANT = {
     "upload_mb": {"upload_mb": 5},
     "concurrency": {"concurrency": 2},
     "usage_log": {"usage_log": Path("/tmp/usage.jsonl")},
+    "search-passages": {"search_passages": False},  # what a search shows, not how a note is filed
 }
 
 

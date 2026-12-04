@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 """What an answer reads of the notes found, in code: the notes within the room of its prompt (`within`), whole while they fit, the
-rest in part (`excerpt`), the question with the day it is asked (`asked_on`), and with `answer_sources` passages of the sources of
-the notes found (`with_passages`). The one place that composes what the answer reads; `Researcher.ask` calls it.
+rest in part (`excerpt`), the question with the day it is asked (`asked_on`), with `answer_sources` passages of the sources of
+the wiki's notes (`with_passages`, ranked by `passageindex.PassageIndex`), and the order they are given in (`stable_order`). The one
+place that composes what the answer reads; `Researcher.ask` calls it.
 """
 
 from __future__ import annotations
@@ -14,11 +15,13 @@ __copyright__ = (
 )
 
 import re
+import sys
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from datetime import date
 from itertools import islice
+from typing import Any, TypeVar
 
 from llmw2.agents import dates, lexical
 from llmw2.agents.prompts import ANSWER_REASON, Prompts
@@ -26,12 +29,34 @@ from llmw2.agents.steps_classic import cut_notes
 from llmw2.agents.tokens import token_bound  # noqa: F401  (the bound of the tokens of a text: here with what composes the answer's prompt)
 from llmw2.bundle.tree import Note
 
+_K1, _B = lexical._K1, lexical._B
+
 NOTE_LEAST = 800  # characters a note needs to be worth reading in part (`within`): with less room, the last ones found are left out
 PIECE = 600  # a note read in part is read in pieces of about this many characters (`excerpt`)
 CUT_MARK = "[…]"  # the line where a note read in part leaves something out
 _PARAGRAPHS = re.compile(r"\n\s*\n")
 _WORDS = re.compile(r"[^\W\d_]{4,}")
 _PIECES = re.compile(r"[^\W\d]+|\d|[^\w\s]")
+
+
+# the end of what a line asks: a question mark (of any script), with the quotes or brackets that close after it
+_ASKED_END = re.compile(r"[?？؟;][\"'”’)\]」』]*(?=\s|$)")  # noqa: RUF001
+
+
+def focus(question: str) -> str:
+    """What a message asks, for the ranking of passages by their words (`with_passages`): its lines that ask (a question mark at the
+    end of a word), the last up to its last question mark, so that the instructions around a question ("answer on one line as …",
+    "reply only with …") do not rank; a message that asks nothing with a question mark (none, or another way of asking) is taken whole.
+    Then what follows its first colon, when what goes before it is a short lead of words only (at most six words of letters, no
+    digit, as "Question:") and what follows has at least three words. No call; the model reads the message whole."""
+    lines = [line.strip() for line in question.splitlines() if _ASKED_END.search(line)]
+    text = question.strip()
+    if lines:
+        last = lines[-1]
+        text = " ".join([*lines[:-1], last[: list(_ASKED_END.finditer(last))[-1].end()]])
+    head, sep, tail = text.partition(":")
+    lead = head.split()
+    return tail.strip() if sep and len(tail.split()) >= 3 and 0 < len(lead) <= 6 and all(w.isalpha() for w in lead) else text
 
 
 def pieces(text: str) -> int:
@@ -158,7 +183,6 @@ PASSAGE = 600  # a passage of a source (`with_passages`): whole lines of its tex
 PASSAGE_STEP = 300  # a passage starts at the start of a line about every this many characters; a longer line is split
 PASSAGES = 10  # the passages an answer reads take at most PASSAGES * PASSAGE characters, and no more than a third of its room
 MOST_PASSAGES = 2 * PASSAGES  # and they are no more than this many, however short
-RANK_K = 60  # the k of the Reciprocal Rank Fusion that ranks the passages (`best_passages`), as the search's
 _SENTENCE_END = re.compile(r"[.?!][\"')\]]*\s")
 PASSAGE_LABEL = "Source excerpt ({day}):"  # the line before a passage, read under the note that cites its source: the day of it
 PASSAGE_UNDATED = "Source excerpt:"  # the line before a passage of a source with no day
@@ -166,13 +190,13 @@ PASSAGE_UNDATED = "Source excerpt:"  # the line before a passage of a source wit
 
 @dataclass(frozen=True)
 class Copy:
-    """A raw copy whose passages an answer may read (`with_passages`): its path ("/raw/…"), its text, the note it is read
-    under, the first found that cites it, and the rank of that note among the notes found (`best_passages`; 0 the first)."""
+    """A raw copy whose passages an answer may read (`with_passages`): its path ("/raw/…"), its text (`best_passages`; "" for the
+    index on disk, `passageindex.PassageIndex`, which has it), and the note it is read under: the first note found that cites it, else
+    the first of the wiki."""
 
     raw: str
     text: str
     note: Note
-    rank: int = 0
 
 
 def _segments(text: str) -> list[tuple[str, bool]]:
@@ -193,18 +217,17 @@ def _segments(text: str) -> list[tuple[str, bool]]:
     return out
 
 
-def windows(text: str) -> list[tuple[int, str]]:
-    """The passages of a text, as (start, passage), whole lines with their line breaks: the text's lines (`_segments`, a long one in
-    parts joined by a space) joined again, a passage starting at the start of the line where each PASSAGE_STEP-th character falls and
-    taking the lines after it while the whole is at most PASSAGE characters, and a last one that ends where the text ends. `start`
-    is where it starts in the text so joined."""
+def _joined(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """The text as `windows` reads it, its lines (`_segments`) joined again by a line break, a long one's parts by a space, and its
+    passages as (start, length) in it."""
     segments = _segments(text)
     if not segments:
-        return []
+        return "", []
     starts, offset = [], 0
     for segment, _ in segments:
         starts.append(offset)
         offset += len(segment) + 1
+    joined = "".join(("\n" if new_line else " ") + segment if i else segment for i, (segment, new_line) in enumerate(segments))
     firsts, i = [0], 0
     for at in range(PASSAGE_STEP, max(1, offset - PASSAGE_STEP), PASSAGE_STEP):  # the segments' starts go up: one pointer
         while i + 1 < len(starts) and starts[i + 1] <= at:
@@ -218,23 +241,42 @@ def windows(text: str) -> list[tuple[int, str]]:
         firsts.append(last)
     out = []
     for i in firsts:
-        parts, size = [segments[i][0]], len(segments[i][0])
-        for segment, new_line in islice(segments, i + 1, None):
+        size = len(segments[i][0])
+        for segment, _ in islice(segments, i + 1, None):
             if size + 1 + len(segment) > PASSAGE:
                 break
-            parts.append(("\n" if new_line else " ") + segment)
             size += 1 + len(segment)
-        out.append((starts[i], "".join(parts)))
-    return out
+        out.append((starts[i], size))
+    return joined, out
+
+
+def windows(text: str) -> list[tuple[int, str]]:
+    """The passages of a text, as (start, passage), whole lines with their line breaks: the text's lines (`_segments`, a long one in
+    parts joined by a space) joined again, a passage starting at the start of the line where each PASSAGE_STEP-th character falls and
+    taking the lines after it while the whole is at most PASSAGE characters, and a last one that ends where the text ends. `start`
+    is where it starts in the text so joined."""
+    joined, spans = _joined(text)
+    return [(start, joined[start : start + size]) for start, size in spans]
+
+
+def _counts(joined: str, spans: list[tuple[int, int]]) -> list[Counter[str]]:
+    """The counts of the words of each passage (a word kept once, however many passages hold it)."""
+    return [Counter(map(sys.intern, lexical.words(joined[start : start + size]))) for start, size in spans]
+
+
+def _counted(text: str) -> tuple[str, list[tuple[int, int]], list[Counter[str]]]:
+    """A copy's text as `windows` joins it, its passages, and the counts of their words."""
+    joined, spans = _joined(text)
+    return joined, spans, _counts(joined, spans)
 
 
 def best_passages(question: str, copies: Sequence[Copy], chars: int) -> list[tuple[Copy, int, str]]:
-    """The passages of the copies (`windows`) that match the question best, in at most `chars` characters, best first: ranked by
-    Reciprocal Rank Fusion (RANK_K) of their rank by BM25 over all the passages and the rank of the note their copy is read under
-    (`Copy.rank`, the order of the notes found, which the search ranked by words and by meaning; the same for all the copies of a
-    note). At most MOST_PASSAGES; none with no word of the question, none that overlaps one taken of the same copy, none that its note
-    already says word for word; one that does not fit in what is left is passed over."""
-    found: dict[str, tuple[Copy, int, str]] = {}
+    """The passages of the copies (`windows` of `Copy.text`) that match the question best, in at most `chars` characters, best first:
+    ranked by their BM25 over the passages of all the copies, ties in the order of the copies, then of their passages. At most
+    MOST_PASSAGES; none with no word of the question, none that overlaps one taken of the same copy, none that the note its copy is read
+    under already says word for word; one that does not fit in what is left is passed over. What `passageindex.PassageIndex.best`
+    gives from its file, on an index of these copies alone."""
+    found: dict[str, tuple[Copy, int, str]] = {}  # in the order of the copies, then of their passages
     for i, copy in enumerate(copies):
         said = " ".join(copy.note.main_body().split())
         for start, text in windows(copy.text):
@@ -243,13 +285,9 @@ def best_passages(question: str, copies: Sequence[Copy], chars: int) -> list[tup
     if not found or chars < 1:
         return []
     scores = lexical.Bm25({key: Counter(lexical.words(text)) for key, (_, _, text) in found.items()}).scores(question)
-    kept = [k for k in found if scores[k] > 0]  # in the order of the copies, then of their passages
-    fused = {key: 1 / (RANK_K + found[key][0].rank + 1) for key in kept}  # the rank of its note, the same for all its passages
-    for rank, key in enumerate(sorted(kept, key=lambda k: -scores[k])):
-        fused[key] += 1 / (RANK_K + rank + 1)
     out: list[tuple[Copy, int, str]] = []
     left = chars
-    for key in sorted(kept, key=lambda k: -fused[k]):
+    for key in sorted((k for k in found if scores[k] > 0), key=lambda k: -scores[k]):
         copy, start, text = found[key]
         if len(text) <= left and not any(c is copy and s < start + len(text) and start < s + len(t) for c, s, t in out):
             out.append(found[key])
@@ -267,16 +305,23 @@ def with_passages(
     day_of_raw: Callable[[str], str | None],
     *,
     instructions: int = 0,
+    best: Callable[[str, Sequence[Copy], int], list[tuple[Copy, int, str]]] | None = None,
+    redact: Callable[[str], str] | None = None,
+    ranked: str | None = None,
+    first: Sequence[Copy] = (),
+    head: Callable[[Copy], tuple[Copy, int, str] | None] | None = None,
 ) -> tuple[list[Note], int]:
-    """The notes an answer reads (`within`) with passages of the sources of the notes found (`copies`, `best_passages`), and how
-    many passages: in at most PASSAGES * PASSAGE characters, and a third of `room`. Each passage is read under the note that cites
-    its source, after its text, with a line that gives the day of its source (PASSAGE_LABEL, PASSAGE_UNDATED with none): the
-    "### path" of the note it is read under names what to cite; a note not read gets its title, its summary and its passages. The
-    notes take the room the passages leave. The whole is never longer than `within` alone in `room`, in characters, nor in pieces
-    (`pieces`, about the tokens) than what `within` reads of `notes` less `instructions`: the pieces an option adds to the prompt
-    elsewhere, so that the lines that name the passages and those instructions are paid by the passages, never by the notes. The room of the
-    notes is lowered until the whole fits, else the last passages are left out; with none left, the notes are those of `within`.
-    The notes changed are copies, the files untouched."""
+    """The notes an answer reads (`within`) with passages of the sources of the wiki's notes (`copies`, ranked by `best`: the index on
+    disk, `passageindex.PassageIndex.best`; with none, `best_passages`), ranked on `ranked` (else the question), the sources of `first`
+    first (a passage each, `head` of one with no word of the question: by default its first passage), each through `redact` when given, and
+    how many passages: in at most PASSAGES * PASSAGE characters, and a third of `room`. Each passage is read under the note that cites its
+    source, after its text, with a line that gives the day of its source (PASSAGE_LABEL, PASSAGE_UNDATED with none): the "### path" of the
+    note it is read under names what to cite; a note not read gets its title, its summary and its passages. The notes take the room the
+    passages leave. The whole is never longer than `within` alone in `room`, in characters, nor in pieces (`pieces`, about the tokens) than
+    what `within` reads of `notes` less `instructions`: the pieces an option adds to the prompt elsewhere, so that the lines that name the
+    passages and those instructions are paid by the passages, never by the notes. A note that `within` reads whole is never left out for
+    them: it may be read in part, down to its title and its summary. The room of the notes is lowered until the whole fits, else the last
+    passages are left out; with none left, the notes are those of `within`. The notes changed are copies, the files untouched."""
     counted: dict[int, tuple[Note, int]] = {}  # the pieces of each note, by the note itself (kept, so that its id stays its own)
 
     def count(note: Note) -> int:
@@ -286,23 +331,42 @@ def with_passages(
 
     alone = within(question, notes, room)
     limit = sum(room_of(n) for n in alone)
+    given = {id(n) for n in notes}
+    kept = {n.rel for n in alone if id(n) in given}  # the notes read whole: the passages never leave one out
     most = sum(count(n) for n in within(question, notes, room)) - instructions
     days: dict[str, date | None] = {}
 
     def read(copy: Copy, text: str) -> str:
+        text = redact(text) if redact is not None else text
         if copy.raw not in days:
             days[copy.raw] = dates.day_of(day_of_raw(copy.raw))
         if (day := days[copy.raw]) is None:
             return f"{PASSAGE_UNDATED}\n\n{text}"
         return f"{PASSAGE_LABEL.format(day=day.isoformat())}\n\n{text}"
 
-    taken = [(c, s, read(c, t)) for c, s, t in best_passages(question, copies, min(PASSAGES * PASSAGE, room // 3))]
+    rank = best if best is not None else best_passages
+    asked = ranked or question
+    budget = min(PASSAGES * PASSAGE, room // 3)
+    lead: list[tuple[Copy, int, str]] = []
+    if first:  # a passage of each source of the set the question names (`subset.named`): its best, the best first, else its first
+        by_copy: dict[str, tuple[Copy, int, str]] = {}
+        for got in rank(asked, first, 10**7):
+            by_copy.setdefault(got[0].raw, got)
+        for c in first:
+            if c.raw not in by_copy and (start := head(c) if head is not None else _head(c)) is not None:
+                by_copy[c.raw] = start
+        for got in by_copy.values():
+            if sum(len(t) for _, _, t in lead) + len(got[2]) <= budget:
+                lead.append(got)
+    left = budget - sum(len(t) for _, _, t in lead)
+    rest = [(c, s, t) for c, s, t in rank(asked, copies, left) if not any(c is lc and s == ls for lc, ls, _ in lead)] if left > 0 else []
+    taken = [(c, s, read(c, t)) for c, s, t in [*lead, *rest]]
     whole = min(room, sum(room_of(n) for n in notes))
     while taken:
         space = whole - sum(len(block) + 2 for _, _, block in taken)
         step, last = 0, (-1, -1)
         for _ in range(8):  # the room of the notes is lowered by what the whole is over the limits, in characters
-            out = _with_blocks(within(question, notes, max(space, 0)), taken)
+            out = _with_blocks(_keeping(notes, within(question, notes, max(space, 0)), kept), taken)
             size, made = sum(room_of(n) for n in out), sum(count(n) for n in out)
             if size <= limit and made <= most:
                 return out, len(taken)
@@ -315,6 +379,21 @@ def with_passages(
             space -= step
         taken = taken[:-1]
     return alone, 0
+
+
+def _head(copy: Copy) -> tuple[Copy, int, str] | None:
+    """The first passage of a copy's text, as `best_passages` gives a passage."""
+    got = windows(copy.text) if copy.text.strip() else []
+    return (copy, got[0][0], got[0][1]) if got else None
+
+
+def _keeping(notes: Sequence[Note], read: list[Note], kept: set[str]) -> list[Note]:
+    """`read` (`within` of `notes`) with the notes of `kept` it leaves out, as their title, their summary and a cut mark, in the order
+    of `notes`."""
+    have = {n.rel: n for n in read}
+    if kept <= have.keys():
+        return read
+    return [have.get(n.rel) or replace(n, body=CUT_MARK) for n in notes if n.rel in have or n.rel in kept]
 
 
 def _ceil_div(a: int, b: int) -> int:
@@ -332,11 +411,36 @@ def _with_blocks(notes: list[Note], taken: Sequence[tuple[Copy, int, str]]) -> l
     for rel, items in under.items():
         text = "\n\n".join(block for _, _, block in sorted(items, key=lambda x: (x[0].raw, x[1])))
         if rel in at:
-            note = out[at[rel]]
-            out[at[rel]] = replace(note, body=f"{note.main_body()}\n\n{text}")
+            body = out[at[rel]].main_body()
+            out[at[rel]] = _as(_WithPassages, out[at[rel]], body=f"{body}\n\n{text}", passages_at=len(body) + 2)
         else:
-            out.append(replace(items[0][0].note, body=text))
+            out.append(_as(_WithPassages, items[0][0].note, body=text, passages_at=0))
     return out
+
+
+@dataclass(eq=False)
+class _WithPassages(Note):
+    """A note with passages of the sources after its text (`_with_blocks`): they start at `passages_at` in its body (0: a note read
+    only for its passages, with its title and summary). What follows them (a sheet's rows, `Researcher._with_rows`) goes with them."""
+
+    passages_at: int = 0
+
+
+@dataclass(eq=False)
+class _Passages(Note):
+    """The passages read under a note, as a note of their own (`stable_order` with `sources_last`): its "### path" names what to
+    cite; no title nor summary, which the note itself gives."""
+
+    def full_text(self) -> str:
+        return self.body.strip()
+
+
+_N = TypeVar("_N", bound=Note)
+
+
+def _as(kind: type[_N], note: Note, **changes: Any) -> _N:
+    """`note` as a `kind`, with `changes`: a copy, the note untouched."""
+    return kind(**{f.name: getattr(note, f.name) for f in fields(kind) if f.name not in changes}, **changes)
 
 
 ANSWER_PROMPT = "researcher/answer"  # the template `QuestionLast` lays out
@@ -345,14 +449,35 @@ _QUESTION = re.compile(r"\{\{\s*question\s*\}\}")
 _NOTES = re.compile(r"\{\{\s*notes\s*\}\}")
 
 
-def stable_order(notes: Sequence[Note]) -> list[Note]:
+def stable_order(notes: Sequence[Note], *, sources_last: bool = False) -> list[Note]:
     """The notes an answer reads, in the order that keeps the start of its prompt the same from one question to the next
     (the answer's layout, `QuestionLast`): by path, and the first one ranked (the best) last, next to the question. The same notes, in
-    another order."""
+    another order.
+
+    `sources_last` (with `answer_sources`): the passages of the sources (`with_passages`), which change with every question, leave
+    the notes they are read under and come after the notes: first the notes read whole, then those read in part, each group by path;
+    then the passages, by the path of their note, each group under its "### path" alone (`_Passages`), and a note read only for its
+    passages whole; the best note last, as it is, with its passages. The same text, in another order: the start of the prompt that
+    does not depend on the question is longer, and a provider's prompt cache reuses more of it."""
     if len(notes) < 2:
         return list(notes)
     first, *rest = notes
-    return [*sorted(rest, key=lambda n: n.rel), first]
+    if not sources_last:
+        return [*sorted(rest, key=lambda n: n.rel), first]
+    whole: list[Note] = []
+    cut: list[Note] = []
+    passages: list[Note] = []
+    for note in rest:
+        if not isinstance(note, _WithPassages):
+            (cut if CUT_MARK in note.body else whole).append(note)
+        elif note.passages_at == 0:
+            passages.append(note)  # read only for its passages: title, summary and passages, as `with_passages` gave it
+        else:
+            text = _as(Note, note, body=note.body[: note.passages_at].rstrip())
+            (cut if CUT_MARK in text.body else whole).append(text)
+            passages.append(_as(_Passages, note, body=note.body[note.passages_at :]))
+    by_path = lambda n: n.rel  # noqa: E731
+    return [*sorted(whole, key=by_path), *sorted(cut, key=by_path), *sorted(passages, key=by_path), first]
 
 
 def question_last(template: str, hints: Sequence[str] = ()) -> str:

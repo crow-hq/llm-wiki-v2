@@ -202,7 +202,8 @@ def test_a_wiki_of_an_older_version_gets_an_index_and_nothing_else_changes(tmp_p
 
     assert hits[0] == "security.md"
     after = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
-    assert {p for p in after if p not in before} <= {p for p in after if p.name.startswith("search-v") or p.name == ".gitignore"}
+    new = {p for p in after if p not in before}
+    assert new <= {p for p in after if p.name.startswith(("search-v", "passages-v")) or p.name == ".gitignore"}  # the passages of the hits
     assert all(after[p] == before[p] for p in before)  # no note, no index.md, no other cache was written
 
 

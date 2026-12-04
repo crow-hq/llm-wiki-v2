@@ -74,9 +74,15 @@ class Hit:
     title: str
     summary: str
     rank: int
+    passages: tuple[str, ...] = ()  # `search_passages`: the passages of the note's sources that match the query best, best first
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        out = asdict(self)
+        if self.passages:
+            out["passages"] = list(self.passages)
+        else:  # none: the keys of before
+            del out["passages"]
+        return out
 
 
 @dataclass(frozen=True)

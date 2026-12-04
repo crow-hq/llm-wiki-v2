@@ -1,10 +1,14 @@
 # Copyright 2026 Federico Cesarini, Marco Sassarini
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""A wiki written before the defaults changed (`rrf` fusion, question-last layout, the guard of the answer's prompt) is opened with the
-new ones and redoes nothing: the same documents give "unchanged" with no model call, no file changes, and the decision hash that goes
-in the notes' provenance is the one the code before wrote (`9b05b570` for CLASSIC, `765a6df0` for CROW with the default configuration).
-None of those defaults enters the decision hash, which is why."""
+"""A wiki written before the defaults changed (`rrf` fusion, question-last layout, the guard of the answer's prompt, the passages of
+the sources) is opened with the new ones and redoes nothing: the same documents give "unchanged" with no model call and no file changes.
+None of those defaults enters the decision hash that goes in the notes' provenance (`answer_sources` only when off): with the answer's
+prompt of before, it is the one the code before wrote (`9b05b570` for CLASSIC, `765a6df0` for CROW with the default configuration). The
+text of every prompt enters it, the answer's too: its new point (combine, count, compute dates) gives the new values (`10682236`,
+`df85f87c`), which only the provenance records: a wiki written before is not filed again for it. CROW's `match` also asks about the
+update arcs (`agents.arcs`): its code and those questions enter CROW's hash alone (`6960d5ca` with the answer's prompt of before,
+`7f3f54a7` with the new one); the classic hash stays the one above."""
 
 from __future__ import annotations
 
@@ -23,7 +27,10 @@ from llmw2.models.usage import UsageTracker
 from tests.wiki.fakes import ContentLLM
 
 DOCS = [(f"doc-{n}", f"topic: red-{n}\nline of document {n}.") for n in range(5)] + [("doc-x", "topic: red-1\nA second source on red-1.")]
-HASH_BEFORE = {"classic": "9b05b570", "crow": "765a6df0"}  # decision_hash of the default configuration before these defaults changed
+HASH_BEFORE = {"classic": "9b05b570", "crow": "6960d5ca"}  # decision_hash of the default configuration before these defaults changed
+HASH_NOW = {"classic": "10682236", "crow": "7f3f54a7"}  # and now, the answer's prompt with its new point (CROW: with the update arcs)
+ANSWER = "researcher/answer"
+NEW_POINT = "- Work out what follows from the notes: combine facts from several notes, count, and compute dates and durations;"
 
 
 def files(bundle: Path) -> dict[str, str]:
@@ -35,8 +42,18 @@ def ingest_all(wiki: Wiki) -> list[str]:
 
 
 def test_the_decision_hash_of_the_default_is_the_one_the_code_before_wrote(tmp_path: Path) -> None:
-    assert decision_hash(CLASSIC, WikiConfig(bundle=tmp_path, mode="classic"), Prompts()) == HASH_BEFORE["classic"]
-    assert decision_hash(CROW, WikiConfig(bundle=tmp_path, mode="crow"), Prompts()) == HASH_BEFORE["crow"]
+    # ARRANGE: the answer's prompt of before, without its new point
+    now = Prompts().load(ANSWER)
+    (tmp_path / "researcher").mkdir()
+    old = "".join(line for line in now.splitlines(True) if not line.startswith(NEW_POINT))
+    (tmp_path / "researcher" / "answer.md").write_text(old, encoding="utf-8")
+    before = Prompts(tmp_path)
+
+    # ASSERT: with it, the hash of before; with the new one, the new hash
+    assert NEW_POINT in now and before.load(ANSWER) != now
+    for mode, steps in (("classic", CLASSIC), ("crow", CROW)):
+        assert decision_hash(steps, WikiConfig(bundle=tmp_path / "wiki", mode=mode), before) == HASH_BEFORE[mode]
+        assert decision_hash(steps, WikiConfig(bundle=tmp_path / "wiki", mode=mode), Prompts()) == HASH_NOW[mode]
 
 
 def test_a_wiki_opened_again_redoes_nothing(tmp_path: Path) -> None:

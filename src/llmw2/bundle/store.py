@@ -62,6 +62,8 @@ from llmw2.bundle.tree import (
     Folder,
     Note,
     Stamp,
+    arcs_remapped,
+    arcs_without,
     dead_links_to_text,
     drop_links,
     drop_see_also,
@@ -73,6 +75,7 @@ from llmw2.bundle.tree import (
     rewrite_links,
     same_stamp,
     see_also_targets,
+    set_arcs,
     slugify,
     split_see_also,
     stamp_of,
@@ -1081,6 +1084,11 @@ class WikiStore:
             write_atomic(path, OKFDocument(fm, note.body).serialize())
         return f"/{rel}"
 
+    def change_frontmatter(self, note: Note, change: Callable[[dict[str, Any]], bool]) -> bool:
+        """Apply `change` (True if it changed it) to the frontmatter of the note as its file holds it now, and save it if it did; the
+        body stays as it is (see `_edit`). The update arcs are written this way (`agents.arcs.write`)."""
+        return self._edit(note, lambda one: change(one.frontmatter))
+
     def link(self, a: Note, b: Note) -> bool:
         """Add a See-also entry in both notes; False if they were already linked."""
         changed = self._add_see_also(a, b)
@@ -1670,18 +1678,21 @@ class WikiStore:
             self._edit(notes[rel], drop)
 
     def _relink(self, note: Note, from_rel: str, to_rel: str, remap: Callable[[str], str]) -> None:
-        """Point the links in a note's body through `remap` (it is written at `to_rel`); saved if they changed."""
-        if rewrite_links(note.body, from_rel, to_rel, remap) == note.body:
+        """Point the links in a note's body, and the notes its update arcs name, through `remap` (it is written at `to_rel`); saved if
+        they changed."""
+        if rewrite_links(note.body, from_rel, to_rel, remap) == note.body and not arcs_remapped(note.frontmatter, remap):
             return
 
         def relink(one: Note) -> bool:
             body = rewrite_links(one.body, from_rel, to_rel, remap)
-            if body == one.body:
+            arcs = arcs_remapped(one.frontmatter, remap)
+            if body == one.body and not arcs:
                 return False
             gen = one.frontmatter.get("generated")
             if isinstance(gen, dict) and gen.get("body_hash") == body_hash(split_see_also(one.body)[0]):
                 gen["body_hash"] = body_hash(split_see_also(body)[0])  # still written by code alone: keep it provable
             one.body = body
+            set_arcs(one.frontmatter, arcs)
             return True
 
         if note.path.exists():
@@ -1842,15 +1853,20 @@ class WikiStore:
 
         def unlink(one: Note) -> bool:
             body = drop_links(one.body, one.rel, gone)
-            if body == one.body:
+            arcs = arcs_without(one.frontmatter, gone)  # the update arcs that name a note gone go too
+            if body == one.body and not arcs:
                 return False
             one.body = body
+            set_arcs(one.frontmatter, arcs)
             return True
 
-        # a few notes gone: only the notes that name one of their files can link to them
+        # a few notes gone: only the notes that name one of their files can link to them (in the body; an arc, in the frontmatter)
         names = [n.path.name for n in notes] if not folders and len(notes) <= LINK_PREFILTER else []
         linked = [
-            n for n in kept if not (names and not any(name in n.body for name in names)) and drop_links(n.body, n.rel, gone) != n.body
+            n
+            for n in kept
+            if (not (names and not any(name in n.body for name in names)) and drop_links(n.body, n.rel, gone) != n.body)
+            or arcs_without(n.frontmatter, gone)
         ]
         cited = {r for n in kept for r in _raw_sources(n)} | set(keep)
         raws = [

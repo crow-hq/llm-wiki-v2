@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from llmw2 import CROW, Wiki, WikiConfig
-from llmw2.agents import linking, steps_classic, steps_crow
+from llmw2.agents import arcs, linking, steps_classic, steps_crow
 from llmw2.agents.prompts import Prompts
 from llmw2.agents.steps import StepContext, decision_hash
 from llmw2.agents.steps_crow import JOINT_OP, RelateAhead
@@ -126,7 +126,8 @@ def test_switched_off_match_and_relate_ask_apart_as_before(
     ahead: list[bool] = []
 
     def spy(*args: Any, **kwargs: Any) -> Any:
-        ahead.append(bool(kwargs.get("ahead")))
+        if args[1].rel != arcs.AHEAD:  # the candidates of the update arcs are found apart
+            ahead.append(bool(kwargs.get("ahead")))
         return found(*args, **kwargs)
 
     monkeypatch.setattr(linking, "rare_scores", spy)

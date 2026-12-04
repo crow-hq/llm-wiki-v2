@@ -21,7 +21,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from llmw2.agents import lexical
+from llmw2.agents import arcs, lexical
 from llmw2.agents import steps_classic as classic
 from llmw2.agents.base import unique_objects
 from llmw2.agents.data import Candidate, Route
@@ -42,7 +42,8 @@ PASSAGE_CHARS = 600  # the passage of a note's body that the retrieval Noul read
 PASSAGE_STEP = 300  # passages start every this many characters
 MATCH_TOP = 24  # most notes `match` asks about: the folder's own first, then the ones closest to the document by BM25
 RELATE_TOP = 24  # the same for `relate`; the notes that share rare values (linking.RARE_TOP) come on top of them
-JOINT_OP = "match+relate"  # a request with the match questions (keys m*) and the relate questions of the note to be (keys r*)
+JOINT_OP = "match+relate"  # a request with the match questions (keys m*), the relate questions of the note to be (keys r*), and the
+# questions about the notes the document may change (keys u* and v*)
 FALLBACK_MENU_CHARS = 8000  # most characters of the folder menu the routing fallback shows the LLM
 ROUTE_PROMPT = "classifier/route"  # the routing Choice; with `strict_new_folders` off, 0.3.0's text:
 ROUTE_PROMPT_OPEN = "classifier/route_open"
@@ -528,27 +529,38 @@ class RelateAhead:
 def match(ctx: StepContext, pool: list[Note], cand: Candidate) -> Note | None:
     """Step 2: one batched Noul per note; the best one above tau_ing is the candidate. A pool over `MATCH_TOP` notes is cut first.
     With `ctx.relate_ahead`, the same request also asks the relate questions of the note the document would become (keys `m*`
-    for match, `r*` for relate): for a new note `relate` reads the same state, so it takes those answers instead of asking again."""
+    for match, `r*` for relate): for a new note `relate` reads the same state, so it takes those answers instead of asking again.
+    With `ctx.update_ahead`, it also asks whether the document changes each note there and how (keys `u*` and `v*`, `agents.arcs`),
+    in a request of their own when there is no note to match."""
     classifier = ctx.need_classifier("match")
-    if not pool:
+    updates = ctx.update_ahead
+    if not pool and updates is None:
         return None
     state = ctx.state(cand)
     pool = _closest(ctx, pool, state, MATCH_TOP, ctx.home, "match")
     ahead = ctx.relate_ahead
-    asked = _relate_questions(ctx, ahead, state, pool) if ahead is not None else {}
-    mark = "m" if asked else "n"
+    asked = _relate_questions(ctx, ahead, state, pool) if ahead is not None and pool else {}
+    changes, how = arcs.questions(ctx.prompts, updates) if updates is not None else ({}, {})
+    mark = "m" if asked or changes else "n"
     render = ctx.prompts.render
     questions = {f"{mark}{i}": render("classifier/note_relevance", title=n.title, summary=n.summary) for i, n in enumerate(pool)}
     joint = {f"r{j}": question for j, question in enumerate(asked.values())}
     try:
-        probs = classifier.nouls(state, {**questions, **joint}, op=JOINT_OP if joint else "match")
+        if changes:
+            probs, picked = classifier.nouls_and_choices(state, {**questions, **joint, **changes}, how, op=JOINT_OP)
+        else:
+            probs, picked = classifier.nouls(state, {**questions, **joint}, op=JOINT_OP if joint else "match"), {}
     except ModelError as e:
         log.warning("classifier failed on note relevance, the LLM decides: %s", e)
         ctx.decide("match", "classifier", "error", fallback=True)
-        return classic.match(ctx, pool, cand)
+        return classic.match(ctx, pool, cand) if pool else None
     if ahead is not None and joint:
         ahead.state = state
         ahead.answers = {key: probs[f"r{j}"] for j, key in enumerate(asked)}
+    if updates is not None and changes:
+        arcs.answered(ctx, updates, probs, picked)
+    if not pool:
+        return None
     p, best = max(((probs[f"{mark}{i}"], n) for i, n in enumerate(pool)), key=lambda x: x[0])
     found = best if p > ctx.cfg.crow.tau_ing else None
     scores = {n.rel: probs[f"{mark}{i}"] for i, n in enumerate(pool)}

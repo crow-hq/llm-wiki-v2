@@ -246,6 +246,35 @@ def test_nouls_a_hosted_server_that_takes_16_questions_gets_a_longer_batch_in_ha
     assert sorted(asked) == sorted(questions)  # answered in requests the server takes, each question once
 
 
+@pytest.mark.parametrize(
+    ("refusal", "most"),
+    [
+        (TOO_MANY, 64),
+        ("questions must contain 1-64 fields", 64),
+        ('{"error":{"message":"HTTP 422: {\\"detail\\":\\"questions must be an object of 1..16 questions\\"}","code":422}}', 16),
+    ],
+    ids=["local", "local-hyphen", "hosted"],
+)
+def test_nouls_once_the_server_named_its_limit_no_request_goes_over_it(tracker: UsageTracker, refusal: str, most: int) -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        questions = sent(request)["questions"]
+        if len(questions) > most:
+            return httpx.Response(400, text=refusal)
+        return answered({key: {"type": "noul", "noul": int(key[1:]) / 1000} for key in questions})
+
+    questions = {f"n{i}": f"Statement number {i}." for i in range(150)}
+    clf, requests = make_classifier(tracker, reply)
+
+    assert clf.nouls("state", questions, op="match") == {key: int(key[1:]) / 1000 for key in questions}
+    sizes = [len(sent(r)["questions"]) for r in requests]
+    assert sizes == [150, *[most] * (150 // most), 150 % most]  # one refusal, then requests of the size it names
+    assert clf.most == most
+    requests.clear()
+
+    assert clf.nouls("state", questions, op="match") == {key: int(key[1:]) / 1000 for key in questions}
+    assert [len(sent(r)["questions"]) for r in requests] == [*[most] * (150 // most), 150 % most]  # no refusal: the limit is known
+
+
 def test_nouls_a_server_that_takes_more_than_64_questions_gets_them_in_one_request(tracker: UsageTracker) -> None:
     clf, requests = make_classifier(tracker, noul(0.5))
 

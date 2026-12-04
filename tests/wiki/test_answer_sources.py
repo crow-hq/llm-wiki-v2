@@ -1,9 +1,9 @@
 # Copyright 2026 Federico Cesarini, Marco Sassarini
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""`answer_sources`: off by default, every answer prompt and the decision hash as they were; on, the answer reads passages of the
-sources of the notes the search found too (`reading.with_passages`), under the note that cites each, in no more characters than the
-notes alone. Fake models only."""
+"""`answer_sources`: on by default, the answer reads passages of the sources of the wiki's notes too (`reading.with_passages`), under
+the note that cites each, in no more characters than the notes alone; off, the notes alone, and the decision hash says it.
+Fake models only."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
-from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 
@@ -59,9 +58,8 @@ def ask(wiki: Wiki, llm: FakeLLM, reply: str = "Answer.") -> tuple[str, object]:
     return next(msgs[-1]["content"] for op, msgs in llm.calls if op == ANSWER), answer
 
 
-def test_off_by_default_the_answer_reads_the_notes_alone(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
-    wiki, team, _ = make_wiki(bundle, llm, classifier)
-    assert wiki.cfg.answer_sources is False
+def test_off_the_answer_reads_the_notes_alone(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    wiki, team, _ = make_wiki(bundle, llm, classifier, answer_sources=False)
     prompt, answer = ask(wiki, llm)
     note = wiki.store.note_at(team)
     assert note is not None
@@ -71,27 +69,30 @@ def test_off_by_default_the_answer_reads_the_notes_alone(bundle: Path, llm: Fake
     wiki.close()
 
 
-def test_off_the_decision_hash_is_the_one_of_a_config_that_does_not_set_it(tmp_path: Path) -> None:
+def test_on_by_default_the_decision_hash_is_the_one_of_a_config_that_does_not_set_it(tmp_path: Path) -> None:
     def hash_of(**cfg: object) -> str:
         return decision_hash(CROW, WikiConfig(bundle=tmp_path, **cfg), Prompts())
 
-    assert hash_of(answer_sources=False) == hash_of()
-    assert hash_of(answer_sources=True) != hash_of()
+    assert WikiConfig(bundle=tmp_path).answer_sources is True
+    assert hash_of(answer_sources=True) == hash_of()
+    assert hash_of(answer_sources=False) != hash_of()
 
 
-def test_the_switch_is_read_from_the_environment(tmp_path: Path) -> None:
+@pytest.mark.parametrize("value", ["0", "false", "no", "off"])
+def test_the_switch_is_turned_off_from_the_environment(tmp_path: Path, value: str) -> None:
     env = {"OKF_BUNDLE": str(tmp_path / "wiki")}
-    assert WikiConfig.from_env(env).answer_sources is False
+    assert WikiConfig.from_env(env).answer_sources is True
+    assert WikiConfig.from_env({**env, "OKF_ANSWER_SOURCES": value}).answer_sources is False
     assert WikiConfig.from_env({**env, "OKF_ANSWER_SOURCES": "1"}).answer_sources is True
 
 
 def test_on_a_passage_of_a_source_of_a_note_found_is_read_in_no_more_characters(
     bundle: Path, llm: FakeLLM, classifier: FakeClassifier
 ) -> None:
-    # ARRANGE: the same wiki, asked with the switch off and on
-    off_wiki, team, log = make_wiki(bundle / "off", llm, classifier)
+    # ARRANGE: the same wiki, asked with the switch off and on (the default)
+    off_wiki, team, log = make_wiki(bundle / "off", llm, classifier, answer_sources=False)
     off, _ = ask(off_wiki, llm)
-    on_wiki, _, _ = make_wiki(bundle / "on", llm, classifier, answer_sources=True)
+    on_wiki, _, _ = make_wiki(bundle / "on", llm, classifier)
 
     # ACT: the reply cites the note the passage is read under
     on, answer = ask(on_wiki, llm, f"In the harbour office in Lisbon [{log}].")
@@ -155,25 +156,22 @@ def test_best_passages_leave_out_overlaps_and_what_the_note_says() -> None:
     assert reading.best_passages("nothing in common", [copy], 6_000) == []
 
 
-def test_best_passages_rank_by_words_and_by_the_rank_of_their_note() -> None:
-    # ARRANGE: the passage that matches best by words is of the note found fourth; the second best, of the note found first
+def test_best_passages_rank_by_words_alone() -> None:
+    # ARRANGE: the passage that matches best by words is of the fourth copy; the second best, of the first
     best = "The plan was signed."
     good = "The plan was signed in the end, after a long meeting of the board in the hall of the town."
     texts = [good, "Nothing here.", "Nothing there.", best]
-    copies = [reading.Copy(f"/raw/{i}.md", t, note(f"n{i}.md", "Other."), rank=i) for i, t in enumerate(texts)]
-    question = "Where was the plan signed?"
-    by_words = reading.best_passages(question, [replace(c, rank=0) for c in copies], 6_000)
+    copies = [reading.Copy(f"/raw/{i}.md", t, note(f"n{i}.md", "Other.")) for i, t in enumerate(texts)]
 
     # ACT
-    out = reading.best_passages(question, copies, 6_000)
+    out = reading.best_passages("Where was the plan signed?", copies, 6_000)
 
-    # ASSERT: by words alone the fourth comes first; with the rank of its note, the first
-    assert [c.raw for c, _, _ in by_words] == ["/raw/3.md", "/raw/0.md"]
-    assert [c.raw for c, _, _ in out] == ["/raw/0.md", "/raw/3.md"]
+    # ASSERT: the order of the copies (that of the notes found, then of the wiki) does not lift a passage over a better one
+    assert [c.raw for c, _, _ in out] == ["/raw/3.md", "/raw/0.md"]
 
 
 def test_best_passages_are_no_more_than_most_passages() -> None:
-    copies = [reading.Copy(f"/raw/{i}.md", "The plan was signed.", note(f"n{i}.md", "Other."), rank=i) for i in range(50)]
+    copies = [reading.Copy(f"/raw/{i}.md", "The plan was signed.", note(f"n{i}.md", "Other.")) for i in range(50)]
     assert len(reading.best_passages("Where was the plan signed?", copies, 100_000)) == reading.MOST_PASSAGES
 
 

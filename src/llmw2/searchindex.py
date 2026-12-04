@@ -54,7 +54,7 @@ from llmw2.agents import lexical
 from llmw2.bundle.filelock import FileLock
 from llmw2.bundle.journal import shared_bytes
 from llmw2.bundle.store import RACY_NS, Stamp, WikiStore, raw_sources, tree_key
-from llmw2.bundle.tree import fields_match, link_targets
+from llmw2.bundle.tree import arc_targets, fields_match, link_targets
 
 SCHEMA = 6  # the layout of the file (and part of its name: a file of another schema is left alone, an older process may hold it)
 INDEX_FILE = f".llmw2/cache/search-v{SCHEMA}.sqlite"  # the postings of the notes' words, the fields of the notes and their links
@@ -182,9 +182,10 @@ def unpack_fields(text: str) -> Any:
 
 
 def pack_links(body: str, rel: str, frontmatter: dict[str, Any]) -> str:
-    """What a note links to, as text for the index: the paths of its links (`link_targets`) and the raw copies it cites ("/raw/…md",
+    """What a note links to, as text for the index: the paths of its links (`link_targets`), of the notes its update arcs name
+    (`arc_targets`: none in a note without arcs, whose text is the one of before) and the raw copies it cites ("/raw/…md",
     `raw_sources`: a path of the bundle never starts with "/"), sorted, once each, as a JSON list."""
-    return json.dumps(sorted({*link_targets(body, rel), *raw_sources(frontmatter)}), ensure_ascii=False)
+    return json.dumps(sorted({*link_targets(body, rel), *arc_targets(frontmatter), *raw_sources(frontmatter)}), ensure_ascii=False)
 
 
 def _unpack_links(text: str) -> set[str]:

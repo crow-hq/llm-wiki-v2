@@ -15,12 +15,15 @@ __copyright__ = (
 
 import logging
 import re
+import sqlite3
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date
+from pathlib import Path
 from typing import Any, cast
 
-from llmw2.agents import conflicts, note_checks, reading, revisions, steps_classic
+from llmw2.agents import arcs, conflicts, note_checks, reading, revisions, steps_classic, subset
 from llmw2.agents.base import Decision
 from llmw2.agents.prompts import Prompts
 from llmw2.agents.steps import CROW, WINDOW_MARGIN, StepContext, Steps, check_answer, check_select
@@ -28,18 +31,21 @@ from llmw2.bundle.document import OKFDocumentError
 from llmw2.bundle.sheets import SHEET_CHARS, rows_for
 from llmw2.bundle.sheets import parse as parse_sheet
 from llmw2.bundle.store import WikiStore
-from llmw2.bundle.tree import Folder, Note, matching
+from llmw2.bundle.tree import CHANGED_BY, Folder, Note, arcs_of, fields_match, matching
 from llmw2.config import PROMPT_ROOM, WikiConfig
 from llmw2.errors import InputError, ModelError, PromptOverWindow
 from llmw2.filer import PENDING
 from llmw2.models.classifier import Classifier
 from llmw2.models.llm import LLM
 from llmw2.models.usage import UsageReport
+from llmw2.passageindex import BAD, MAKING_S, OK, Making, PassageIndex
 from llmw2.search import Found, NoteSearch, Pending
 
 log = logging.getLogger(__name__)
 
 NO_ANSWER = "The wiki has no notes relevant to this question."
+UPDATES_PER_NOTE = 2  # the notes of later documents that changed a note, read after it (`_with_updates`): the latest first
+UPDATES_MOST = 4  # ... and in all, for one answer
 WINDOW_TRIES = 8  # how many times the notes of an answer are composed again when the prompt is over the model's window
 # `answer_reasoning`: the answer when the reply held only its reasoning, which is not given
 REASONING_ONLY = "The notes were read, but no answer was written after the reasoning."
@@ -90,11 +96,15 @@ class Researcher:
         steps: Steps,
         classifier: Classifier | None = None,
         search: NoteSearch | None = None,
+        sources: Sources | None = None,
+        redact: Callable[[str], str] | None = None,
     ) -> None:
         self.store = store
         self.cfg = cfg
         self.steps = steps
         self.search = search
+        self.sources = sources if sources is not None else Sources(store.root)  # `answer_sources`: the wiki's, shared by its answers
+        self.redact = redact  # the wiki's `redact`: the passages of the sources go through it, as a note's title and summary do
         plain = prompts
         if cfg.answer_reasoning:  # the answer reasons first, in a section the client is not given (`reading.ReasonFirst`)
             prompts = reading.ReasonFirst(prompts)
@@ -109,6 +119,8 @@ class Researcher:
         self._shrink = 0  # characters less the answer's notes get, after a prompt that was over the window
         self._partial: str | None = None  # a search of this answer ran while the index was being built (`Found.partial`)
         self._found: list[Note] = []  # the notes the searches of this answer found, in their order (`answer_sources`)
+        self._wiki: list[Note] | None = None  # the notes of the wiki whose sources this answer reads (`answer_sources`), once loaded
+        self._there: dict[str, bool] = {}  # whether a note an update arc names is in the wiki, for this answer (`_with_status`)
 
     def ask(
         self,
@@ -122,11 +134,13 @@ class Researcher:
         not filed yet (already kept by `where`), each as the search takes it and as a note with no folder (`pending:<id>`): the search
         finds them as it does in `Wiki.search`, and the answer may read and cite them; a navigation of the folders does not see them.
         `day`: the day the question is asked, which the answer reads with it (`reading.asked_on`); the search reads the question as it
-        is. With `answer_sources`, passages of the sources of the notes the search found are read too (`reading.with_passages`), and the
-        notes they are read under count as read."""
+        is. With `answer_sources`, passages of the sources of the wiki's notes (of those `where` keeps) are read too
+        (`reading.with_passages`), after the notes (`reading.stable_order`), and the notes they are read under count as read."""
         ctx = self.ctx
         self._partial = None
         self._found = []
+        self._wiki = None
+        self._there = {}
         self._layout.hints = ()  # no hint of a question asked before
         ctx.partial = False
         with ctx.llm.usage.span() as used:
@@ -147,7 +161,9 @@ class Researcher:
                     root = matching(root, where)
                 out = self.steps.select(ctx, root, question)
             notes = check_select(out, root, known)
+            notes = self._with_updates(notes, where)
             notes, past = self._with_history(question, notes)
+            notes = self._with_status(notes)
             shown = reading.asked_on(question, day) if day is not None else question
             # a prompt over the model's window is not sent (`PromptOverWindow`): the room of the notes is made smaller and the notes
             # are composed again, a few times at most
@@ -168,10 +184,10 @@ class Researcher:
                     break
                 try:
                     if self.cfg.answer_sources:
-                        notes = self._with_sources(question, found, len(shown) - len(question))
+                        notes = self._with_sources(question, found, root, len(shown) - len(question), where)
                     given = self._with_rows(question, notes, asked)
                     library = self.steps.answer is steps_classic.answer  # a custom step gets the notes as they were ranked, as before
-                    order = reading.stable_order(given) if library else given
+                    order = reading.stable_order(given, sources_last=self.cfg.answer_sources) if library else given
                     text = check_answer(self.steps.answer(ctx, self._laid_out(shown, hints), order))
                     break
                 except PromptOverWindow as over:
@@ -296,34 +312,105 @@ class Researcher:
         hints = len(revisions.HISTORY_HINT) + len(conflicts.CONFLICT_HINT) + 4
         return self.cfg.effective_read_chars - PROMPT_ROOM - len(question) - more - hints - self._shrink
 
-    def _with_sources(self, question: str, notes: list[Note], more: int = 0) -> list[Note]:
-        """`answer_sources`: the notes the answer reads (`notes`, as found) with passages of the sources of the notes the
-        search found (`reading.with_passages`): the latest raw copy of each origin they cite, the notes read first, a copy removed or
-        of a spreadsheet left out (its rows have their own way in, `_with_rows`). No more characters than the notes alone, and no
-        more pieces than the notes as found less the instructions the options add to the answer's template; the decision is traced when a
-        passage is read."""
+    def _with_sources(
+        self, question: str, notes: list[Note], root: Folder | None, more: int = 0, where: dict[str, Any] | None = None
+    ) -> list[Note]:
+        """`answer_sources`: the notes the answer reads (`notes`, as found) with passages of the sources of the wiki's notes
+        (`reading.with_passages`): the latest raw copy of each origin they cite, a copy removed or of a spreadsheet left out (its rows have
+        their own way in, `_with_rows`), ranked by BM25 on the question alone over the passages of all of them (the index on disk,
+        `passageindex.PassageIndex`), each read under the first note that cites it: the notes read, then the others the search found, then
+        those of the wiki (`root`, the tree `where` keeps; loaded when the answer did not load it), so that a fact a note left out is read
+        even when the note is not found. The passages are ranked on what the question asks (`reading.focus`); the sources of a set it names
+        by a date, or a single source it names (`subset.named`), get a passage each first. Each passage goes through the wiki's `redact`. A
+        copy that cannot be read is left out (traced). No more characters than the notes alone, and no more pieces than the notes as found
+        less the instructions the options add to the answer's template; the decision is traced when a passage is read. A note read only for
+        its passages brings the notes of the later documents that changed it (`_with_updates`, `where` keeps them) inside the same room:
+        they are added to the notes as found and the whole is composed again. When the index's file fails (locked by another program
+        past its wait, a full disk, an I/O error) the answer goes on without it: the passages of the copies of the notes found, read now
+        (`Sources.read`), traced as a fallback; and so it does while the index is being made (a wiki that never had it, a raw folder
+        changed by another program), once MAKING_S seconds of the answer went to making it, counted from when the copies are first
+        looked for (the tree loaded) and only for the work to do: an index whole never makes the answer fall back. What was made is kept
+        for the next."""
+        until: float | None = None
+
+        def made(store: WikiStore, pool: Sequence[Note]) -> tuple[list[reading.Copy], int]:
+            nonlocal until
+            if until is None:  # after the tree is loaded: its time is not the index's
+                until = time.monotonic() + MAKING_S
+            got = self.sources.copies(store, pool, until)
+            self.sources.passages.ready(got[0], until)
+            return got
+
+        try:
+            return self._sourced(question, notes, root, more, where, made, self.sources.passages.best, indexed=True)
+        except Making as e:
+            log.info("the passages' index is being made, the answer reads the sources of the notes found without it: %s", e)
+            self.ctx.decide("answer_sources", "code", "the passages' index is being made: the sources of the notes found", fallback=True)
+        except sqlite3.Error as e:
+            log.warning("the passages' index failed, the answer reads the sources of the notes found without it: %s", e)
+            said = f"the passages' index failed ({type(e).__name__}): the sources of the notes found"
+            self.ctx.decide("answer_sources", "code", said, fallback=True)
+        return self._sourced(question, notes, None, more, where, self.sources.read, None, indexed=False)
+
+    def _sourced(
+        self,
+        question: str,
+        notes: list[Note],
+        root: Folder | None,
+        more: int,
+        where: dict[str, Any] | None,
+        sourced: Callable[[WikiStore, Sequence[Note]], tuple[list[reading.Copy], int]],
+        best: Callable[[str, Sequence[reading.Copy], int], list[tuple[reading.Copy, int, str]]] | None,
+        *,
+        indexed: bool,
+    ) -> list[Note]:
+        """`_with_sources` with the copies `sourced` gives and the ranking `best` (None: `reading.best_passages` on their text); with
+        `indexed` false, only the notes found are read for passages (no wiki loaded) and no subset is named (no fields kept)."""
         pool = list(notes)
         seen = {n.rel for n in pool}
-        for note in self._found:
+        if indexed and self._wiki is None:  # once an answer: a prompt over the window composes the notes again
+            self._wiki = (root if root is not None else self.store.load()).all_notes()
+        for note in self._with_status([*self._found, *(self._wiki or [])] if indexed else self._found):
             if note.rel not in seen:
                 seen.add(note.rel)
                 pool.append(note)
-        copies: list[reading.Copy] = []
-        taken: set[str] = set()
-        for rank, note in enumerate(pool):
-            for rel in _latest_raws(note):
-                if rel in taken:
-                    continue
-                taken.add(rel)
-                try:
-                    raw = self.store.read(rel)
-                except (FileNotFoundError, InputError, OKFDocumentError):
-                    continue
-                if raw.frontmatter.get("removed") or parse_sheet(raw.body) is not None:
-                    continue
-                copies.append(reading.Copy(rel, raw.body, note, rank))
+        copies, unread = sourced(self.store, pool)
+        if unread:
+            self.ctx.decide("answer_sources", "code", f"{unread} sources could not be read: left out", fallback=True)
         room = self._room(question, more)
-        given, count = reading.with_passages(question, notes, room, copies, self.store.raw_day, instructions=self._added)
+        asked = reading.focus(question)  # what it asks, without the instructions around it; the model reads it whole
+        first: list[reading.Copy] = []
+        if indexed:
+            attributes = self.sources.passages.attributes(c.raw for c in copies)
+            day_of = lambda c: attributes.get(c.raw, ("", {}))[0]  # noqa: E731
+            fields_of = lambda c: attributes.get(c.raw, ("", {}))[1]  # noqa: E731
+            first = subset.named(asked, copies, day_of, fields_of, reading.MOST_PASSAGES)
+            if first:
+                self.ctx.decide("answer_sources", "code", f"{len(first)} sources of the subset the question names read first")
+
+        def compose(read: list[Note]) -> tuple[list[Note], int]:
+            return reading.with_passages(
+                question,
+                read,
+                room,
+                copies,
+                self.store.raw_day,
+                instructions=self._added,
+                best=best,
+                redact=self.redact,
+                ranked=asked,
+                first=first,
+                head=self.sources.passages.head if indexed else None,
+            )
+
+        given, count = compose(notes)
+        have = {n.rel for n in notes}
+        alone = [n for n in given if n.rel not in have]  # the notes read only for their passages
+        if alone:  # the notes that changed them are read too, as the notes found are, in the same room
+            later = [n for n in self._with_updates(alone, where) if n.rel not in have and n.rel not in {a.rel for a in alone}]
+            if later:
+                notes = [*notes, *self._with_status(later)]
+                given, count = compose(notes)
         if count:
             read = {n.rel for n in notes}
             under = len({n.rel for n in given} - read)
@@ -374,6 +461,44 @@ class Researcher:
         ctx.decide("conflict", "classifier", "hint" if disagree else "none", p["q"])
         return disagree
 
+    def _with_updates(self, notes: list[Note], where: dict[str, Any] | None) -> list[Note]:
+        """Each note that later documents of the wiki changed (its `changed_by`, `agents.arcs`) followed by the notes of those
+        documents, the latest first, at most UPDATES_PER_NOTE for each and UPDATES_MOST in all; with `where`, only those it keeps. A
+        note gone, or already read, is not read again. No call."""
+        if not any(arcs_of(n.frontmatter, CHANGED_BY) for n in notes):
+            return notes
+        have = {n.rel for n in notes}
+        out: list[Note] = []
+        added = 0
+        for note in notes:
+            out.append(note)
+            for entry in arcs_of(note.frontmatter, CHANGED_BY)[::-1][:UPDATES_PER_NOTE]:
+                rel = entry["note"]
+                if rel in have or added >= UPDATES_MOST or not self.store.is_note_path(rel):
+                    continue
+                try:
+                    newer = self.store.read(rel)
+                except (FileNotFoundError, InputError, OKFDocumentError):
+                    continue
+                if where and not fields_match(newer.frontmatter.get("fields"), where):
+                    continue
+                out.append(newer)
+                have.add(rel)
+                added += 1
+        if added:
+            self.ctx.decide("updates", "code", f"{added} notes of later documents read with the notes they changed")
+        return out
+
+    def _with_status(self, notes: list[Note]) -> list[Note]:
+        """The notes as the answer reads them: those with update arcs carry the lines they give (`arcs.with_status`)."""
+
+        def there(rel: str) -> bool:
+            if rel not in self._there:
+                self._there[rel] = self.store.is_note_path(rel) and ".." not in rel.split("/") and (self.store.root / rel).is_file()
+            return self._there[rel]
+
+        return arcs.with_status(notes, there)
+
     def _with_history(self, question: str, notes: list[Note]) -> tuple[list[Note], bool]:
         """Each note that was revised in place is followed by its archived version, if the question asks about the past (True)."""
         ctx = self.ctx
@@ -401,6 +526,88 @@ class Researcher:
             except (FileNotFoundError, InputError, OKFDocumentError):
                 log.warning("the archived version of %s is missing: %s", note.rel, previous)
         return out, True
+
+
+class Sources:
+    """`answer_sources` and `search_passages`: the passages of the raw copies of a wiki (`Wiki` holds one; a wiki on the client's
+    models shares the one of the wiki it is made from, `memory.with_client`), in the index on disk (`passageindex.PassageIndex`,
+    `root`: the bundle; None: in memory), which the wiki's writes keep in step (`written`) and every answer and search brings up to the
+    raw folder first. Thread-safe."""
+
+    def __init__(self, root: Path | None) -> None:
+        self.passages = PassageIndex(root)
+
+    def copies(self, store: WikiStore, notes: Sequence[Note], until: float | None = None) -> tuple[list[reading.Copy], int]:
+        """The raw copies whose passages may be read under `notes`, each under the first that cites it, and how many could not be read:
+        the latest copy of each origin a note cites (`_latest_raws`), a copy removed, of a spreadsheet, gone or that cannot be read
+        (held by another program, not text: tried again once its file changes) left out. `until`: `PassageIndex.sync`."""
+        self.passages.sync(store, until=until)
+        under = _under(notes)
+        states = self.passages.states(under)
+        copies = [reading.Copy(raw, "", note) for raw, note in under.items() if states.get(raw) == OK]
+        return copies, sum(1 for raw in under if states.get(raw) == BAD)
+
+    def read(self, store: WikiStore, notes: Sequence[Note]) -> tuple[list[reading.Copy], int]:
+        """`copies` without the index (its file failed): the copies of `notes`, each with its text read now, for `reading.best_passages`."""
+        out: list[reading.Copy] = []
+        unread = 0
+        for raw, note in _under(notes).items():
+            try:
+                doc = store.read(raw)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, InputError, OKFDocumentError):
+                unread += 1
+                continue
+            if not doc.frontmatter.get("removed") and parse_sheet(doc.body) is None:
+                out.append(reading.Copy(raw, doc.body, note))
+        return out, unread
+
+    def best(
+        self, store: WikiStore, until: float | None = None
+    ) -> Callable[[str, Sequence[reading.Copy], int], list[tuple[reading.Copy, int, str]]]:
+        """How a search ranks the passages of the copies of a note (`Wiki.search` with passages): the index, brought up to the raw
+        folder first (`until`: `PassageIndex.sync`)."""
+        self.passages.sync(store, until=until)
+        return self.passages.best
+
+    def written(self, store: WikiStore, paths: list[str] | None) -> None:
+        """A write of the wiki changed `paths`: the raw copies among them are taken now, and for the notes among them which passages of
+        their copies they say (`prime`); never raises (the next look takes them)."""
+        try:
+            self.passages.written(store, paths)
+            if paths is not None and self.passages.made():
+                notes = [n for p in paths if store.is_note_path(p.lstrip("/")) and (n := store.note_at(p.lstrip("/"))) is not None]
+                self.prime(store, notes, sync=False)
+        except Exception as e:
+            log.warning("the passages' index did not take what a write changed: %s", e)
+
+    def prime(self, store: WikiStore, notes: Sequence[Note], *, sync: bool = True) -> None:
+        """For each of `notes` and each raw copy it cites (`_latest_raws`), which passages of the copy the note says word for word
+        (`PassageIndex.prime`): what the first answer would work out, done ahead (`Wiki.build_index`, a note written)."""
+        if sync:
+            self.passages.sync(store)
+        self.passages.prime(("/" + rel.strip().lstrip("/"), note) for note in notes for rel in _latest_raws(note))
+
+    def forget(self, store: WikiStore) -> bool:
+        """After a purge (`PassageIndex.forget`): whether the words of the copies purged are gone from the index's files."""
+        try:
+            return self.passages.forget(store)
+        except Exception as e:
+            log.warning("the passages' index did not forget the copies purged: %s", e)
+            return False
+
+    def close(self) -> None:
+        self.passages.close()
+
+
+def _under(notes: Sequence[Note]) -> dict[str, Note]:
+    """The latest raw copy of each origin `notes` cite ("/raw/…"), with the first note that cites it."""
+    under: dict[str, Note] = {}
+    for note in notes:
+        for rel in _latest_raws(note):
+            under.setdefault("/" + rel.strip().lstrip("/"), note)
+    return under
 
 
 class _Tree:

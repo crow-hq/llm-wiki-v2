@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading from 1.x
 
+- The answer reads passages of the wiki's sources by default (`answer_sources`, see Added), after the notes, in no more characters than
+  the notes alone: its prompt, and so its text, differ from 1.x's. `OKF_ANSWER_SOURCES=false` gives the notes alone. A custom
+  `Steps.answer` receives them too: notes whose text is followed by passages of their sources, and notes read for their passages alone
+  (their title, their summary and the passages); with the option off it receives the notes alone. The answer's prompt changed too (see
+  Changed), so the decision hash written in the provenance of the notes filed from now on differs from the one before; nothing is filed
+  again and no note is rewritten.
+- The hits of a search carry the passages of their note's sources by default (`search_passages`, see Added): a key `passages` more in
+  `Hit.to_dict()`, in the HTTP API's `/search` and in the MCP tool `search`, and lines more under each hit in `llmwiki2 search`.
+  `OKF_SEARCH_PASSAGES=false` gives the hits of before.
 - With an embedder, `search` and the notes `ask` reads now join the lists by words and by meaning with Reciprocal Rank Fusion (see
   Changed): the list `search` returns, and so the notes an answer reads, may differ from 1.x's. `OKF_EMBEDDER_FUSION=slots` gives the
   earlier search back. With no embedder nothing changes. No wiki is rewritten: the notes, the digests and the search index are as they were.
@@ -16,6 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without it the first search builds it in the background and, on a large wiki, the searches made meanwhile wait up to 4.75 seconds
   and then answer partial. The step returns, with exit code 0, once the index is whole; from then on no search is partial. The same
   holds for a fresh copy of a wiki without `.llmw2/cache`.
+- After the upgrade, run `llmwiki2 index` (the same step as above) on each wiki whose answers or searches read passages (`answer_sources` and
+  `search_passages`, both on by default): the index of the passages of the raw copies (`.llmw2/cache/passages-v1.sqlite`) is new, and
+  without it the answers and searches on an existing wiki make it a few seconds each (splitting the raw copies and working out what
+  each note says of its sources, minutes in all on a large wiki) and, until it is whole, read the copies of the notes they found
+  instead (a fallback in the trace). Run before, the same step makes it and every answer reads it. With both options off the file is
+  never made.
+- In CROW, the decision hash written in the provenance of the notes filed from now on differs from the one before: CROW's `match`
+  also asks about the update arcs (see Added) and the prompt `classifier/update` is part of it. Classic's is unchanged; nothing is
+  filed again and no note is rewritten until a document adds an arc.
 
 ### Added
 
@@ -59,22 +77,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   within 1e-12, by the Python sum itself; the BM25 scores are the same to the last bit. The vectors take about the memory they take
   in Python, plus numpy itself. Without numpy the search is the one of before. The app and a wiki of hundreds of notes need nothing;
   the `dev` extra installs it, so the tests run both ways.
-- `answer_sources` (`OKF_ANSWER_SOURCES`): the answer reads passages of the sources of the notes the search found, not only of
-  the notes it reads: passages of whole lines of their raw copies, line breaks kept, at most 600 characters each, 6,000 and 20 in all
-  (the latest copy of each origin, none removed or of a spreadsheet; a line longer than 300 characters split at the end of a
-  sentence), ranked by Reciprocal Rank Fusion of their BM25 rank on the question and the rank of the note found that cites the copy
-  (no vector is computed for them), each after the text of the note that cites it, with a line that gives the day of
-  its source, "Source excerpt (2023-07-15):" ("Source excerpt:" with none; the "### path" of the note it is read under names what
-  to cite); a note found but not read is read as its title, its summary and its passages, and counts as read (`Answer.notes`,
-  its citations kept). The notes take the
-  room the passages leave, and the whole is never longer than the notes alone would be, in characters, nor in pieces (the runs of
-  letters, each digit and each other mark of a text, close to its tokens on English text, where a source's raw text takes more tokens a
-  character than a note) than the notes as found: the lines before the passages and the instructions another option adds to the answer's template are
-  paid by the passages, never by the notes. On a
-  hosted provider the last notes are read in part to make room. Off by default: the prompts and the decision hash are those of
-  before. The decision `answer_sources` is traced when a passage is read; reading the copies costs no call. Recommended with a local
-  model, and used in the benchmarks: a token there costs time, not money; with a hosted provider, where a token is spent, it stays a
-  choice (the whole is never longer than the notes alone, in characters nor in pieces; the tokens it adds are not measured apart).
+- `answer_sources` (`OKF_ANSWER_SOURCES`, on by default): the answer reads passages of the sources of the wiki's notes, not only the
+  notes: passages of whole lines of their raw copies, line breaks kept, at most 600 characters each, 6,000 and 20 in all (the latest
+  copy of each origin, none removed or of a spreadsheet; a line longer than 300 characters split at the end of a sentence), ranked by
+  their BM25 on the question over the passages of every copy the wiki's notes cite (of the notes `where` keeps; no vector is computed
+  for them; on the words of what the question asks, its lines with a question mark without the instructions around them,
+  `reading.focus`, while the model reads the question whole), none that its note already says word for word. A question that names a set
+  of sources by a date (a day, a month, a year, "between March and May 2023"; the months in English, or in Italian in full, as the
+  revisions read them; none when a month the question names is part of no date read, so that a date not read with precision never
+  reads a wider set) or names a single source by a field at the head of its
+  text ("Source: …", "Journal: …") reads a passage of each of them first, its best for the question or else its first, when they are at
+  most 20 and no more than half of the sources (`subset.named`; the day and the fields of each copy are kept in the index); the passages
+  ranked by their words fill what is left. Each is read under the first note that cites its copy (the notes read, then the others the
+  search found, then the rest of the wiki), after its text, with a line that gives the day of its source, "Source excerpt (2023-07-15):"
+  ("Source excerpt:" with none; the "### path" of the note it is read under names what to cite); a note not read is read as its title,
+  its summary and its passages, and counts as read (`Answer.notes`, its citations kept): a fact a note left out is read even when the
+  note does not come up in the search. The notes take the room the passages leave, and the whole is never longer than the notes alone
+  would be, in characters, nor in pieces (the runs of letters, each digit and each other mark of a text, close to its tokens on English
+  text, where a source's raw text takes more tokens a character than a note) than the notes as found: the lines before the passages and
+  the instructions another option adds to the answer's template are paid by the passages, never by the notes; a note the answer would
+  read whole is never left out for them (it may be read in part). In the prompt the passages come after the notes: the notes read whole,
+  then those read in part, each by path, then the passages under the "### path" of their note, the best note last as it is; the start of
+  the prompt that does not depend on the question is longer, and a provider's prompt cache reuses more of it. Where the passages are and
+  the counts of their words are kept in an index file of the bundle (`.llmw2/cache/passages-v1.sqlite`, a cache shared by every process,
+  made again when deleted or damaged, in memory where it cannot be written): never the text of a copy, nor its name (a hash of its
+  path), so that a copy deleted or purged leaves no sentence of it there; the passages an answer takes are read from the copies
+  themselves. The file is made by `llmwiki2 index` (`Wiki.build_index`), or by the answers and searches of the wiki, each giving it
+  at most 4.75 seconds of work to do (counted once the tree of the wiki is loaded; an index whole never makes them fall back) and reading
+  the copies of the notes it found while it is not whole (what was made is kept for the next); one
+  to three seconds for each megabyte of raw copies, and takes about two and a half times the raw copies on disk; from then on a raw copy is split
+  and counted when it is saved, and again only when its file changes, and which passages a note already says is worked out when the note
+  is written (`llmwiki2 index` does it for the whole wiki, so that no first answer does). An answer reads the postings of the question's
+  words alone, so it holds in memory what it ranks, not the index. Every answer loads the tree of the wiki to see what its notes cite. A
+  raw copy that cannot be read (held by another program, not text) is left out, traced, and tried again once its file changes; one
+  that cannot be read when what its note says of it is worked out keeps all its passages, and nothing of it is kept. When the index
+  file fails (locked by another program past its wait, a full disk, an I/O error) the answer, or the search, goes on without it: the
+  passages of the copies of the notes found, read then, with a log line and the decision traced as a fallback. The
+  passages go through the wiki's `redact`, as a note's title and summary do. The decision `answer_sources` is traced when a passage is
+  read; reading the copies costs no call, and the prompt is no longer. `OKF_ANSWER_SOURCES=false` (`answer_sources: false` in the
+  settings) gives the notes alone, and enters the decision hash.
+- `search_passages` (`OKF_SEARCH_PASSAGES`, on by default): each hit of `Wiki.search`, of `llmwiki2 search`, of the HTTP API's `/search`
+  and of the MCP tool `search` also carries in `passages` (`Hit.passages`) at most 3,000 characters of the sources its note cites, word
+  for word: the passages of its latest raw copies that match the query best by BM25 over those copies, best first, none its note already
+  says word for word, from the same index as `answer_sources`, each through the wiki's `redact`. A note rewrites its sources: a caller
+  that reads the hits instead of asking gets the facts the rewriting left out. No model call, and the hits keep their order;
+  `Wiki.search(..., passages=N)` gives N characters for one search (0: none). A client model that reads the hits reads about as many
+  characters as when it read whole notes, but less of them is the same from one question to the next, so a provider's prompt cache
+  reuses less: about a quarter more cost a question with such a cache. `OKF_SEARCH_PASSAGES=false` (`search_passages: false`) gives the
+  hits alone, as `Hit.to_dict()` gave them.
 - `answer_reasoning` (`OKF_ANSWER_REASONING`): the answer's prompt ends with the instruction `researcher/answer_reason` (an
   override of it too): the model reasons first between `<reasoning>` and `</reasoning>`, then answers. Only the text after the
   last closing tag (`</reasoning…>` or `</think>`), up to a reasoning opened again, is given; with nothing there, the text before the
@@ -87,9 +137,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `benchmarks/token_counts` makes the counts from the GGUF files).
 - `errors.PromptOverWindow`, and `StepContext.window`: where the window is known, the prompt of an answer that the bound says
   does not fit is not sent.
+- Update arcs, in CROW with a classifier: whether a document filed amends, replaces or withdraws the document of an earlier note,
+  in the frontmatter of both notes, and what the answer reads of it. Before the document is filed, code picks at most 10 notes it
+  may change (`agents.arcs.candidates`): those whose sources it names (a rare value of their sources' titles in the start of the
+  document, its title and first 6,000 characters), then those that share rare values with it, in the reach of `link_scope`. The
+  classifier is asked about each in the request of CROW's `match` (one of its own only when the match has no note to ask about): a
+  Noul, whether the document amends, updates, corrects, replaces, repeals or withdraws it (the prompt `classifier/update`), and a
+  Choice, how (amend, replace, withdraw); two questions a candidate, up to 20 more questions in that request. A classifier server
+  takes a limited number of questions in a request (64 for the local one, 16 for some hosted ones): over it the match of a document
+  goes in more requests, each with the document's state, with the local server too, so on a wiki where documents have many candidates
+  the requests and tokens of the classifier at ingestion grow with the number of candidates (see Changed for how the limit is kept). Above 0.6, once the note is
+  written: `changes: [{note, type, title, on}]` on the note of the new document and `changed_by: [{note, type, title, on}]` on the
+  earlier one (`type` amends, replaces or withdraws; `on` the document's `event_day`, else the day it is filed); a document merged
+  into the note it changes gets an arc inside it (`changed_by` with the note itself, `of` and `of_title`: its earlier source).
+  The candidates whose sources it names and that it does not change get `checked_on`, the day of the latest such document recorded as checked
+  against them, only in a wiki that has an arc, only when that day is later than theirs, and only when the document names the sources
+  of at most 3 notes (one that names more, as news names the people and events of earlier news, is about them): the candidates found
+  by rare values alone are not rewritten, nor is a wiki without an arc. A document of an origin the wiki already holds (a new version) asks nothing.
+  Moving a note keeps the arcs that name it pointing at it; deleting one drops them, and a key left empty goes. At answer time, in
+  code: after the notes it reads the answer reads the notes of the later documents that changed them (`changed_by`, the latest
+  first, at most 2 a note and 4 in all, also for the notes read only for the passages of their sources; they take the room as the
+  notes found do, and a note cut out of the room is not read), and each note with arcs is read with
+  a status line after its summary ("Status: superseded: replaced by "…" (/path) on 2021-05-04.", "partly superseded", "in force,
+  amended", "Changes: …"; "Status: checked against the later documents that name its sources, last recorded on …: none was found
+  to change it." only on a note with `checked_on` and no `changed_by`), inside the room the notes have. The lines are in the answer's prompt alone: `Note.full_text`, the classifier's
+  states and the prompts of the ingestion never hold them. An arc that names a note no longer there is left out. A note without the
+  keys reads as before, so a 1.x wiki reads the same until a document adds an arc; classic mode, or CROW without a classifier, asks
+  and writes nothing.
 
 ### Changed
 
+- The classifier keeps the number of questions a server takes in a request once a refusal names it ("1-64 fields", "1..16
+  questions"): the batch refused is asked again in requests of that many, not in halves, and from then on no request holds more,
+  so no request is refused again. The answers are the same; there are fewer requests, none refused after the first, and against a
+  server that takes few questions fewer of them carry the state again. A refusal that names no number is still answered in halves.
+
+- The answer's prompt asks the model to work out what follows from the notes: combine facts from several notes, count, and compute
+  dates and durations, an event that a note does not date taking place about when its source was written or said. One line more in the
+  prompt, no call more, and no wording about when to give up.
 - A reply that is not valid JSON of its schema is asked again twice, not once: in JSON mode, then plainly with both wrong replies named (a document
   was lost to `{"title": ":"}` twice). A valid reply is taken at the first request as before; only a document that would have failed costs
   the third request.

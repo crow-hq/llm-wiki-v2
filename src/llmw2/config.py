@@ -306,11 +306,11 @@ _TOP_LEVEL_ENV = (
     "bundle", "mode", "summarize", "max_depth", "max_top_folders", "max_steps", "max_links", "max_notes", "upload_mb", "concurrency",
     "usage_log",
     "prompts_dir", "note_chars", "note_length", "revisions", "plan", "relate_rare_values", "answer_conflicts",
-    "answer_sources", "answer_reasoning", "strict_new_folders", "link_scope", "overflow_folder", "mcp", "mcp_models",
+    "answer_sources", "search_passages", "answer_reasoning", "strict_new_folders", "link_scope", "overflow_folder", "mcp", "mcp_models",
 )
 # OKF_<NAME> read as on or off
 _BOOL_FIELDS = (
-    "relate_rare_values", "answer_conflicts", "answer_sources", "answer_reasoning", "strict_new_folders", "mcp",
+    "relate_rare_values", "answer_conflicts", "answer_sources", "search_passages", "answer_reasoning", "strict_new_folders", "mcp",
 )
 _BOOL_ENV = {"1": True, "true": True, "yes": True, "on": True, "0": False, "false": False, "no": False, "off": False}
 
@@ -343,9 +343,13 @@ class WikiConfig(BaseModel):
     relate_rare_values: bool = True
     # CROW: `ask` asks the typed `ask/conflict` question and hints at disagreeing notes (OKF_ANSWER_CONFLICTS; false: 0.3.0's answer input).
     answer_conflicts: bool = True
-    # `ask` reads passages of the sources of the notes the search found (their raw copies, best by BM25 on the question), in the room
-    # of the notes and in no more characters than the notes alone (OKF_ANSWER_SOURCES; false: the notes alone)
-    answer_sources: bool = False
+    # `ask` reads passages of the sources of the wiki's notes (their raw copies, best by BM25 on the question), in the room of the notes
+    # and in no more characters than the notes alone, laid out after the notes (OKF_ANSWER_SOURCES; false: the notes alone)
+    answer_sources: bool = True
+    # `search` gives with each hit the passages of the sources its note cites that match the query best, word for word, none its note
+    # says word for word, in at most 3,000 characters (`wiki.SEARCH_PASSAGES`): no model call, the hits in the same order
+    # (OKF_SEARCH_PASSAGES; false: the hits alone)
+    search_passages: bool = True
     # `ask` has the model reason first between <reasoning> and </reasoning> (`researcher/answer_reason`), and gives only the answer
     # after it (OKF_ANSWER_REASONING; false: the answer alone is asked). More output, and slower
     answer_reasoning: bool = False
