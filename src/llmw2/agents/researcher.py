@@ -420,6 +420,7 @@ class Researcher:
                 ranked=asked,
                 first=first,
                 head=self.sources.passages.head if indexed else None,
+                version_of_raw=self.store.raw_version_at,
             )
 
         given, count = compose(notes)

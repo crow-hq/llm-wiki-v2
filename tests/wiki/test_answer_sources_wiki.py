@@ -65,10 +65,36 @@ def test_a_passage_of_a_note_the_search_did_not_find_is_read(bundle: Path, llm: 
     assert archive not in [hit.path for hit in on_wiki.search(QUESTION, k=16)]  # all the search offers the answer
     assert PLACE not in off and PLACE in on
     assert f"### {archive}\n\nTitle: {ARCHIVE}\nSummary: About {ARCHIVE.lower()}.\n\n{reading.PASSAGE_UNDATED}\n\n" in on
+    # no source has a day and each was filed with no original: the passages come after the best note's text, in the order the
+    # copies were filed; the line of the best note's passages of their own is paid by the passages
+    assert on.index("The zebra team runs the widget launch.") < on.index(f"### {archive}")
     assert len(on) <= len(off)
     assert answer.citations == [archive]  # type: ignore[attr-defined]
     off_wiki.close()
     on_wiki.close()
+
+
+def test_the_time_of_a_source_s_version_is_its_original_s_else_when_it_was_filed(bundle: Path) -> None:
+    # ARRANGE: a copy of a synced file (its original's time), one told with no original, one of a file kept with no time of its own
+    wiki = Wiki(WikiConfig(bundle=bundle, mode="crow"))
+    wiki.init()
+    store = wiki.store
+    synced = store.save_raw("A.", title="a", resource=None, origin=Origin("local", "", "a.md", modified="2024-05-01T10:20:30+02:00"))
+    zulu = store.save_raw("Z.", title="z", resource=None, origin=Origin("onedrive", "me", "z", modified="2024-05-01T08:20:30.5Z"))
+    told = store.save_raw("B.", title="b", resource=None)
+    kept = store.save_raw("C.", title="c", resource="C:/docs/c.pdf")
+    elsewhere = "/raw/imported-copy.md"
+    (bundle / "raw" / "imported-copy.md").write_text((bundle / told.lstrip("/")).read_text(encoding="utf-8"), encoding="utf-8")
+
+    # ACT
+    times = [store.raw_version_at(raw) for raw in (synced, zulu, told, kept, elsewhere, "/raw/../x.md")]
+
+    # ASSERT: in UTC to the second; the time it was filed from its name; none known for the others
+    stamp = told.removeprefix("/raw/")[:15]
+    assert times[:2] == ["2024-05-01T08:20:30", "2024-05-01T08:20:30"]
+    assert times[2] == f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}T{stamp[9:11]}:{stamp[11:13]}:{stamp[13:15]}"
+    assert times[3:] == [None, None, None]
+    wiki.close()
 
 
 def test_where_keeps_out_the_sources_of_the_notes_it_leaves_out(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:

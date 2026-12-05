@@ -308,6 +308,7 @@ def with_passages(
     ranked: str | None = None,
     first: Sequence[Copy] = (),
     head: Callable[[Copy], tuple[Copy, int, str] | None] | None = None,
+    version_of_raw: Callable[[str], str | None] | None = None,
 ) -> tuple[list[Note], int]:
     """The notes an answer reads (`within`) with passages of the sources of the wiki's notes (`copies`, ranked by `best`: the index on
     disk, `passageindex.PassageIndex.best`; with none, `best_passages`), ranked on `ranked` (else the question), the sources of `first`
@@ -319,7 +320,10 @@ def with_passages(
     what `within` reads of `notes` less `instructions`: the pieces an option adds to the prompt elsewhere, so that the lines that name the
     passages and those instructions are paid by the passages, never by the notes. A note that `within` reads whole is never left out for
     them: it may be read in part, down to its title and its summary. The room of the notes is lowered until the whole fits, else the last
-    passages are left out; with none left, the notes are those of `within`. The notes changed are copies, the files untouched."""
+    passages are left out; with none left, the notes are those of `within`. The notes changed are copies, the files untouched.
+
+    `version_of_raw` (`WikiStore.raw_version_at`): when the version each source holds was made, which `stable_order` orders the passages
+    by when no source has a day (`_by_version`); the "### path" line the passages of the best note then take of their own counts here."""
     counted: dict[int, tuple[Note, int]] = {}  # the pieces of each note, by the note itself (kept, so that its id stays its own)
 
     def count(note: Note) -> int:
@@ -341,6 +345,13 @@ def with_passages(
         if (day := days[copy.raw]) is None:
             return f"{PASSAGE_UNDATED}\n\n{text}"
         return f"{PASSAGE_LABEL.format(day=day.isoformat())}\n\n{text}"
+
+    versions: dict[str, str | None] = {}
+
+    def version(raw: str) -> str | None:
+        if raw not in versions:
+            versions[raw] = version_of_raw(raw) if version_of_raw is not None else None
+        return versions[raw]
 
     rank = best if best is not None else best_passages
     asked = ranked or question
@@ -364,8 +375,11 @@ def with_passages(
         space = whole - sum(len(block) + 2 for _, _, block in taken)
         step, last = 0, (-1, -1)
         for _ in range(8):  # the room of the notes is lowered by what the whole is over the limits, in characters
-            out = _with_blocks(_keeping(notes, within(question, notes, max(space, 0)), kept), taken)
+            out = _with_blocks(_keeping(notes, within(question, notes, max(space, 0)), kept), taken, version)
             size, made = sum(room_of(n) for n in out), sum(count(n) for n in out)
+            if len(out) > 1 and _by_version(out) and isinstance(out[0], _WithPassages) and out[0].passages_at:
+                own = f"### {out[0].rel}"  # the line the best note's passages take of their own (`stable_order`; one note stays whole)
+                size, made = size + len(own) + 2, made + pieces(own)
             if size <= limit and made <= most:
                 return out, len(taken)
             if space <= 0:
@@ -398,9 +412,12 @@ def _ceil_div(a: int, b: int) -> int:
     return -(-a // b)
 
 
-def _with_blocks(notes: list[Note], taken: Sequence[tuple[Copy, int, str]]) -> list[Note]:
+def _with_blocks(
+    notes: list[Note], taken: Sequence[tuple[Copy, int, str]], version: Callable[[str], str | None] = lambda raw: None
+) -> list[Note]:
     """`notes` with the passages `taken` after the text of the note each is read under, in the order of their sources; the notes not
-    among them come last, in the order of their best passage, as their title, their summary and their passages."""
+    among them come last, in the order of their best passage, as their title, their summary and their passages. Each note with passages
+    keeps whether they all have no day, and when the latest version of their sources was made (`version`; None when one is not known)."""
     out = list(notes)
     at = {n.rel: i for i, n in enumerate(out)}
     under: dict[str, list[tuple[Copy, int, str]]] = {}
@@ -408,11 +425,16 @@ def _with_blocks(notes: list[Note], taken: Sequence[tuple[Copy, int, str]]) -> l
         under.setdefault(item[0].note.rel, []).append(item)
     for rel, items in under.items():
         text = "\n\n".join(block for _, _, block in sorted(items, key=lambda x: (x[0].raw, x[1])))
+        undated = all(block.startswith(PASSAGE_UNDATED) for _, _, block in items)
+        made = [version(c.raw) for c in dict.fromkeys(c for c, _, _ in items)]
+        latest = max(made) if made and None not in made else None  # type: ignore[type-var]
         if rel in at:
             body = out[at[rel]].main_body()
-            out[at[rel]] = _as(_WithPassages, out[at[rel]], body=f"{body}\n\n{text}", passages_at=len(body) + 2)
+            out[at[rel]] = _as(
+                _WithPassages, out[at[rel]], body=f"{body}\n\n{text}", passages_at=len(body) + 2, undated=undated, version=latest
+            )
         else:
-            out.append(_as(_WithPassages, items[0][0].note, body=text, passages_at=0))
+            out.append(_as(_WithPassages, items[0][0].note, body=text, passages_at=0, undated=undated, version=latest))
     return out
 
 
@@ -422,12 +444,17 @@ class _WithPassages(Note):
     only for its passages, with its title and summary). What follows them (a sheet's rows, `Researcher._with_rows`) goes with them."""
 
     passages_at: int = 0
+    undated: bool = False  # none of its passages has a day (PASSAGE_UNDATED)
+    version: str | None = None  # when the latest version of its passages' sources was made (`WikiStore.raw_version_at`); None: not known
 
 
 @dataclass(eq=False)
 class _Passages(Note):
     """The passages read under a note, as a note of their own (`stable_order` with `sources_last`): its "### path" names what to
     cite; no title nor summary, which the note itself gives."""
+
+    undated: bool = False
+    version: str | None = None
 
     def full_text(self) -> str:
         return self.body.strip()
@@ -456,7 +483,13 @@ def stable_order(notes: Sequence[Note], *, sources_last: bool = False) -> list[N
     the notes they are read under and come after the notes: first the notes read whole, then those read in part, each group by path;
     then the passages, by the path of their note, each group under its "### path" alone (`_Passages`), and a note read only for its
     passages whole; the best note last, as it is, with its passages. The same text, in another order: the start of the prompt that
-    does not depend on the question is longer, and a provider's prompt cache reuses more of it."""
+    does not depend on the question is longer, and a provider's prompt cache reuses more of it.
+
+    When no passage has a day and the time of every source's version is known (`_by_version`), the groups of passages, the best
+    note's too, come after all the notes (the best note's text last among them), in the order their sources' versions were made, the
+    latest last, next to the question; on a tie, the best note's last. This takes the order the versions were made (a file's time of
+    change, else the time it was told or filed) as the order of the facts they tell: a model reading notes that disagree tends to
+    take the last one. With a passage that has a day, or a source whose version's time is not known, the order is the one above."""
     if len(notes) < 2:
         return list(notes)
     first, *rest = notes
@@ -475,7 +508,25 @@ def stable_order(notes: Sequence[Note], *, sources_last: bool = False) -> list[N
             (cut if CUT_MARK in text.body else whole).append(text)
             passages.append(_as(_Passages, note, body=note.body[note.passages_at :]))
     by_path = lambda n: n.rel  # noqa: E731
+    if _by_version(notes):
+        tail: list[Note] = [first]
+        if isinstance(first, _WithPassages):
+            if first.passages_at == 0:  # read only for its passages: they go with the others
+                tail = []
+                passages.append(first)
+            else:
+                tail = [_as(Note, first, body=first.body[: first.passages_at].rstrip())]
+                passages.append(_as(_Passages, first, body=first.body[first.passages_at :]))
+        by_version = lambda n: (getattr(n, "version", None) or "", n.rel == first.rel)  # noqa: E731
+        return [*sorted(whole, key=by_path), *sorted(cut, key=by_path), *tail, *sorted(sorted(passages, key=by_path), key=by_version)]
     return [*sorted(whole, key=by_path), *sorted(cut, key=by_path), *sorted(passages, key=by_path), first]
+
+
+def _by_version(notes: Sequence[Note]) -> bool:
+    """Whether the passages go in the order their sources' versions were made (`stable_order`): some notes carry passages, none of
+    them has a day, and the time of every source's version is known."""
+    carriers = [n for n in notes if isinstance(n, _WithPassages)]
+    return bool(carriers) and all(n.undated and n.version is not None for n in carriers)
 
 
 def question_last(template: str, hints: Sequence[str] = ()) -> str:

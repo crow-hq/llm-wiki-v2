@@ -251,6 +251,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose window the wiki read (Ollama's `num_ctx`, where the room holds few notes and the reordering often changes them), when an
   archived version may be read with the notes (`revisions="replace"`), when fewer than two notes are left, and in classic mode or with
   a `select` of your own. An error of the question asked ahead adds no hint, as before.
+- With `answer_sources`, when no source of the passages read has a day, the passages go in the order the versions of their sources
+  were made, the latest last, next to the question, the best note's with the others (its text stays last among the notes; on a tie its
+  passages stay last). The time of a version is the time its original was last changed when the wiki has it (`origin.modified`: a
+  file of `sync_folder`, an item of a connector), else the time it was told or filed, from the name of its raw copy (`remember`, a
+  text ingested with no resource). This takes the order the versions were made in as the order of the facts they tell: a model that
+  reads notes that disagree tends to take the last one, and before, the passages went by the path of their notes, an order that says
+  nothing of time. A document told after a newer one as if it were current is read as the later one, as the notes and their update
+  arcs already read it: pass `at` when you file old documents. The order is the one it was when a passage has a day, when the time of
+  a source's version is not known (a file kept with no time of its own, as `remember_file` keeps it, or a text with a resource), and
+  for a raw copy whose name does not start with the time it was filed. The line the best note's passages then take of their own is
+  paid by the passages, so the notes and passages take no more characters than the notes alone; no call, no setting.
 
 ### Fixed
 

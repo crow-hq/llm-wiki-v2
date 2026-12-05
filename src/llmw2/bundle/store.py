@@ -1260,6 +1260,30 @@ class WikiStore:
             return str(value)[:10] if value else None
         return None
 
+    def raw_version_at(self, raw: str) -> str | None:
+        """When the version of the text a raw copy ("/raw/…") holds was made, as far as the wiki knows, in UTC to the second
+        ("2026-05-04T10:20:30"): the time its original was last changed (`origin.modified`: a file of a synced folder, an item of a
+        connector); for a copy with no original (`remember`, a text ingested with no resource), the time it was filed, from its name
+        (`raw_slug`). None when neither is known (a file ingested with no time of its own, as `remember_file` keeps it), for a name
+        not as `raw_slug` gives it, or when the copy cannot be read. Reads its frontmatter only."""
+        name = _RAW_FILED.match(raw)
+        if name is None or ".." in raw:
+            return None
+        with contextlib.suppress(OSError, OKFDocumentError):
+            fm = read_frontmatter(self.root / raw.lstrip("/"))
+            origin = fm.get("origin")
+            if isinstance(origin, dict) and origin.get("modified"):
+                with contextlib.suppress(TypeError, ValueError):
+                    moment = datetime.fromisoformat(str(origin["modified"]).replace("Z", "+00:00"))
+                    moment = moment.astimezone(UTC) if moment.tzinfo else moment.replace(tzinfo=UTC)
+                    return moment.strftime("%Y-%m-%dT%H:%M:%S")
+                return None
+            if origin or fm.get("resource"):
+                return None
+            day, time_ = name.groups()
+            return f"{day[:4]}-{day[4:6]}-{day[6:]}T{time_[:2]}:{time_[2:4]}:{time_[4:]}"
+        return None
+
     def origin_keys(self, prefix: str) -> set[str]:
         """The origin keys of raw copies starting with `prefix`."""
         return self._origins.keys(prefix)
@@ -1982,6 +2006,7 @@ def _mtime(path: Path) -> int:
         return STALE
 
 
+_RAW_FILED = re.compile(rf"^/{RAW}/(\d{{8}})-(\d{{6}})-")  # the time a raw copy was filed, at the start of its name (`raw_slug`)
 _LOG_LINE = re.compile(r"(?P<verb>\* \*\*[^*]+\*\*: )(?P<text>.*)")
 _LOG_BY = re.compile(r" · by [^\[\]()*]+$")  # the author a line ends with (`clean_author` leaves none of these characters)
 
