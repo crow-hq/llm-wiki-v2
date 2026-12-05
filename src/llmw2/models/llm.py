@@ -130,6 +130,9 @@ class LLM(HttpModel):
         self._least = preset.reasoning_least if off else None  # tried once, if the model refuses the off switch
         self._cap_field = preset.max_tokens_field
         self._thinks = not off  # known not to think only while the off switch is applied
+        # thinking was asked off (or to the least): a reply with no content and text in its reasoning field is the reply, put there by a
+        # provider's reasoning parser (`_content`)
+        self._quiet = off is not None
         if cfg.provider == "ollama" and preset.reasoning_off and preset.reasoning_off.items() <= cfg.extra_body.items():
             self._thinks = False  # Ollama only: the caller's extra_body is the off switch itself, so the cap needs no reasoning room
         self._least_applied = False  # True once the switch to the least reasoning happened
@@ -181,6 +184,7 @@ class LLM(HttpModel):
         except (KeyError, IndexError, TypeError, AttributeError):
             finish = None
         finish = finish if isinstance(finish, str) else None
+        said = self._from_reasoning(data, op) if finish != "length" else None
         self.usage.record(
             "llm",
             self.model,
@@ -194,6 +198,7 @@ class LLM(HttpModel):
             temperature=self.temperature,
             seed=seed,
             finish_reason=finish,
+            from_reasoning=said is not None,
         )
         if finish == "length":
             out = usage.get("completion_tokens")
@@ -204,9 +209,31 @@ class LLM(HttpModel):
                 written = None
             raise ReplyCut(f"llm {op or 'chat'}: reply {cut} (finish_reason length)", text=written if isinstance(written, str) else "")
         try:
-            return no_surrogates(data["choices"][0]["message"]["content"] or "")
+            content = data["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as e:
             raise ReplyInvalid(f"llm reply without content: {str(data)[:300]}") from e
+        return no_surrogates(said if said is not None else content or "")
+
+    def _from_reasoning(self, data: dict[str, Any], op: str) -> str | None:
+        """The reply's text when it came in the reasoning field, else None. With thinking asked off (or to the least), a message with
+        no content (null, empty or blank) and text in `reasoning` (or `reasoning_content`) gives that text: some providers' parsers
+        put the whole reply there when the model writes no mark that ends its thinking, and the reply would be lost (an empty answer,
+        a JSON asked again). With thinking on, the reasoning is thinking, never the reply. Said in the log and in the usage record
+        (`from_reasoning`), so that a run can count and read these replies."""
+        if not self._quiet:
+            return None
+        try:
+            message = data["choices"][0]["message"]
+            content = message["content"]
+        except (KeyError, IndexError, TypeError):
+            return None
+        if not isinstance(message, dict) or (isinstance(content, str) and content.strip()):
+            return None
+        said = message.get("reasoning") or message.get("reasoning_content")
+        if not (isinstance(said, str) and said.strip()):
+            return None
+        log.warning("llm %s: a reply with no content, its text in the reasoning field: taken as the reply", op or "chat")
+        return said
 
     def _switch_reasoning(self, built_switched: bool) -> bool:
         """Whether to resend after a 400 on reasoning: switches once to the least reasoning (thread-safe).

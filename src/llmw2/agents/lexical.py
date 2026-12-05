@@ -16,7 +16,7 @@ from collections import Counter
 from collections.abc import Sequence
 
 _WORD = re.compile(r"[^\W_]{3,}|\d+(?:[.,]\d+)*")
-_K1, _B = 1.2, 0.75
+K1, B = 1.2, 0.75  # BM25's parameters: how fast a word's count stops adding, and how much a document's length weighs
 
 
 def words(text: str) -> list[str]:
@@ -50,6 +50,17 @@ def language_of(text: str) -> str | None:
     scores = sorted(((sum(w in fw for w in words), name) for name, fw in _FUNCTION_SETS.items()), reverse=True)
     (best, name), (second, _) = scores[0], scores[1]
     return name if best >= MIN_HITS and best > 1.3 * second else None
+
+
+def idf(n: int, found: int) -> float:
+    """BM25's weight of a word that `found` of `n` documents hold."""
+    return math.log(1 + (n - found + 0.5) / (found + 0.5))
+
+
+def term(idf: float, f: int, length: float, avg: float) -> float:
+    """What a word of weight `idf` (`lexical.idf`), found `f` times in a document of `length` words, adds to its BM25 score, `avg` the
+    average length of the documents ranked: the one place that writes BM25, which `Bm25` and `passageindex.PassageIndex.best` sum."""
+    return idf * f * (K1 + 1) / (f + K1 * (1 - B + B * length / avg))
 
 
 class Bm25:
@@ -119,9 +130,9 @@ class Bm25:
             if not posting:
                 continue
             found = posting if subset is None else [(k, f) for k, f in posting if k in subset]
-            idf = math.log(1 + (n - len(found) + 0.5) / (len(found) + 0.5))
+            weight = idf(n, len(found))
             for key, f in found:
-                total[key] += idf * f * (_K1 + 1) / (f + _K1 * (1 - _B + _B * self.length[key] / avg))
+                total[key] += term(weight, f, self.length[key], avg)
         return total
 
     def rank(self, query: str, keys: Sequence[str] | None = None) -> list[str]:

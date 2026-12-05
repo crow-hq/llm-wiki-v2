@@ -20,7 +20,6 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date
-from pathlib import Path
 from typing import Any, cast
 
 from llmw2.agents import arcs, conflicts, note_checks, reading, revisions, steps_classic, subset
@@ -29,7 +28,6 @@ from llmw2.agents.prompts import Prompts
 from llmw2.agents.steps import CROW, WINDOW_MARGIN, StepContext, Steps, check_answer, check_select
 from llmw2.bundle.document import OKFDocumentError
 from llmw2.bundle.sheets import SHEET_CHARS, rows_for
-from llmw2.bundle.sheets import parse as parse_sheet
 from llmw2.bundle.store import WikiStore
 from llmw2.bundle.tree import CHANGED_BY, Folder, Note, arcs_of, fields_match, matching
 from llmw2.config import PROMPT_ROOM, WikiConfig
@@ -38,7 +36,7 @@ from llmw2.filer import PENDING
 from llmw2.models.classifier import Classifier
 from llmw2.models.llm import LLM
 from llmw2.models.usage import UsageReport
-from llmw2.passageindex import BAD, MAKING_S, OK, Making, PassageIndex
+from llmw2.passageindex import MAKING_S, Making, Sources, latest_raws
 from llmw2.search import Found, NoteSearch, Pending
 
 log = logging.getLogger(__name__)
@@ -430,7 +428,7 @@ class Researcher:
         out = []
         for note in notes:
             blocks = []
-            for rel in _latest_raws(note):
+            for rel in latest_raws(note):
                 if room < 1_000:
                     break
                 try:
@@ -528,88 +526,6 @@ class Researcher:
         return out, True
 
 
-class Sources:
-    """`answer_sources` and `search_passages`: the passages of the raw copies of a wiki (`Wiki` holds one; a wiki on the client's
-    models shares the one of the wiki it is made from, `memory.with_client`), in the index on disk (`passageindex.PassageIndex`,
-    `root`: the bundle; None: in memory), which the wiki's writes keep in step (`written`) and every answer and search brings up to the
-    raw folder first. Thread-safe."""
-
-    def __init__(self, root: Path | None) -> None:
-        self.passages = PassageIndex(root)
-
-    def copies(self, store: WikiStore, notes: Sequence[Note], until: float | None = None) -> tuple[list[reading.Copy], int]:
-        """The raw copies whose passages may be read under `notes`, each under the first that cites it, and how many could not be read:
-        the latest copy of each origin a note cites (`_latest_raws`), a copy removed, of a spreadsheet, gone or that cannot be read
-        (held by another program, not text: tried again once its file changes) left out. `until`: `PassageIndex.sync`."""
-        self.passages.sync(store, until=until)
-        under = _under(notes)
-        states = self.passages.states(under)
-        copies = [reading.Copy(raw, "", note) for raw, note in under.items() if states.get(raw) == OK]
-        return copies, sum(1 for raw in under if states.get(raw) == BAD)
-
-    def read(self, store: WikiStore, notes: Sequence[Note]) -> tuple[list[reading.Copy], int]:
-        """`copies` without the index (its file failed): the copies of `notes`, each with its text read now, for `reading.best_passages`."""
-        out: list[reading.Copy] = []
-        unread = 0
-        for raw, note in _under(notes).items():
-            try:
-                doc = store.read(raw)
-            except FileNotFoundError:
-                continue
-            except (OSError, ValueError, InputError, OKFDocumentError):
-                unread += 1
-                continue
-            if not doc.frontmatter.get("removed") and parse_sheet(doc.body) is None:
-                out.append(reading.Copy(raw, doc.body, note))
-        return out, unread
-
-    def best(
-        self, store: WikiStore, until: float | None = None
-    ) -> Callable[[str, Sequence[reading.Copy], int], list[tuple[reading.Copy, int, str]]]:
-        """How a search ranks the passages of the copies of a note (`Wiki.search` with passages): the index, brought up to the raw
-        folder first (`until`: `PassageIndex.sync`)."""
-        self.passages.sync(store, until=until)
-        return self.passages.best
-
-    def written(self, store: WikiStore, paths: list[str] | None) -> None:
-        """A write of the wiki changed `paths`: the raw copies among them are taken now, and for the notes among them which passages of
-        their copies they say (`prime`); never raises (the next look takes them)."""
-        try:
-            self.passages.written(store, paths)
-            if paths is not None and self.passages.made():
-                notes = [n for p in paths if store.is_note_path(p.lstrip("/")) and (n := store.note_at(p.lstrip("/"))) is not None]
-                self.prime(store, notes, sync=False)
-        except Exception as e:
-            log.warning("the passages' index did not take what a write changed: %s", e)
-
-    def prime(self, store: WikiStore, notes: Sequence[Note], *, sync: bool = True) -> None:
-        """For each of `notes` and each raw copy it cites (`_latest_raws`), which passages of the copy the note says word for word
-        (`PassageIndex.prime`): what the first answer would work out, done ahead (`Wiki.build_index`, a note written)."""
-        if sync:
-            self.passages.sync(store)
-        self.passages.prime(("/" + rel.strip().lstrip("/"), note) for note in notes for rel in _latest_raws(note))
-
-    def forget(self, store: WikiStore) -> bool:
-        """After a purge (`PassageIndex.forget`): whether the words of the copies purged are gone from the index's files."""
-        try:
-            return self.passages.forget(store)
-        except Exception as e:
-            log.warning("the passages' index did not forget the copies purged: %s", e)
-            return False
-
-    def close(self) -> None:
-        self.passages.close()
-
-
-def _under(notes: Sequence[Note]) -> dict[str, Note]:
-    """The latest raw copy of each origin `notes` cite ("/raw/…"), with the first note that cites it."""
-    under: dict[str, Note] = {}
-    for note in notes:
-        for rel in _latest_raws(note):
-            under.setdefault("/" + rel.strip().lstrip("/"), note)
-    return under
-
-
 class _Tree:
     """The root folder for CROW's own `select`, loaded at the first attribute the step reads (`loaded`, None until then). Only that
     step is given it: it is not a `Folder` (no `isinstance`; the folders under it have the loaded root as parent)."""
@@ -628,18 +544,3 @@ def _has_archive(notes: list[Note]) -> bool:
     """Whether an archived version of a note read is read too (`Researcher._with_history`)."""
     rels = {n.rel for n in notes}
     return any(str(n.frontmatter.get("previous_version") or "").lstrip("/") in rels for n in notes)
-
-
-def _latest_raws(note: Note) -> list[str]:
-    """The raw copies a note cites, newest first, only the latest of each origin (older versions of a sheet left out)."""
-    seen: set[object] = set()
-    out = []
-    for source in reversed(note.frontmatter.get("sources") or []):
-        if not isinstance(source, dict) or not str(source.get("resource", "")).startswith("/raw/"):
-            continue
-        origin = source.get("origin")
-        key = (origin.get("source"), origin.get("account"), origin.get("id")) if isinstance(origin, dict) else source["resource"]
-        if key not in seen:
-            seen.add(key)
-            out.append(str(source["resource"]))
-    return out

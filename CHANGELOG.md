@@ -115,7 +115,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passages of the copies of the notes found, read then, with a log line and the decision traced as a fallback. The
   passages go through the wiki's `redact`, as a note's title and summary do. The decision `answer_sources` is traced when a passage is
   read; reading the copies costs no call, and the prompt is no longer. `OKF_ANSWER_SOURCES=false` (`answer_sources: false` in the
-  settings) gives the notes alone, and enters the decision hash.
+  settings) gives the notes alone, and enters the decision hash. The jobs of the MCP memory on the client's models read the index of the
+  wiki they are made from and leave it open as they end: the wiki holds it and closes it.
 - `search_passages` (`OKF_SEARCH_PASSAGES`, on by default): each hit of `Wiki.search`, of `llmwiki2 search`, of the HTTP API's `/search`
   and of the MCP tool `search` also carries in `passages` (`Hit.passages`) at most 3,000 characters of the sources its note cites, word
   for word: the passages of its latest raw copies that match the query best by BM25 over those copies, best first, none its note already
@@ -175,8 +176,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   vectors come last, after the search index and the passages' index: when the embedder fails the rest is done, the vectors made
   so far are kept, `build_index` raises `ModelError` ("the notes' vectors were not made, a search makes them: …") and the command
   prints "search index complete", says the vectors were not made and exits with 1. The searches of the same process wait for one
-  batch of vectors at most, not for all of them. A damaged file of vectors is put aside (`.bad`) and made again, by the step and by a
-  search, as the passages' index is, where a search used to fail on it.
+  batch of vectors at most, not for all of them; a note that changes while the step runs, and that a search embeds meanwhile, keeps the
+  vector the search made (the vectors of texts no note has any more go as the step starts). A damaged file of vectors is put aside
+  (`.bad`) and made again, by the step and by a search, as the passages' index is, where a search used to fail on it.
 - The classifier keeps the number of questions a server takes in a request once a refusal names it ("1-64 fields", "1..16
   questions"): the batch refused is asked again in requests of that many, not in halves, and from then on no request holds more,
   so no request is refused again. The answers are the same; there are fewer requests, none refused after the first, and against a
@@ -243,6 +245,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A reply whose text a provider put in the reasoning field, with no content (a reasoning parser that finds no end of the thinking: an
+  OpenRouter provider of GLM did it with the least reasoning), is taken as the reply when the wiki asked the model not to think, or to
+  think the least (the default on OpenRouter and Ollama), with a warning in the log and a count in the usage (`from_reasoning`, in
+  the report and on the call's line of the usage log, only when it happens). Before, the answer was empty, and a JSON reply was asked
+  again. With reasoning on (`llm.reasoning`, or the caller's own `extra_body`), or with a provider the wiki sends no switch
+  to, the reasoning is never the reply, as before; a reply with content is read as before.
 - An answer reads its notes within `read_chars`, with every provider: what the prompt holds is `read_chars` less the room of the
   instructions, the question and its hints, counting each note's `### path` line. The notes stay whole, in the order the search
   ranked them, while they fit; the ones left share the room left, as many as get 800 characters each (the first note always):

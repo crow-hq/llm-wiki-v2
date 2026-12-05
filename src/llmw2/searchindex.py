@@ -84,7 +84,7 @@ RECENT_IDS = 88
 # notes, so 4.75 s leaves 250 ms for it and for the steps of the search before the wait (journal, lock), above the worst measured
 BUILD_WINDOW = 4.75
 PAGE_SIZE = 512  # a changed note touches pages at random: small pages write fewer bytes (measured at 512, 1024, 2048, 4096)
-_K1, _B = lexical._K1, lexical._B
+_K1, _B = lexical.K1, lexical.B  # read in its loops by local names: the same BM25 as `lexical.term`, its terms worked out ahead
 _MASK = (1 << 64) - 1
 _CORRUPT, _NOTADB = 11, 26  # SQLITE_CORRUPT, SQLITE_NOTADB
 _BUSY = (5, 6)  # SQLITE_BUSY, SQLITE_LOCKED

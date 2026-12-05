@@ -238,6 +238,50 @@ def test_the_index_step_lets_the_searches_in_between_its_batches(tmp_path: Path,
     assert len(held) == 1 + len(NOTES) // 2  # once to see what is missing, then once a batch: let go of in between
 
 
+def test_a_note_changed_and_searched_between_the_batches_keeps_its_vector(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from llmw2 import search
+
+    # ARRANGE: the index step embeds two notes a batch (hiring and refunds, then security and shipping); after the first, hiring changes
+    # and a search that reads it alone embeds its new text
+    monkeypatch.setattr(search, "EMBED_BATCH", 2)
+    emb = Embedder()
+    wiki = make(tmp_path, emb)
+    wiki._search.complete(wiki.store)
+
+    def between() -> None:
+        note = next(n for n in wiki.store.load().all_notes() if n.rel == "hiring.md")
+        with wiki.store.lock():  # a section, as the wiki writes: the search index takes the change
+            wiki.store.update_note(note, title="Hiring", summary="Open roles", body="The company now hires pilots.", tags=[], source={})
+        assert paths(wiki.search("pilots", where={"team": "hr"})) == ["hiring.md"]
+        assert "pilots" in emb.seen[-2]  # its new text, embedded by the search
+
+    class Hooked:  # the lock of the searches: `between` runs once it is let go of after the first batch
+        def __init__(self) -> None:
+            self.lock, self.released = threading.Lock(), 0
+
+        def __enter__(self) -> None:
+            self.lock.acquire()
+
+        def __exit__(self, *exc: object) -> None:
+            self.lock.release()
+            self.released += 1
+            if self.released == 2:
+                between()
+
+    wiki._search._lock = Hooked()  # type: ignore[assignment]
+
+    # ACT
+    wiki._search.embed_notes(wiki.store)
+
+    # ASSERT: the vector the search made is still in the file: the first search of a new process embeds its query alone
+    emb.seen.clear()
+    cfg = WikiConfig(bundle=tmp_path / "wiki", mode="classic", embedder=EmbedderConfig(fusion="slots"))
+    assert paths(Wiki(cfg, llm=FakeLLM(UsageTracker()), embedder=emb).search("pilots", where={"team": "hr"})) == ["hiring.md"]
+    assert emb.seen == ["pilots"]
+
+
 def test_only_the_first_3000_characters_of_the_body_are_embedded(tmp_path: Path) -> None:
     emb = Embedder()
     wiki = make(tmp_path, emb)

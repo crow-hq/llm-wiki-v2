@@ -440,10 +440,12 @@ class VectorCache:
                 out.update(k for (k,) in db.execute(f"SELECT key FROM vectors WHERE key IN ({marks})", chunk))
         return out
 
-    def put(self, vectors: dict[str, array[float]], keep: set[str]) -> None:
-        """Store `vectors`, and drop what no key of `keep` names any more (versions of notes that changed)."""
+    def put(self, vectors: dict[str, array[float]], keep: set[str] | None) -> None:
+        """Store `vectors`, and drop what no key of `keep` names any more (versions of notes that changed); None: drop nothing."""
         with closing(self._connect()) as db, db:
             db.executemany("INSERT OR REPLACE INTO vectors VALUES (?, ?)", ((k, v.tobytes()) for k, v in vectors.items()))
+            if keep is None:
+                return
             stale = [k for (k,) in db.execute("SELECT key FROM vectors") if k not in keep and k not in vectors]
             db.executemany("DELETE FROM vectors WHERE key = ?", ((k,) for k in stale))
 
@@ -978,8 +980,8 @@ class NoteSearch:
         """Embed every note of the index whose vector the file does not have, and store the vectors (`Wiki.build_index`), in the
         batches the first search would make (the notes in the order of the tree): that search then embeds its query alone. The lock of
         the searches is held a batch at a time: a search of this process waits for one batch at most (and one that embeds what is
-        missing meanwhile leaves it out of the batches that follow). How many notes were embedded; none without an embedder or without
-        the file of vectors."""
+        missing meanwhile leaves it out of the batches that follow, and keeps what it made). The vectors of texts no note has any more go
+        before the first batch. How many notes were embedded; none without an embedder or without the file of vectors."""
         if self.embedder is None or self.vectors is None:
             return 0
         index = self.index
@@ -998,7 +1000,9 @@ class NoteSearch:
             for rel in rels:
                 if keys[rel] not in have:
                     todo.setdefault(keys[rel], []).append(rel)
-            keep = {self._key(h) for h in hashes.values()}
+            if todo:  # the vectors no note of the index names go now, under the lock they were worked out with; the batches drop
+                # nothing, so that a note changed and embedded by a search between two of them keeps its vector
+                self.vectors.put({}, {self._key(h) for h in hashes.values()})
         done = 0
         pairs = list(todo.items())
         for i in range(0, len(pairs), EMBED_BATCH):
@@ -1017,8 +1021,7 @@ class NoteSearch:
                     continue
                 vectors = self._embed([self.document_prefix + text for text, _ in texts])
                 fresh = {self._key(digest): _unit(v) for (_, digest), v in zip(texts, vectors, strict=True)}
-                keep |= set(fresh)
-                self.vectors.put(fresh, keep)  # each batch kept as it is made: a stop loses only the batch being embedded
+                self.vectors.put(fresh, None)  # each batch kept as it is made: a stop loses only the batch being embedded
                 done += len(texts)
         return done
 

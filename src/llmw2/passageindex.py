@@ -23,13 +23,12 @@ import hashlib
 import heapq
 import json
 import logging
-import math
 import os
 import sqlite3
 import threading
 import time
 from array import array
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -439,11 +438,9 @@ class PassageIndex:
                             found.append(((c, entries[i]), entries[i + 1], entries[i + 2]))
                 if not found:
                     continue
-                idf = math.log(1 + (n - len(found) + 0.5) / (len(found) + 0.5))
+                weight = lexical.idf(n, len(found))
                 for key, f, length in found:
-                    total[key] = total.get(key, 0.0) + idf * f * (lexical._K1 + 1) / (
-                        f + lexical._K1 * (1 - lexical._B + lexical._B * length / avg)
-                    )
+                    total[key] = total.get(key, 0.0) + lexical.term(weight, f, length, avg)
             # best first, ties in the order of the copies, then of their passages: taken off a heap, so that only those looked at are
             # sorted; once what is left is shorter than the shortest passage scored, none is looked at further
             ranked = [(-s, order[c], j, c) for (c, j), s in total.items() if s > 0]
@@ -525,6 +522,103 @@ class PassageIndex:
             self._said.clear()
         self._said[key] = got
         return got
+
+
+class Sources:
+    """`answer_sources` and `search_passages`: the passages of the raw copies of a wiki (`Wiki` holds one; a wiki on the client's
+    models borrows the one of the wiki it is made from, `memory.with_client`), in the index on disk (`passageindex.PassageIndex`,
+    `root`: the bundle; None: in memory), which the wiki's writes keep in step (`written`) and every answer and search brings up to the
+    raw folder first. Thread-safe."""
+
+    def __init__(self, root: Path | None) -> None:
+        self.passages = PassageIndex(root)
+
+    def copies(self, store: WikiStore, notes: Sequence[Note], until: float | None = None) -> tuple[list[reading.Copy], int]:
+        """The raw copies whose passages may be read under `notes`, each under the first that cites it, and how many could not be read:
+        the latest copy of each origin a note cites (`latest_raws`), a copy removed, of a spreadsheet, gone or that cannot be read
+        (held by another program, not text: tried again once its file changes) left out. `until`: `PassageIndex.sync`."""
+        self.passages.sync(store, until=until)
+        under = _under(notes)
+        states = self.passages.states(under)
+        copies = [reading.Copy(raw, "", note) for raw, note in under.items() if states.get(raw) == OK]
+        return copies, sum(1 for raw in under if states.get(raw) == BAD)
+
+    def read(self, store: WikiStore, notes: Sequence[Note]) -> tuple[list[reading.Copy], int]:
+        """`copies` without the index (its file failed): the copies of `notes`, each with its text read now, for `reading.best_passages`."""
+        out: list[reading.Copy] = []
+        unread = 0
+        for raw, note in _under(notes).items():
+            try:
+                doc = store.read(raw)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, InputError, OKFDocumentError):
+                unread += 1
+                continue
+            if not doc.frontmatter.get("removed") and parse_sheet(doc.body) is None:
+                out.append(reading.Copy(raw, doc.body, note))
+        return out, unread
+
+    def best(
+        self, store: WikiStore, until: float | None = None
+    ) -> Callable[[str, Sequence[reading.Copy], int], list[tuple[reading.Copy, int, str]]]:
+        """How a search ranks the passages of the copies of a note (`Wiki.search` with passages): the index, brought up to the raw
+        folder first (`until`: `PassageIndex.sync`)."""
+        self.passages.sync(store, until=until)
+        return self.passages.best
+
+    def written(self, store: WikiStore, paths: list[str] | None) -> None:
+        """A write of the wiki changed `paths`: the raw copies among them are taken now, and for the notes among them which passages of
+        their copies they say (`prime`); never raises (the next look takes them)."""
+        try:
+            self.passages.written(store, paths)
+            if paths is not None and self.passages.made():
+                notes = [n for p in paths if store.is_note_path(p.lstrip("/")) and (n := store.note_at(p.lstrip("/"))) is not None]
+                self.prime(store, notes, sync=False)
+        except Exception as e:
+            log.warning("the passages' index did not take what a write changed: %s", e)
+
+    def prime(self, store: WikiStore, notes: Sequence[Note], *, sync: bool = True) -> None:
+        """For each of `notes` and each raw copy it cites (`latest_raws`), which passages of the copy the note says word for word
+        (`PassageIndex.prime`): what the first answer would work out, done ahead (`Wiki.build_index`, a note written)."""
+        if sync:
+            self.passages.sync(store)
+        self.passages.prime(("/" + rel.strip().lstrip("/"), note) for note in notes for rel in latest_raws(note))
+
+    def forget(self, store: WikiStore) -> bool:
+        """After a purge (`PassageIndex.forget`): whether the words of the copies purged are gone from the index's files."""
+        try:
+            return self.passages.forget(store)
+        except Exception as e:
+            log.warning("the passages' index did not forget the copies purged: %s", e)
+            return False
+
+    def close(self) -> None:
+        self.passages.close()
+
+
+def _under(notes: Sequence[Note]) -> dict[str, Note]:
+    """The latest raw copy of each origin `notes` cite ("/raw/…"), with the first note that cites it."""
+    under: dict[str, Note] = {}
+    for note in notes:
+        for rel in latest_raws(note):
+            under.setdefault("/" + rel.strip().lstrip("/"), note)
+    return under
+
+
+def latest_raws(note: Note) -> list[str]:
+    """The raw copies a note cites, newest first, only the latest of each origin (older versions of a sheet left out)."""
+    seen: set[object] = set()
+    out = []
+    for source in reversed(note.frontmatter.get("sources") or []):
+        if not isinstance(source, dict) or not str(source.get("resource", "")).startswith("/raw/"):
+            continue
+        origin = source.get("origin")
+        key = (origin.get("source"), origin.get("account"), origin.get("id")) if isinstance(origin, dict) else source["resource"]
+        if key not in seen:
+            seen.add(key)
+            out.append(str(source["resource"]))
+    return out
 
 
 def _split(store: WikiStore, raw: str) -> tuple[int, list[tuple[int, int]], list[dict[str, int]], dict[str, str], str]:

@@ -806,7 +806,7 @@ def counts(st: dict[str, Any]) -> dict[str, Any]:
 def with_client(wiki: Wiki, relay: Relay, kind: type[Wiki] | None = None) -> Wiki:
     """`wiki` with the client's models, whose calls `relay` hands to the client, as a `kind` (a `Wiki`). In hybrid, with a classifier
     ready in the settings, the client writes and the wiki's own classifier decides: only the writing comes back as requests. It shares the
-    raw copies' passages that `wiki`'s answers keep (`researcher.Sources`)."""
+    raw copies' passages that `wiki`'s answers keep (`passageindex.Sources`)."""
     make = kind or Wiki
     tracker = UsageTracker()  # the client's plan pays: nothing to count here
     if wiki.cfg.mcp_models == "hybrid" and wiki.cfg.classifier.ready:
@@ -814,7 +814,7 @@ def with_client(wiki: Wiki, relay: Relay, kind: type[Wiki] | None = None) -> Wik
         made = make(cfg, llm=RelayLLM(relay, tracker))
     else:
         made = make(relayed(wiki.cfg), llm=RelayLLM(relay, tracker), classifier=RelayClassifier(relay, tracker))
-    made._sources = wiki._sources  # `answer_sources`: the passages already counted, not counted again for each job
+    made._borrow_sources(wiki)  # `answer_sources`: the passages already counted, not counted again for each job; `wiki` closes them
     return made
 
 

@@ -62,7 +62,7 @@ from llmw2.agents.base import Decision
 from llmw2.agents.data import Candidate, FolderPlan, Source, SplitPlan
 from llmw2.agents.librarian import IngestResult, Librarian, Prepared
 from llmw2.agents.prompts import Prompts
-from llmw2.agents.researcher import Answer, Researcher, Sources
+from llmw2.agents.researcher import Answer, Researcher
 from llmw2.agents.steps import CLASSIC, CROW, StepContext, Steps, check_extract, holding
 from llmw2.audit import (
     AUDIT_MIN,
@@ -105,7 +105,7 @@ from llmw2.models.classifier import Classifier
 from llmw2.models.embedder import HttpEmbedder
 from llmw2.models.llm import LLM, ollama_num_ctx, window_read_chars
 from llmw2.models.usage import UsageReport, UsageTracker
-from llmw2.passageindex import MAKING_S, Making
+from llmw2.passageindex import MAKING_S, Making, Sources
 from llmw2.search import VECTORS_FILE, Embedder, Hit, Hits, NoteSearch, VectorCache
 from llmw2.search import Pending as SearchPending
 
@@ -325,6 +325,7 @@ class Wiki:
         )
         # what a section of this process writes goes into the search index before the call returns (and before the journal is told)
         self._sources = Sources(self.store.root)  # `answer_sources`, `search_passages`: the passages of the raw copies, on disk
+        self._sources_owned = True  # False once borrowed from another wiki (`_borrow_sources`): that wiki closes it
         self.store.on_written = self._written
         self._preparing = threading.BoundedSemaphore(cfg.concurrency)
         self._hub: Hub | None = None  # the journal of this bundle in this process, taken by the first `remember`, `status` or `drain`
@@ -361,12 +362,20 @@ class Wiki:
             if hub is not None:
                 release(hub)
         self._search.close()
-        self._sources.close()
+        if self._sources_owned:
+            self._sources.close()
         self.llm.close()
         if self.classifier is not None:
             self.classifier.close()
         if self._embedder is not None:
             self._embedder.close()
+
+    def _borrow_sources(self, owner: Wiki) -> None:
+        """Read and keep in step the passages' index of `owner` instead of this wiki's own (`memory.with_client`: the passages already
+        counted are not counted again for each job); `close` leaves it open, as `owner` holds it and closes it."""
+        self._sources.close()
+        self._sources = owner._sources
+        self._sources_owned = False
 
     def __enter__(self) -> Self:
         return self

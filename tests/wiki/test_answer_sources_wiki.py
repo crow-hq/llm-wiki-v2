@@ -158,6 +158,50 @@ def test_the_index_on_disk_gives_the_passages_of_an_index_of_the_copies_alone(bu
     wiki.close()
 
 
+def test_the_notes_and_the_passages_are_ranked_by_the_one_bm25_of_lexical(
+    bundle: Path, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections import Counter
+
+    from llmw2.agents import lexical
+
+    # ARRANGE: the term of BM25 counted where it is summed
+    wiki, raws = saved(bundle, llm, TEXTS)
+    index = PassageIndex(bundle)
+    index.sync(wiki.store)
+    term, summed = lexical.term, []
+
+    def counted(*args: float) -> float:
+        summed.append(args)
+        return term(*args)
+
+    monkeypatch.setattr(lexical, "term", counted)
+    docs = {"x": "alpha beta beta", "y": "beta gamma", "z": "delta alpha"}
+
+    # ACT
+    scores = lexical.Bm25({k: Counter(lexical.words(t)) for k, t in docs.items()}).scores("beta alpha")
+    from_index = len(summed)
+    got = index.best(QUESTIONS[0], [reading.Copy(r, "", note("a.md")) for r in raws], 5_000)
+
+    # ASSERT: both sum `lexical.term` with `lexical.idf`, to the last bit as written out here
+    avg = 7 / 3
+    want_x = term(lexical.idf(3, 2), 2, 3, avg) + term(lexical.idf(3, 2), 1, 3, avg)
+    assert scores["x"] == want_x and scores["z"] == term(lexical.idf(3, 2), 1, 2, avg)
+    assert from_index == 4 and got and len(summed) > from_index
+    index.close()
+    wiki.close()
+
+
+def test_the_sources_of_the_answers_live_with_the_passages_index(bundle: Path, llm: FakeLLM) -> None:
+    from llmw2.agents import researcher
+
+    wiki = Wiki(WikiConfig(bundle=bundle, mode="classic"), llm=llm)
+
+    assert researcher.Sources is passageindex.Sources  # the name the answers and the wiki read it by
+    assert isinstance(wiki._sources, passageindex.Sources) and isinstance(wiki._sources.passages, PassageIndex)
+    wiki.close()
+
+
 def test_another_process_reads_the_index_without_splitting_the_copies_again(
     bundle: Path, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -363,6 +407,29 @@ def test_the_wiki_on_the_client_models_shares_the_kept_index(bundle: Path, llm: 
     assert client._sources is wiki._sources
     client.close()
     wiki.close()
+
+
+def test_the_wiki_on_the_client_models_leaves_the_shared_index_open_when_it_closes(bundle: Path, llm: FakeLLM) -> None:
+    pytest.importorskip("mcp")
+    from llmw2.memory import with_client
+    from llmw2.models.relay import Relay
+
+    # ARRANGE: the wiki's passages' index open, as after an answer
+    wiki = Wiki(WikiConfig(bundle=bundle, mode="classic"), llm=llm)
+    wiki.init()
+    wiki.store.save_raw("The plan was signed in Lisbon.", title="Plan", resource=None)
+    wiki._sources.passages.sync(wiki.store)
+    held = wiki._sources.passages._db
+
+    # ACT: a job on the client's models ends (`Memory.run` closes its wiki)
+    with with_client(wiki, Relay()):
+        pass
+
+    # ASSERT: the connection the wiki lent is the one it still holds, open; the wiki closes it
+    assert held is not None and wiki._sources.passages._db is held
+    assert held.execute("SELECT count(*) FROM copies").fetchone()[0] == 1
+    wiki.close()
+    assert wiki._sources.passages._db is None
 
 
 # -- on by default wherever the wiki is opened --------------------------------------------------------------------------------------

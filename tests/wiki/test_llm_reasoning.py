@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -14,7 +16,7 @@ from llmw2.config import LLMConfig
 from llmw2.errors import ModelError
 from llmw2.models.llm import LLM
 from llmw2.models.usage import UsageTracker
-from tests.wiki.test_llm import BASE_URL, MODEL, completion, sent, serve
+from tests.wiki.test_llm import BASE_URL, MODEL, Title, completion, sent, serve
 
 MANDATORY = httpx.Response(
     400, json={"error": {"message": "Reasoning is mandatory for this endpoint and cannot be disabled."}}
@@ -113,3 +115,93 @@ def test_complete_when_a_400_is_not_about_our_switch_then_raises_without_retry(
 
     # ASSERT
     assert (raised.value.status, len(requests)) == (400, 1)
+
+
+def thought(content: str | None, reasoning: str, field: str = "reasoning") -> httpx.Response:
+    """A reply whose text came in the reasoning field, as a provider's reasoning parser leaves it when the model writes no end mark."""
+    message = {"role": "assistant", "content": content, field: reasoning}
+    return httpx.Response(200, json={"choices": [{"index": 0, "finish_reason": "stop", "message": message}]})
+
+
+@pytest.mark.parametrize("content", [None, "", "  \n"], ids=["null", "empty", "blank"])
+@pytest.mark.parametrize("field", ["reasoning", "reasoning_content"])
+def test_complete_when_thinking_is_off_and_the_reply_is_in_the_reasoning_field_then_it_is_the_reply(
+    content: str | None, field: str
+) -> None:
+    # ARRANGE
+    llm, requests = make_llm(thought(content, "Yes: the earbuds work with Android [deals.md].", field))
+
+    # ACT
+    reply = llm.complete("sys", "user")
+
+    # ASSERT
+    assert reply == "Yes: the earbuds work with Android [deals.md]."
+    assert len(requests) == 1
+
+
+def test_complete_when_the_model_had_to_think_least_then_a_reply_in_the_reasoning_field_is_the_reply() -> None:
+    # ARRANGE: the off switch refused, the least effort taken (what the answers of the reported runs were asked with)
+    llm, requests = make_llm(MANDATORY, thought(None, "No, the opposite."))
+
+    # ACT
+    reply = llm.complete("sys", "user")
+
+    # ASSERT
+    assert reply == "No, the opposite."
+    assert sent(requests[1])["reasoning"] == {"effort": "minimal"}
+
+
+@pytest.mark.parametrize(
+    "cfg", [{"reasoning": True}, {"extra_body": {"reasoning": {"effort": "high"}}}, {"provider": "custom"}],
+    ids=["reasoning-on", "caller-reasoning", "no-switch-provider"],
+)
+def test_complete_when_thinking_is_not_asked_off_then_the_reasoning_is_never_the_reply(cfg: dict[str, Any]) -> None:
+    # ARRANGE
+    llm, _ = make_llm(thought(None, "Let me think about the notes first."), **cfg)
+
+    # ACT
+    reply = llm.complete("sys", "user")
+
+    # ASSERT
+    assert reply == ""
+
+
+def test_complete_when_the_reply_has_content_then_the_reasoning_is_left_out() -> None:
+    # ARRANGE
+    llm, _ = make_llm(thought("No", "The first article says the opposite, so the answer is No."))
+
+    # ACT
+    reply = llm.complete("sys", "user")
+
+    # ASSERT
+    assert reply == "No"
+
+
+def test_json_when_the_object_is_in_the_reasoning_field_then_it_is_taken_without_asking_again() -> None:
+    # ARRANGE
+    llm, requests = make_llm(thought(None, '{"title": "Beeper Mini"}'), completion('{"title": "asked again"}'))
+
+    # ACT
+    reply = llm.json("sys", "user", Title)
+
+    # ASSERT
+    assert reply.title == "Beeper Mini"
+    assert len(requests) == 1
+
+
+def test_a_reply_taken_from_the_reasoning_field_is_counted_in_the_usage_and_its_log(tmp_path: Path) -> None:
+    # ARRANGE: a usage log, a reply in the reasoning field and one with content
+    tracker = UsageTracker(tmp_path / "usage.jsonl")
+    client, _ = serve(thought(None, "Yes."), completion("No"))
+    llm = LLM(LLMConfig(provider="openrouter", base_url=BASE_URL, model=MODEL, api_key="test-key"), tracker, client=client)
+
+    # ACT
+    replies = [llm.complete("sys", "user", op="researcher/answer"), llm.complete("sys", "user", op="researcher/answer")]
+
+    # ASSERT: the first is counted and marked in its line; the second, and the reports of a wiki where it never happens, as before
+    assert replies == ["Yes.", "No"]
+    report = tracker.snapshot().to_dict()
+    assert report["llm"]["from_reasoning"] == 1 and report["by_op"]["llm:researcher/answer"]["from_reasoning"] == 1
+    lines = [json.loads(line) for line in (tmp_path / "usage.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [line.get("from_reasoning") for line in lines] == [True, None]
+    assert "from_reasoning" not in UsageTracker().snapshot().to_dict()["llm"]

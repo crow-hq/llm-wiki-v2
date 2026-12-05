@@ -29,8 +29,6 @@ from llmw2.agents.steps_classic import cut_notes
 from llmw2.agents.tokens import token_bound  # noqa: F401  (the bound of the tokens of a text: here with what composes the answer's prompt)
 from llmw2.bundle.tree import Note
 
-_K1, _B = lexical._K1, lexical._B
-
 NOTE_LEAST = 800  # characters a note needs to be worth reading in part (`within`): with less room, the last ones found are left out
 PIECE = 600  # a note read in part is read in pieces of about this many characters (`excerpt`)
 CUT_MARK = "[…]"  # the line where a note read in part leaves something out
