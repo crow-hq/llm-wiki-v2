@@ -13,11 +13,13 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import contextvars
 import logging
 import re
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from typing import Any, cast
@@ -119,6 +121,11 @@ class Researcher:
         self._found: list[Note] = []  # the notes the searches of this answer found, in their order (`answer_sources`)
         self._wiki: list[Note] | None = None  # the notes of the wiki whose sources this answer reads (`answer_sources`), once loaded
         self._there: dict[str, bool] = {}  # whether a note an update arc names is in the wiki, for this answer (`_with_status`)
+        # the conflict question asked on the notes the search found, beside their reordering (`_conflict_ahead`); None: not asked yet
+        self._ahead: Future[float] | None = None
+        self._question = ""
+        self._where: dict[str, Any] | None = None  # the question's `where`, and what its day adds to it, for `_conflict_ahead`
+        self._more = 0
 
     def ask(
         self,
@@ -139,25 +146,39 @@ class Researcher:
         self._found = []
         self._wiki = None
         self._there = {}
+        self._ahead = None
+        self._question = question
+        self._where = where
+        self._more = len(reading.asked_on(question, day)) - len(question) if day is not None else 0
         self._layout.hints = ()  # no hint of a question asked before
         ctx.partial = False
+        # CROW's select gives the notes found before it reorders them: the conflict question goes out then, beside the reordering, with
+        # a classifier whose calls may go out before they are known to be needed (not the MCP client's: `Classifier.ahead`), and not
+        # on a model whose window the wiki read (Ollama's `num_ctx`): there the room holds few notes and the reordering often changes
+        # them, so the question would be asked of notes the answer does not read; it is asked after the reordering, as before
+        classifier = ctx.classifier
+        ahead = self.cfg.answer_conflicts and classifier is not None and classifier.ahead and ctx.window is None
+        ctx.found_hook = self._conflict_ahead if ahead else None
         with ctx.llm.usage.span() as used:
             known = [n for _, n in pending]  # the notes not of the tree that `select` may return
             root: Folder | None
-            if self.search is not None and not where and self.steps.select is CROW.select:
-                # CROW's own select reads the notes the search finds, and the tree only to navigate when it finds none: the notes
-                # found are read from their files, and the tree is loaded only if the step looks at it
-                tree = _Tree(self.store)
-                ctx.search = self._reader(pending, known)
-                out = self.steps.select(ctx, cast(Folder, tree), question)  # it stands for the root, see `_Tree`
-                root = tree.loaded
-            else:
-                root = self.store.load()
-                if self.search is not None:
-                    ctx.search = self._finder(root, where, pending)
-                if where:
-                    root = matching(root, where)
-                out = self.steps.select(ctx, root, question)
+            try:
+                if self.search is not None and not where and self.steps.select is CROW.select:
+                    # CROW's own select reads the notes the search finds, and the tree only to navigate when it finds none: the notes
+                    # found are read from their files, and the tree is loaded only if the step looks at it
+                    tree = _Tree(self.store)
+                    ctx.search = self._reader(pending, known)
+                    out = self.steps.select(ctx, cast(Folder, tree), question)  # it stands for the root, see `_Tree`
+                    root = tree.loaded
+                else:
+                    root = self.store.load()
+                    if self.search is not None:
+                        ctx.search = self._finder(root, where, pending)
+                    if where:
+                        root = matching(root, where)
+                    out = self.steps.select(ctx, root, question)
+            finally:
+                ctx.found_hook = None  # this question's only: no select after it calls it
             notes = check_select(out, root, known)
             notes = self._with_updates(notes, where)
             notes, past = self._with_history(question, notes)
@@ -443,23 +464,51 @@ class Researcher:
             out.append(replace(note, body=note.main_body() + "\n\n" + "\n\n".join(blocks)) if blocks else note)
         return out
 
+    def _conflict_ahead(self, found: list[Note], k: int) -> None:
+        """CROW's select found these notes (in the search's order; it reads the first `k`): the conflict question is asked on the first `k`
+        now, in a thread of its own (in a copy of the context: the usage span and the spending cap follow), while the select reorders
+        them; the answer takes its probability (`_conflicting`) instead of asking it after the reordering on the notes read. The notes are
+        those the answer would read in their place: with the notes of the documents that changed them, their status lines and the room
+        of the answer (no call); the state takes about the characters a state on the notes the reordering keeps takes
+        (`conflicts.ahead_chars`), so the question costs what it did. Not asked here when an archived version may be read with them
+        (`_with_history` asks the classifier first): then it is asked after the reordering, as without CROW's select."""
+        classifier = self.ctx.classifier
+        if self._ahead is not None or classifier is None or min(k, len(found)) < 2:
+            return
+        if self.cfg.revisions == "replace" and any(n.frontmatter.get("previous_version") for n in found):
+            return
+        question = self._question
+        read = self._with_status(self._with_updates(found[:k], self._where, trace=False))
+        read = reading.within(question, read, self._room(question, self._more))
+        if len(read) < 2:  # not asked on the notes read either
+            return
+        state = conflicts.conflict_state(question, read, conflicts.ahead_chars(question, found, len(read)))
+        pool = ThreadPoolExecutor(1, thread_name_prefix="llmw2-conflict")
+        run = contextvars.copy_context().run
+        self._ahead = pool.submit(run, lambda: classifier.nouls(state, {"q": conflicts.CONFLICT}, op="ask/conflict")["q"])
+        pool.shutdown(wait=False)
+
     def _conflicting(self, question: str, notes: list[Note]) -> bool:
         """Whether the notes read disagree on the answer to the question (CROW, 2 notes at least); False when not asked or on an error.
-        With no classifier (classic mode) it is not asked, and the answer gets no hint."""
+        With no classifier (classic mode) it is not asked, and the answer gets no hint. Asked on the notes the search found when CROW's
+        select gave them (`_conflict_ahead`), else on the notes read."""
         ctx = self.ctx
         if not self.cfg.answer_conflicts or ctx.classifier is None or len(notes) < 2:
             return False
         try:
-            p = ctx.classifier.nouls(conflicts.conflict_state(question, notes), {"q": conflicts.CONFLICT}, op="ask/conflict")
+            if self._ahead is not None:
+                p = self._ahead.result()
+            else:
+                p = ctx.classifier.nouls(conflicts.conflict_state(question, notes), {"q": conflicts.CONFLICT}, op="ask/conflict")["q"]
         except ModelError as e:
             log.warning("classifier failed on the conflict question, no hint is added: %s", e)
             ctx.decide("conflict", "classifier", "error", fallback=True)
             return False
-        disagree = p["q"] > conflicts.CONFLICT_MIN
-        ctx.decide("conflict", "classifier", "hint" if disagree else "none", p["q"])
+        disagree = p > conflicts.CONFLICT_MIN
+        ctx.decide("conflict", "classifier", "hint" if disagree else "none", p)
         return disagree
 
-    def _with_updates(self, notes: list[Note], where: dict[str, Any] | None) -> list[Note]:
+    def _with_updates(self, notes: list[Note], where: dict[str, Any] | None, *, trace: bool = True) -> list[Note]:
         """Each note that later documents of the wiki changed (its `changed_by`, `agents.arcs`) followed by the notes of those
         documents, the latest first, at most UPDATES_PER_NOTE for each and UPDATES_MOST in all; with `where`, only those it keeps. A
         note gone, or already read, is not read again. No call."""
@@ -483,7 +532,7 @@ class Researcher:
                 out.append(newer)
                 have.add(rel)
                 added += 1
-        if added:
+        if added and trace:
             self.ctx.decide("updates", "code", f"{added} notes of later documents read with the notes they changed")
         return out
 

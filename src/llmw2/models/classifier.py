@@ -49,6 +49,9 @@ def confidence(probabilities: dict[str, float], n: int) -> float:
 
 class Classifier(HttpModel):
     kind = "classifier"
+    # a call may go out before it is known to be needed (the researcher's conflict question, beside the reordering): one left unused is
+    # only paid. False for a classifier whose calls are requests to someone (the MCP client's, `models.relay`)
+    ahead = True
 
     def __init__(
         self, cfg: ClassifierConfig, usage: UsageTracker, *, client: httpx.Client | None = None, cache: AnswerCache | None = None

@@ -212,6 +212,8 @@ class RelayLLM(LLM):
 class RelayClassifier(Classifier):
     """The typed classifier whose decisions the client answers, with a light model of its own."""
 
+    ahead = False  # a request the client got stays its to answer: none goes out that may not be needed
+
     def __init__(self, relay: Relay, usage: UsageTracker) -> None:
         super().__init__(CLASSIFIER_CONFIG, usage, client=idle_http())
         self.relay = relay

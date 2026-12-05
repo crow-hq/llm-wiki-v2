@@ -119,6 +119,10 @@ class StepContext:
     # while asking, on a model whose window is known (Ollama's `num_ctx`): the window in tokens. The prompt of the answer that
     # `token_bound` says does not fit in it is not sent: `PromptOverWindow`, and the researcher makes it shorter. None: no guard
     window: int | None = None
+    # while asking: called by CROW's `select` (`steps_crow._found`) with the notes the search found and how many it reads
+    # (`crow.k`), before they are reordered, so that the researcher may start the classifier's conflict question then, beside the reordering
+    # (`Researcher._conflict_ahead`); None: no call
+    found_hook: Callable[[list[Note], int], None] | None = field(default=None, repr=False)
 
     def ask_json(
         self,

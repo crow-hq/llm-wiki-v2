@@ -242,6 +242,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The `how` asked Claude Code to hand each one to a Haiku subagent, and also to use no tool, and Claude Code mostly answered them
   itself; when it did start the subagents, a filing took longer and cost more, since a subagent's own context outweighs a short
   decision.
+- In CROW mode `ask` asks the classifier's conflict question (`answer_conflicts`) while the classifier reorders the notes found, not
+  after it: the question is asked of the first notes the search found (as many as the answer reads, `crow.k`), in the search's order,
+  as the answer would read them in their place (with the notes of the later documents that changed them, their status lines and the
+  room of the answer), and its state takes about the characters it took on the notes the reordering keeps, the longest passages cut
+  to one length past them: the same calls, the same notes read, the answer starts sooner. The question is asked after the reordering,
+  on the notes read, as before: with the classifier of an MCP client's models (a request the client got is not taken back), on a model
+  whose window the wiki read (Ollama's `num_ctx`, where the room holds few notes and the reordering often changes them), when an
+  archived version may be read with the notes (`revisions="replace"`), when fewer than two notes are left, and in classic mode or with
+  a `select` of your own. An error of the question asked ahead adds no hint, as before.
 
 ### Fixed
 

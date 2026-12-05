@@ -678,10 +678,16 @@ def select(ctx: StepContext, root: Folder, question: str) -> list[Note]:
 
 
 def _found(ctx: StepContext, root: Folder, question: str) -> list[Note]:
+    """The notes the search finds for `select`. With `ctx.found_hook` they are given to it, with how many the answer reads, before
+    `select` reorders them: the conflict question goes out then, beside the reordering (no wait)."""
     if ctx.search is not None:
-        return ctx.search(question, SEARCH_K)
-    notes = root.all_notes()  # a context built without the wiki's search: BM25 alone
-    return NoteSearch(None).search(notes, notes, question, SEARCH_K)
+        found = ctx.search(question, SEARCH_K)
+    else:
+        notes = root.all_notes()  # a context built without the wiki's search: BM25 alone
+        found = NoteSearch(None).search(notes, notes, question, SEARCH_K)
+    if ctx.found_hook is not None and len(found) > 1:
+        ctx.found_hook(found, ctx.cfg.crow.k)
+    return found
 
 
 def _reordered(ctx: StepContext, notes: list[Note], question: str) -> list[Note]:
