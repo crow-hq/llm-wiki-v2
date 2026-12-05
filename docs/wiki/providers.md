@@ -240,7 +240,7 @@ served by Ollama on your machine. Nothing leaves the computer and nothing is pai
   file one document at a time in any case.
 - **Build the search index before many users search.** After upgrading from 1.x, or on a copy without `.llmw2/cache`, the
   first search builds the index in the background and searches are slower and may be partial until it is done; run
-  `llmwiki2 index` first (it returns when the index is whole).
+  `llmwiki2 index` first (it returns when the index is whole and, with an embedder, the notes' vectors are made).
 - **Check the result.** Ask a few questions whose answers you know, and look at where the notes went before filing
   everything.
 

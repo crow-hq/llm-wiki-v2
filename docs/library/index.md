@@ -130,7 +130,7 @@ have it set `X-Author`, and the log then says who, as far as the proxy does.
 | `raw_items()` | the wiki's own raw copies as `Item`s for `rebuild`: an origin from its latest copy, a copy with no origin once per text |
 | `ask(question, where=None)` | answer from the notes, found by `search` (the first 16, reordered by the CROW classifier unless `crow.rerank` is off) and read up to `crow.k`; when `search` finds nothing, the LLM navigates the folders as in classic mode; returns an `Answer`. `where` (a dict, field to value) restricts it to the notes whose `fields` hold all of them, compared as text; a field that is a list holds a value when one of its items is equal to it |
 | `search(query, k=8, where=None)` | the best `k` notes, with no model call of the library; returns a list of `Hit` (`path`, `title`, `summary`, `rank`). `where` restricts it as in `ask`; an empty query raises `InputError`; see [Search without a model](#search-without-a-model) |
-| `build_index()` | build the search index and return once it is whole. `llmwiki2 index` runs it: see [Search without a model](#search-without-a-model) |
+| `build_index()` | build the search index and return once it is whole (with an embedder, the notes' vectors too). `llmwiki2 index` runs it: see [Search without a model](#search-without-a-model) |
 | `tree()` | the folder tree, read from disk: `Folder` objects with `.notes` and `.subfolders` |
 | `create_folder(parent, name, description, *, routable=True)` | make a folder by hand; `parent` is `"/"` or `"/finance"`. With `routable=False` it is closed to automatic filing |
 | `set_routable(path, value)` | close (`False`) or open (`True`) a folder to automatic filing; see [Keeping areas apart](#keeping-areas-apart) |
@@ -218,8 +218,10 @@ at a time; until it is done a search waits a few seconds at most and then answer
 (`Hits.partial`). Before opening a large wiki to many users, run `llmwiki2 index` (exit code 0 once the index is whole) or
 `wiki.build_index()` (it returns once the index is whole; `OSError` when the file cannot be written); from then on no search is
 partial. It is the same build, so it waits for one already
-running in another process and goes on from what a stopped one wrote. Embeddings are not part of it: a search embeds the notes
-that have no vector yet.
+running in another process and goes on from what a stopped one wrote. With an embedder it also embeds the notes that have no
+vector yet, last, so that the first search embeds its query alone; without one it embeds nothing. A search still embeds the notes
+written since. When the embedder fails, the indexes are done all the same and `build_index()` raises `ModelError` (the command
+says the vectors were not made and exits with 1); the searches make them. A damaged file of vectors is put aside and made again.
 
 ### Asking several wikis
 

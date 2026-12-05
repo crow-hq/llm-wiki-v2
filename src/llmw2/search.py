@@ -16,9 +16,11 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import contextlib
 import hashlib
 import importlib
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -363,10 +365,28 @@ class VectorCache:
         self.path = Path(path)
 
     def _connect(self, wait: float = 30) -> sqlite3.Connection:
+        """A connection to the file; a damaged file (not a database) is put aside (`.bad`, with its journal) and made again, as the
+        passages' index is: the vectors are a cache, the searches embed the notes again. A file locked past `wait` raises."""
+        try:
+            return self._open(wait)
+        except sqlite3.DatabaseError as e:
+            if isinstance(e, sqlite3.OperationalError):  # locked, or cannot be opened: not damage
+                raise
+            log.warning("the file of the vectors is damaged, made again: %s", e)
+            for suffix in ("", "-journal"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.replace(f"{self.path}{suffix}", f"{self.path}{suffix}.bad")
+            return self._open(wait)
+
+    def _open(self, wait: float) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=wait)
-        db.execute("PRAGMA journal_mode=PERSIST")
-        db.execute("CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID")
+        try:
+            db.execute("PRAGMA journal_mode=PERSIST")
+            db.execute("CREATE TABLE IF NOT EXISTS vectors (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID")
+        except BaseException:
+            db.close()
+            raise
         return db
 
     def truncate_journal(self, keep: set[str] | None = None, wait: float | None = None) -> bool:
@@ -407,6 +427,18 @@ class VectorCache:
                 chunk = keys[i : i + _KEYS_PER_QUERY]
                 marks = ",".join("?" * len(chunk))
                 yield from db.execute(f"SELECT key, value FROM vectors WHERE key IN ({marks})", chunk)
+
+    def held(self, keys: Sequence[str]) -> set[str]:
+        """Which of `keys` it has a vector for (their vectors are not read)."""
+        if not keys or not self.path.exists():
+            return set()
+        out: set[str] = set()
+        with closing(self._connect()) as db:
+            for i in range(0, len(keys), _KEYS_PER_QUERY):
+                chunk = keys[i : i + _KEYS_PER_QUERY]
+                marks = ",".join("?" * len(chunk))
+                out.update(k for (k,) in db.execute(f"SELECT key FROM vectors WHERE key IN ({marks})", chunk))
+        return out
 
     def put(self, vectors: dict[str, array[float]], keep: set[str]) -> None:
         """Store `vectors`, and drop what no key of `keep` names any more (versions of notes that changed)."""
@@ -941,6 +973,54 @@ class NoteSearch:
             self.vectors.put(fresh, {self._key(h) for h in keep} | set(fresh))
         self._held.hold(have, fresh, size)  # the vectors of this search's notes, and no other
         return self._held.ranked(asked, rels, keys, want)  # a note with no vector is left out
+
+    def embed_notes(self, store: WikiStore) -> int:
+        """Embed every note of the index whose vector the file does not have, and store the vectors (`Wiki.build_index`), in the
+        batches the first search would make (the notes in the order of the tree): that search then embeds its query alone. The lock of
+        the searches is held a batch at a time: a search of this process waits for one batch at most (and one that embeds what is
+        missing meanwhile leaves it out of the batches that follow). How many notes were embedded; none without an embedder or without
+        the file of vectors."""
+        if self.embedder is None or self.vectors is None:
+            return 0
+        index = self.index
+
+        def look() -> tuple[dict[str, str], list[str]]:  # as a search reads them: the index brought to the files, then its notes
+            index.sync(store, self._entry)
+            hashes = index.hashes()
+            return hashes, [rel for rel in index.rels() if rel in hashes]
+
+        with self._lock, index.looked():
+            self._root = store.root
+            hashes, rels = index.run(look)
+            keys = self._keys_of(rels, hashes, len(hashes))
+            have = self.vectors.held(list(dict.fromkeys(keys.values())))
+            todo: dict[str, list[str]] = {}  # as `_by_meaning`: the notes with one text share a vector
+            for rel in rels:
+                if keys[rel] not in have:
+                    todo.setdefault(keys[rel], []).append(rel)
+            keep = {self._key(h) for h in hashes.values()}
+        done = 0
+        pairs = list(todo.items())
+        for i in range(0, len(pairs), EMBED_BATCH):
+            with self._lock:  # let go of between the batches: the searches of this process go on meanwhile
+                batch = pairs[i : i + EMBED_BATCH]
+                held = self.vectors.held([key for key, _ in batch])  # a search of this process may have embedded them since
+                texts: list[tuple[str, str]] = []
+                for key, same in batch:
+                    for rel in same if key not in held else ():
+                        try:
+                            texts.append(_embedded_with_hash(self._read(rel)))
+                            break
+                        except OSError:  # a note another process took away since the index was synced
+                            continue
+                if not texts:
+                    continue
+                vectors = self._embed([self.document_prefix + text for text, _ in texts])
+                fresh = {self._key(digest): _unit(v) for (_, digest), v in zip(texts, vectors, strict=True)}
+                keep |= set(fresh)
+                self.vectors.put(fresh, keep)  # each batch kept as it is made: a stop loses only the batch being embedded
+                done += len(texts)
+        return done
 
     def _seen_hashes(self, notes: list[Note]) -> list[str]:
         """The hash of the text of each of `notes`, as the last `_sync` saw them."""

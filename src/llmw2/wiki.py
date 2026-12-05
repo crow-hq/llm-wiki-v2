@@ -93,6 +93,7 @@ from llmw2.errors import (
     FailedBacklog,
     FilerError,
     InputError,
+    ModelError,
     NoteChanged,
     ReplyInvalid,
     SpendingCap,
@@ -1503,14 +1504,20 @@ class Wiki:
         background (`search`), never a second one: this process builds the file, or waits for the process of the machine that builds
         it, and goes on from its lots if that one stops. Run while users search, it only ends their partial answers sooner. With the
         index already whole, it returns at once. `OSError` when the index file cannot be written (a folder that cannot be written, a
-        full disk, a file where the folder goes): the index would be kept in memory only. The vectors of an `embedder` are not part of
-        it: a search embeds the notes that have none yet. With `answer_sources` or `search_passages`, the passages' index of the raw
-        copies (`passageindex.PassageIndex`) is brought up to the raw folder too, with what each note says of its copies, so that no first
-        answer splits them or reads them."""
+        full disk, a file where the folder goes): the index would be kept in memory only. With `answer_sources` or `search_passages`, the
+        passages' index of the raw copies (`passageindex.PassageIndex`) is brought up to the raw folder too, with what each note says of
+        its copies, so that no first answer splits them or reads them. Last, with an `embedder`, the notes whose vector the file of
+        vectors does not have are embedded (`NoteSearch.embed_notes`), so that the first search embeds its query alone; without one
+        nothing is embedded. When that fails (the embedder down, the file of vectors not writable), `ModelError` once the rest is done:
+        the indexes are whole, the vectors made so far are kept, and a search embeds the others."""
         self._search.complete(self.store)
         if self.cfg.answer_sources or self.cfg.search_passages:
             self._sources.passages.sync(self.store, again=True)
             self._sources.prime(self.store, self.store.load().all_notes(), sync=False)
+        try:
+            self._search.embed_notes(self.store)
+        except (ModelError, ConfigError, OSError, sqlite3.Error) as e:
+            raise ModelError(f"the notes' vectors were not made, a search makes them: {e}") from e
 
     def _pending(self, where: dict[str, Any] | None = None, building: bool | None = None) -> list[Pending]:
         """The entries of the journal a search shows (`Hub.searchable`), less those whose note the index has, and those done whose note

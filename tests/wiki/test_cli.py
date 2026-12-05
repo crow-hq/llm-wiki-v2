@@ -609,6 +609,27 @@ def test_index_builds_the_search_index_and_exits_0_once_it_is_whole(
     assert capsys.readouterr().out.startswith(f"1. {NOTE} — Revenue recognition")
 
 
+def test_index_exits_1_and_says_so_when_the_notes_vectors_cannot_be_made(
+    monkeypatch: pytest.MonkeyPatch, bundle: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2.passageindex import PASSAGES_FILE
+    from llmw2.searchindex import INDEX_FILE, build_state
+
+    def down(texts: list[str]) -> list[list[float]]:
+        raise ModelError("embedder unreachable")
+
+    monkeypatch.setattr(cli, "make_wiki", lambda **kw: Wiki(WikiConfig(bundle=kw["bundle"], mode="classic"), llm=llm, embedder=down))
+    ingest_one(bundle, llm)
+    capsys.readouterr()
+
+    assert run(bundle, "index") == 1
+
+    out = capsys.readouterr()
+    assert out.out == "search index complete\n"
+    assert "the notes' vectors were not made" in out.err and "embedder unreachable" in out.err
+    assert build_state(bundle / INDEX_FILE) is None and (bundle / PASSAGES_FILE).is_file()
+
+
 def test_index_exits_2_when_the_index_cannot_be_written(
     made: list[dict[str, Any]], bundle: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -167,6 +167,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `llmwiki2 index` (`Wiki.build_index()`) also embeds the notes whose vector the bundle does not have yet, when the wiki has an
+  embedder, in the batches the first search would make, and stores the vectors as a search does (`.llmw2/cache/embeddings.sqlite`, by
+  the hash of the note's text, the model and the document prefix): the first search after it embeds its query alone, where before it
+  embedded every note of the wiki (a fresh copy of a wiki, an upgraded one, a cache deleted). The vectors are the same a search would
+  make, so the answers do not change; the step takes the time the first search took. Without an embedder nothing changes. The
+  vectors come last, after the search index and the passages' index: when the embedder fails the rest is done, the vectors made
+  so far are kept, `build_index` raises `ModelError` ("the notes' vectors were not made, a search makes them: …") and the command
+  prints "search index complete", says the vectors were not made and exits with 1. The searches of the same process wait for one
+  batch of vectors at most, not for all of them. A damaged file of vectors is put aside (`.bad`) and made again, by the step and by a
+  search, as the passages' index is, where a search used to fail on it.
 - The classifier keeps the number of questions a server takes in a request once a refusal names it ("1-64 fields", "1..16
   questions"): the batch refused is asked again in requests of that many, not in halves, and from then on no request holds more,
   so no request is refused again. The answers are the same; there are fewer requests, none refused after the first, and against a

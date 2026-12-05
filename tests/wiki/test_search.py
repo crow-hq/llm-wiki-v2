@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from llmw2 import InputError, Wiki, WikiConfig
+from llmw2 import InputError, ModelError, Wiki, WikiConfig
 from llmw2.agents import lexical
 from llmw2.config import EmbedderConfig
 from llmw2.models.usage import UsageTracker
@@ -144,6 +144,98 @@ def test_vectors_are_kept_and_only_a_changed_note_is_embedded_again(tmp_path: Pa
     emb.seen.clear()
     Wiki(WikiConfig(bundle=tmp_path / "wiki", mode="classic"), llm=FakeLLM(UsageTracker()), embedder=emb).search("parcels")
     assert emb.seen == ["parcels"]  # a new process: the file serves every vector
+
+
+def test_the_index_step_embeds_the_notes_so_the_first_search_embeds_its_query_alone(tmp_path: Path) -> None:
+    emb = Embedder()
+    wiki = make(tmp_path, emb)
+
+    wiki.build_index()
+
+    assert len(emb.seen) == len(NOTES) and (tmp_path / "wiki" / VECTORS_FILE).exists()
+    expected = make(tmp_path / "cold", Embedder()).search("parcels")  # the same wiki, its vectors made by its first search
+    emb.seen.clear()
+    cfg = WikiConfig(bundle=tmp_path / "wiki", mode="classic", embedder=EmbedderConfig(fusion="slots"))
+    fresh = Wiki(cfg, llm=FakeLLM(UsageTracker()), embedder=emb)
+    assert [h.path for h in fresh.search("parcels")] == [h.path for h in expected]
+    assert emb.seen == ["parcels"]  # a new process: the query alone
+    emb.seen.clear()
+    fresh.build_index()
+    assert emb.seen == []  # every vector there: nothing embedded again
+
+
+def test_without_an_embedder_the_index_step_embeds_nothing(tmp_path: Path) -> None:
+    wiki = make(tmp_path, None)
+
+    wiki.build_index()
+
+    assert wiki._search.embed_notes(wiki.store) == 0
+    assert not (tmp_path / "wiki" / VECTORS_FILE).exists()
+
+
+def test_an_embedder_down_leaves_the_indexes_whole_and_says_the_vectors_were_not_made(tmp_path: Path) -> None:
+    from llmw2.passageindex import PASSAGES_FILE
+    from llmw2.searchindex import INDEX_FILE, build_state
+
+    def down(texts: list[str]) -> list[list[float]]:
+        raise ModelError("embedder unreachable")
+
+    wiki = make(tmp_path, down)  # type: ignore[arg-type]
+    wiki.store.save_raw("The parcels left on Monday.", title="Note", resource=None)
+
+    with pytest.raises(ModelError, match="vectors were not made"):
+        wiki.build_index()
+
+    bundle = tmp_path / "wiki"
+    assert build_state(bundle / INDEX_FILE) is None and (bundle / INDEX_FILE).is_file()  # the search index, whole
+    assert (bundle / PASSAGES_FILE).is_file()  # the passages' index, made before the vectors
+    emb = Embedder()
+    wiki._search.embedder = emb
+    wiki.build_index()  # the embedder back: the vectors are made, nothing else is redone
+    assert len(emb.seen) == len(NOTES)
+
+
+def test_a_damaged_file_of_vectors_is_put_aside_and_made_again(tmp_path: Path) -> None:
+    emb = Embedder()
+    wiki = make(tmp_path, emb)
+    vectors = tmp_path / "wiki" / VECTORS_FILE
+    vectors.parent.mkdir(parents=True, exist_ok=True)
+    vectors.write_bytes(b"not a database, " * 512)
+
+    wiki.build_index()
+
+    assert len(emb.seen) == len(NOTES) and Path(f"{vectors}.bad").is_file()
+    vectors.write_bytes(b"damaged again, " * 512)
+    emb.seen.clear()
+    assert wiki.search("parcels")[0].path == "shipping.md"  # the search too: put aside, the notes embedded again
+    assert len(emb.seen) == len(NOTES) + 1
+
+
+def test_the_index_step_lets_the_searches_in_between_its_batches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from llmw2 import search
+
+    monkeypatch.setattr(search, "EMBED_BATCH", 2)
+    wiki = make(tmp_path, Embedder())
+    held: list[str] = []
+
+    class Counted:  # the lock of the searches, its takings counted
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+
+        def __enter__(self) -> None:
+            self.lock.acquire()
+            held.append("taken")
+
+        def __exit__(self, *exc: object) -> None:
+            self.lock.release()
+
+    wiki._search.complete(wiki.store)
+    wiki._search._lock = Counted()  # type: ignore[assignment]
+
+    assert wiki._search.embed_notes(wiki.store) == len(NOTES)
+    assert len(held) == 1 + len(NOTES) // 2  # once to see what is missing, then once a batch: let go of in between
 
 
 def test_only_the_first_3000_characters_of_the_body_are_embedded(tmp_path: Path) -> None:

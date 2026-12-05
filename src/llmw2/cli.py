@@ -143,7 +143,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser(
         "index",
         help="build the search index and return once it is whole (exit 0): run it after upgrading from 1.x, or on a fresh copy, "
-        "before opening the wiki to many users, so that no search is partial",
+        "before opening the wiki to many users, so that no search is partial (with an embedder, the notes' vectors are made too)",
     )
     move = sub.add_parser("move", help="move a note into another folder; its links follow")
     move.add_argument("note", help="the note's path, e.g. finance/pricing.md")
@@ -640,7 +640,12 @@ def _run(wiki: Wiki, args: argparse.Namespace) -> int:
             for passage in h.passages:  # `search_passages`: the words of its sources, indented under it
                 print("\n".join("   > " + line for line in passage.splitlines()))
     elif args.command == "index":
-        wiki.build_index()
+        try:
+            wiki.build_index()
+        except ModelError as e:  # only the notes' vectors, made last, call a model: the rest is done
+            print("search index complete")
+            print(f"llmwiki2: {e}", file=sys.stderr)
+            return 1
         print("search index complete")
     elif args.command == "move":
         print(f"moved: /{wiki.move_note(args.note, args.folder).rel}")
