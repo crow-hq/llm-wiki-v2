@@ -165,6 +165,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   states and the prompts of the ingestion never hold them. An arc that names a note no longer there is left out. A note without the
   keys reads as before, so a 1.x wiki reads the same until a document adds an arc; classic mode, or CROW without a classifier, asks
   and writes nothing.
+- `docs/reliability.md`: how `remember`'s confirmation, the process kills, many agents on one folder, `forget`, a search while
+  others write and the first calls on a large wiki are tested, with every figure's conditions, what it does not show and what is
+  not public yet. On a 50,000-note wiki with its index built, a new process makes its first search in 0.67 s (28.3 s with 1.0.5)
+  and its first `delete_note` in 0.58 s (25.9 s), with test stubs for the models; its first answer with `answer_sources` on still
+  reads every note (a known limit, listed there).
 
 ### Changed
 
