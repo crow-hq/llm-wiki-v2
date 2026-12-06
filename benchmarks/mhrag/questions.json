@@ -1,0 +1,1112 @@
+[
+{
+"qid": 1,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 4,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 22,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 23,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 29,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 40,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 42,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 52,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 61,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 69,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 82,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 83,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 90,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 106,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 114,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 115,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 123,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 136,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 164,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 175,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 177,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 199,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 208,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 213,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 234,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 254,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 262,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 267,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 306,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 315,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 318,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 331,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 334,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 338,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 348,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 349,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 353,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 368,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 383,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 395,
+"question_type": "temporal_query",
+"gold_yes_no": false
+},
+{
+"qid": 396,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 414,
+"question_type": "temporal_query",
+"gold_yes_no": false
+},
+{
+"qid": 438,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 452,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 540,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 569,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 571,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 595,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 602,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 627,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 628,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 634,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 635,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 637,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 650,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 659,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 662,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 663,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 664,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 671,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 675,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 719,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 738,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 783,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 795,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 803,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 807,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 822,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 831,
+"question_type": "temporal_query",
+"gold_yes_no": false
+},
+{
+"qid": 846,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 854,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 857,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 867,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 878,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 883,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 910,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 917,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 920,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 924,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 947,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 949,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 962,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 971,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 972,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 979,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 991,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1038,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1043,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1062,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 1094,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 1095,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1113,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1114,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 1118,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1127,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1128,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1136,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1142,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1160,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1162,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 1163,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 1167,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1168,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1181,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1182,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1190,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1195,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1228,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1232,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1233,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1247,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1250,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1281,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 1288,
+"question_type": "temporal_query",
+"gold_yes_no": false
+},
+{
+"qid": 1300,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1306,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1319,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1326,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1341,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 1355,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1393,
+"question_type": "temporal_query",
+"gold_yes_no": false
+},
+{
+"qid": 1396,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1397,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1404,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1426,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1438,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 1451,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1458,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1464,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 1489,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1492,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1501,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1516,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1538,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1540,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1566,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1568,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1580,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1584,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1603,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1610,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1621,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1632,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1633,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1637,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1641,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1669,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1701,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1702,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1733,
+"question_type": "comparison_query",
+"gold_yes_no": false
+},
+{
+"qid": 1763,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1765,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1790,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1804,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1823,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1825,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1826,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1827,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1853,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1858,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1868,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1880,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1906,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1914,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 1916,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1925,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 1937,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 1956,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 1976,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 1993,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2000,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2013,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2018,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2022,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2040,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2047,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2052,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2060,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2063,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2087,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2088,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2098,
+"question_type": "temporal_query",
+"gold_yes_no": false
+},
+{
+"qid": 2113,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2114,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2126,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2153,
+"question_type": "comparison_query",
+"gold_yes_no": false
+},
+{
+"qid": 2154,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 2170,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2176,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2206,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2207,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2209,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2213,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2241,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 2251,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2253,
+"question_type": "comparison_query",
+"gold_yes_no": false
+},
+{
+"qid": 2292,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2296,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2319,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2343,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2359,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2362,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2376,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 2377,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2380,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2386,
+"question_type": "null_query",
+"gold_yes_no": false
+},
+{
+"qid": 2403,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2424,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2443,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2455,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2462,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2463,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2471,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2474,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2483,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2484,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2494,
+"question_type": "comparison_query",
+"gold_yes_no": true
+},
+{
+"qid": 2498,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2505,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2534,
+"question_type": "temporal_query",
+"gold_yes_no": true
+},
+{
+"qid": 2539,
+"question_type": "inference_query",
+"gold_yes_no": false
+},
+{
+"qid": 2541,
+"question_type": "comparison_query",
+"gold_yes_no": true
+}
+]

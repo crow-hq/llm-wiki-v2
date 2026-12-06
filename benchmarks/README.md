@@ -54,6 +54,9 @@ The real corpora are not committed (licence and size): only the scripts that sel
 - `retrieval.py` — CROW's `select` step on the final wiki of a run, for questions written about its documents. Costs a few calls
   per question; `--make-cases` is free.
 - `growth.py` — tokens, cost and time per document of the runs of `incremental.py` as the wiki fills: slopes, blocks, fits. Free.
+- `mhrag/` — MultiHop-RAG on questions never used in development: `select.py` draws the questions again from the dataset,
+  `score.py` recomputes every figure of [its section](#multihop-rag-questions-never-used-in-development) from the answers and
+  verdicts in `outputs.jsonl`. Free; see `mhrag/README.md`.
 
 ## Comparing with `main`: three arms, three models
 
@@ -362,6 +365,131 @@ the prompts of `judgements/` and stored by document and folder: a new run pays o
 The `not judged` column says how many choices of a run still wait for a judgement; judge them before reading the table.
 The stored judgements come from blind Opus judges (two per case, a document out of place when either says so); judges
 of another family give comparable numbers only once they agree with these on a sample of the stored cases.
+
+## How much it has been tested
+
+The line at the top of the README is counted from our run logs across library versions 0.7 to 2.0, CROW mode only
+(competitors, baselines, the older classic filer, dry or mock runs, pilots and failed calls excluded):
+
+- **Benchmarks and corpora.** LoCoMo (all 1,986 questions), LongMemEval, MultiHop-RAG and MemoryAgentBench (subsets); 11
+  real-document corpora: CUAD contracts, MultiEURLEX (Italian and English) and EUR-Lex acts, HMRC internal manuals, IETF RFCs,
+  PubMed Central articles, Italian Wikipedia disease pages, the GitLab and PostHog handbooks, Enron email, MultiHop-RAG news,
+  LoCoMo and LongMemEval chat histories, Italian Wikibooks.
+- **Document filings** (45,588): one document filed with fresh model calls by one model and configuration in one run. Filings
+  replayed from a cache are not counted; a document filed again in another run counts again.
+- **Model answers** (63,352): one answer written by an LLM for one question in one run and configuration, development runs
+  included.
+- **Distinct questions** (3,724): distinct benchmark question ids (LoCoMo 1,986, MultiHop-RAG 622, NowThen 473,
+  MemoryAgentBench 400, LongMemEval 243).
+- **Tokens** (3.47 billion, about 1.24 million requests): the model provider's account-wide usage over all our API keys and both workspaces, for this project's keys only (another project's key excluded). It covers everything the test runs sent to cloud models, including the judges and the baseline arms run with the same keys; local models are not in it.
+- **Models** (14): the LLMs that filed documents or wrote answers, 9 cloud and 5 local.
+- **Process kills** (5,800): forced terminations of the writing process, at a random moment or during a write, in 29
+  campaigns of 200. One campaign, on an intermediate build, lost 390 confirmed writes; the 15 campaigns after it, the final
+  code included, lost none and duplicated none.
+
+The README rounds up with "nearly"; the exact figures are the ones above.
+
+## MultiHop-RAG: questions never used in development
+
+The one benchmark in this repository that is third-party, public and measured on questions we never looked at while developing
+CROW. [MultiHop-RAG](https://github.com/yixuantt/MultiHop-RAG) asks questions whose answer needs several of its 609 news articles
+(inference, comparison, temporal, and null questions that have no answer in the corpus).
+
+**Questions.** 222 drawn from the 2,156 questions left once the 400 we used in development are taken out (0 overlap by id and by
+text), in proportion to the four types: 71 inference, 74 comparison, 51 temporal, 26 null. `mhrag/select.py` draws them again from
+the dataset with its seed; the dataset is not in this repository, only its link and the sha256 of its files in `mhrag/SHA256SUMS`.
+Once drawn, these 222 count as used: the next measure draws from the 1,934 left.
+
+**Arms.**
+- **CROW:** `Wiki.ask` with the library's defaults (sources on, classifier reordering, update arcs, up to 8 notes), the wiki
+  filed from the 609 articles by `Wiki.ingest` with GLM 5.3 Flash as the writer, Jev 1.13 as the classifier and bge-m3 as the
+  embedder (582 notes); each question asked on the day of the last article.
+- **BM25:** chunks of 1,500 characters, the best 8 by BM25, at most 24,000 characters, and a plain reader prompt that asks for
+  a short answer or "Insufficient information".
+- **Readers:** the same three for both arms: DeepSeek V4.1 Flash, GLM 5.3 Flash (minimal reasoning) and GPT-4o mini.
+- The budget is not the same: CROW used its own default, a prompt of about 49,400 characters at the median (26,900 to 89,900),
+  against about 11,300 for BM25.
+
+**Judge.** Claude Haiku 5.5 at temperature 0 with a symmetric rubric whose prompt does not name the system; the same answer
+gets the same verdict in every arm. An answerable question counts as right only if judged correct (an abstention is wrong);
+a null question only if the answer abstains; an empty answer is wrong.
+
+**Analysis, fixed before the first answer.** For each question, the mean over the three readers of (CROW right − other arm
+right); a paired bootstrap 95% interval (10,000 resamples) and a two-sided sign-permutation test (10,000), seeds in `mhrag/score.py`;
+Holm's correction over the plan's two primary comparisons. The plan had a second primary comparison, against another memory
+library run with the same writer and readers; it showed no demonstrated difference and, as a comparison with a named product,
+is not published here. An independent reviewer recomputed the primary result with their own code and drew the same 222
+questions again with their own sampler.
+
+### Result
+
+| | DeepSeek | GLM | GPT-4o mini | mean |
+|---|---|---|---|---|
+| CROW `ask`, right | 82.4% | 80.6% | 82.4% | **81.8%** |
+| BM25 + reader, right | 72.1% | 75.7% | 75.7% | **74.5%** |
+| difference | +10.4 [+4.5, +16.2] | +5.0 [−1.4, +11.3] | +6.8 [+1.4, +12.2] | **+7.4 [+3.2, +11.7]**, p = 0.003 (Holm) |
+
+Per reader the intervals are not corrected; with GLM the difference is not significant.
+
+**Where the gain is** (analysis made after the run; 95% intervals by normal approximation, no test). The 196 answerable questions
+split into 116 yes/no questions and 80 others:
+
+| | CROW | BM25 | difference |
+|---|---|---|---|
+| yes/no (116) | 69.3% | 56.6% | +12.6 [+5.5, +19.8] |
+| other answerable (80) | 94.6% | 92.1% | +2.5 [−2.9, +7.9] |
+| net score (+1 right, −1 wrong, 0 abstained; a null question +1 if abstained, else −1) | | | −0.6 [−7.5, +6.3] |
+
+CROW's `ask` almost never abstains: 7 abstentions on the 588 answerable question-reader pairs, against 113 for BM25's prompt.
+Where BM25 abstained on a yes/no question, CROW answered and was right 56% of the time. So the gain is in answering instead of
+abstaining, on questions where a guess earns about half the points; scored with a penalty for wrong answers, there is none.
+
+By type (mean of the three readers): inference 98.1% against 94.8%, comparison 70.3% against 61.7%, temporal 67.3% against
+51.6%, null 98.7% against 100%. (This table comes from a script written during the run, before the answers existed, with the
+scorer's rules.)
+
+### What it costs, and what goes wrong
+
+| | DeepSeek | GLM | GPT-4o mini |
+|---|---|---|---|
+| confident wrong answers, CROW (of 196 answerable) | 36 (18.4%) | 36 (18.4%) | 37 (18.9%) |
+| confident wrong answers, BM25 | 9 (4.6%) | 23 (11.7%) | 25 (12.8%) |
+| answers to null questions that did not abstain, CROW / BM25 (of 26) | 0 / 0 | 0 / 0 | 1 / 0 |
+| input / output tokens per question, CROW (reader, classifier and embedding) | 17,005 / 618 | 17,019 / 629 | 16,838 / 506 |
+| input / output tokens per question, BM25 | 2,659 / 4 | 2,639 / 9 | 2,606 / 2 |
+| latency p50 / p95, CROW (the whole `Wiki.ask`) | 3.5 / 6.7 s | 3.0 / 6.2 s | 3.9 / 6.2 s |
+| latency p50 / p95, BM25 (retrieval and reader) | 0.6 / 0.9 s | 0.6 / 1.1 s | 0.7 / 1.0 s |
+
+- **Cost.** A CROW answer cost 4.9 to 6.9 times a BM25 answer with the same reader, as paid (provider caching included), CROW's
+  two classifier calls included. Most of it is the reader's input: the bodies of the 8 notes read, which are long on this corpus
+  (about 4,800 characters each).
+- **Confident wrong answers.** All of CROW's are comparison and temporal questions, 100 of 109 with a yes or no gold answer;
+  many argue with the premise of the question ("The notes do not support the framing…"), which the rubric scores as wrong.
+- **Empty answers.** 4 of CROW's answers with GLM were empty and counted wrong; `ask` lets them through today.
+- **Search alone.** `Wiki.search` (8 hits with their passages) with the plain reader prompt and GLM answered 76.6%: level with
+  BM25 (+0.9 [−5.0, +6.8]) and below CROW's `ask` (−4.1 [−9.9, +1.8]). The gain is not in the search alone.
+- **Sources off.** Replaying the CROW answers with `answer_sources` off, with the library and no model call: the prompts came out
+  0.1 to 0.2% shorter, since the notes take back the passages' room, and held 17% fewer of the facts the gold answers need. Not
+  a cheaper setting.
+
+### The judge, read by hand
+
+An independent reviewer read 30 verdicts drawn in strata (CROW wrong on yes/no questions, CROW right without the gold word first,
+open questions, nulls, the other arm) and agreed with 28. Of the two others, one looks wrong against CROW and one is ambiguous.
+CROW's answers are long (about 1,000 to 1,200 characters at the median) and the others short, so only CROW's expose nuances to the
+judge, in both directions. The reviewer's estimate: 2 to 7 verdicts of 666 would move towards CROW, which would widen the gap
+over BM25, not close it.
+
+### Limits
+
+- One ingestion and one writer; one judge model; three readers.
+- CROW ran with its own defaults, including a larger prompt than the baseline's budget.
+- The gain over BM25 depends on the answer policy (answer against abstain) as much as on what is retrieved; we report the net
+  score next to it for that reason.
+- The outputs in `mhrag/outputs.jsonl` (one line per question, arm and reader: the answer, the verdict, tokens and latency) let anyone
+  recompute every number above but three: the cost ratio (the outputs carry tokens, not prices), the replay with the sources off
+  (it needs the wiki) and the hand reading of the verdicts. They carry no question or article text, which the dataset gives by
+  question id; `mhrag/README.md` says how to run the scripts.
 
 ## What the repository does not score
 

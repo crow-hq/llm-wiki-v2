@@ -188,6 +188,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Asking from the page shows at once the notes the search found, lit in the brain, then the answer with the time it took; with no
   model it says so and shows the recorded answer to the same question, if the wiki's voyage holds one.
 - The settings page can be opened with a provider chosen (`#/settings?provider=ollama`) and a page to go to once the wiki is ready.
+- `benchmarks/README.md`, "MultiHop-RAG: questions never used in development", and what is behind it in `benchmarks/mhrag/`:
+  CROW's `Wiki.ask` with its defaults against BM25 with a plain reader prompt, on 222 questions of MultiHop-RAG never used in
+  development, with three reader models and a model judge. The folder holds the selection of the questions (`select.py`: seed,
+  quotas by type, the development questions left out; their ids in `questions.json` and `dev-ids.json`), the checksums of the
+  dataset files (linked, not committed), the answers and verdicts of both arms and of CROW's search alone (`outputs.jsonl`: tokens
+  and latency, no question or article text) and the scorer with its seeds (`score.py`), which recomputes every figure the README
+  gives but the cost ratio. The README cites the result with its conditions: the gain is in the yes/no questions, CROW gives more
+  confident wrong answers, and an answer reads more text and costs more. The same file says how much the library has been tested.
+- `docs/configuration.md`, `docs/http-api.md`, `docs/on-disk-format.md`, `docs/troubleshooting.md`, `docs/library-extra.md`:
+  the full tables and guides the README used to carry.
 
 ### Changed
 
@@ -198,6 +208,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   benchmarks that started from it now read it. Whoever ran the demo before keeps the old copy in `~/llm-wiki-demo`, which the command
   reopens: delete that folder to get the new one.
 - The page has a new look, night blue and ember, with the metal crow; it is the only one (there is no theme to choose).
+- The README is rewritten for 2.0: one engine for company and professional brains, agentic memory and robots (preview), with
+  shortcuts to each use case and its figures next to their conditions; what an answer reads and costs, and how to calibrate it
+  (`OKF_K`, `OKF_LLM_READ_CHARS`; turning `OKF_ANSWER_SOURCES` off does not make answers cheaper); the new demo company and a
+  recording of its voyage. Its images are in `docs/assets/`; `demo.gif`, `screenshot-settings.png` and `crow-stats.svg`, which
+  nothing refers to any longer, are removed.
 - `llmwiki2 index` (`Wiki.build_index()`) also embeds the notes whose vector the bundle does not have yet, when the wiki has an
   embedder, in the batches the first search would make, and stores the vectors as a search does (`.llmw2/cache/embeddings.sqlite`, by
   the hash of the note's text, the model and the document prefix): the first search after it embeds its query alone, where before it
