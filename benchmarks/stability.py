@@ -11,7 +11,7 @@
 It uses your configured provider, keys and mode (the settings file and OKF_* variables, like the command line) and
 costs real money; the estimate is printed before the first run. Each run gets a fresh bundle in a temporary folder.
 
-Scenarios: B (default) copies `src/llmw2/demo` and files `benchmarks/corpus/growth/` into it (`labels.json` beside the
+Scenarios: B (default) copies `benchmarks/corpus/coffee-demo` and files `benchmarks/corpus/growth/` into it (`labels.json` beside the
 documents says where each belongs); A starts from an empty wiki and files the demo's raw documents.
 Variants: `base` is your config; `t0seed` sets temperature 0 and seed 42; `pin` adds `--pin` providers on top;
 `vote` is your config with 3 classifier calls averaged on the borderline routing decisions.
@@ -74,7 +74,7 @@ if not Path(sys.modules["llmw2"].__file__ or "").resolve().is_relative_to((HERE.
     sys.exit(f"llmw2 comes from {sys.modules['llmw2'].__file__}, not from {HERE.parent / 'src'}: run with PYTHONPATH={HERE.parent / 'src'}")
 from llmw2.settings import Settings  # noqa: E402
 
-DEMO = HERE.parent / "src" / "llmw2" / "demo"
+DEMO = HERE / "corpus" / "coffee-demo"
 MENUS = ("visited", "tree")
 GROWTH = HERE / "corpus" / "growth"
 DEFAULT_PIN = ["DeepInfra", "Novita"]  # fp8 providers of deepseek-v4-flash that support the seed (OpenRouter's endpoints list, 2026-10)

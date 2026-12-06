@@ -219,7 +219,7 @@ def copy_demo(to: Path) -> Path:
     else:
         with resources.as_file(resources.files("llmw2") / "demo") as source:
             shutil.copytree(source, to)
-        print(f"Demo wiki copied to {tilde(to)}: a fictional coffee roastery to browse and ask about")
+        print(f"Demo wiki copied to {tilde(to)}: a fictional water-monitoring company to browse and ask about")
     return to
 
 

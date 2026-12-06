@@ -21,7 +21,7 @@ from llmw2.agents.base import Decision
 from tests.wiki.test_stability_metrics import load
 
 ROOT = Path(__file__).resolve().parents[2]
-DEMO = ROOT / "src" / "llmw2" / "demo"
+DEMO = ROOT / "benchmarks" / "corpus" / "coffee-demo"
 BASE = ROOT / "benchmarks" / "corpus" / "deep" / "base"
 
 

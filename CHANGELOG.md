@@ -173,6 +173,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The packaged demo wiki (`llmwiki2 demo`) is now a fictional water-monitoring company, Aldervane Water Systems: 49 notes in four
+  folders (customers, human-resources, operations, products), filed by CROW from contracts, datasheets, laboratory reports,
+  invoices, mail, minutes and policies, with 11 update arcs (a later document amends, replaces or withdraws an earlier one). It
+  replaces the coffee roastery; the roastery wiki is kept as a benchmark corpus in `benchmarks/corpus/coffee-demo/`, where the
+  benchmarks that started from it now read it. Whoever ran the demo before keeps the old copy in `~/llm-wiki-demo`, which the command
+  reopens: delete that folder to get the new one.
 - `llmwiki2 index` (`Wiki.build_index()`) also embeds the notes whose vector the bundle does not have yet, when the wiki has an
   embedder, in the batches the first search would make, and stores the vectors as a search does (`.llmw2/cache/embeddings.sqlite`, by
   the hash of the note's text, the model and the document prefix): the first search after it embeds its query alone, where before it

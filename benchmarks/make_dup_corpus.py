@@ -39,7 +39,7 @@ from llmw2.bundle.store import WikiStore  # noqa: E402
 from llmw2.bundle.tree import slugify  # noqa: E402
 
 OUT = HERE / "corpus" / "dup"
-DEMO = HERE.parent / "src" / "llmw2" / "demo"
+DEMO = HERE / "corpus" / "coffee-demo"
 SEED = 20261009
 MODEL = "z-ai/glm-5.3-flash"
 CAP = 0.15

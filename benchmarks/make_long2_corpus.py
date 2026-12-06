@@ -40,7 +40,7 @@ from corpus_common import CHARS_PER_PAGE, WORLD, ask, render  # noqa: E402
 from llmw2.agents import state  # noqa: E402
 
 OUT = HERE / "corpus" / "long2"
-DEMO = HERE.parent / "src" / "llmw2" / "demo"
+DEMO = HERE / "corpus" / "coffee-demo"
 SEED = 20261006
 PART_MAX = 12000  # a section longer than this is written in several calls
 SEPARATOR = "====="  # between the messages the model writes for the mailbox (document 15)

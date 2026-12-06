@@ -1,6 +1,9 @@
 # Notes
 
-* [Aurora espresso blend](aurora-espresso-blend.md) - House espresso: 60% Brazil Cerrado and 40% Ethiopia Guji, medium roast; the best seller.
-* [Night Shift decaf](night-shift-decaf.md) - Swiss Water decaf from Colombia Huila; 12% of subscription orders.
-* [Ethiopia Guji, seasonal single origin](ethiopia-guji-seasonal-single-origin.md) - Washed Guji lot, floral and citrus, sold from March to August while the lot lasts.
-* [Price list from July 2026](price-list-from-july-2026.md) - Retail and wholesale prices from 1 July 2026, after the rise in green coffee prices.
+* [Spare Parts Price List 2026](spare-parts-price-list-2026.md) - Prices in EUR of Aldervane spare parts for 2026: filter set, SM-40 sensor module, reagent pack, pump kit, buffers, pH electrode, sample bottles, with units and notes.
+* [Labour Rates 2026 — on-site work, emergency call-out, travel, extra samples](labour-rates-2026-on-site-work-emergency-call-out-travel.md) - EUR labour prices for 2026: on-site work per hour, emergency call-out, travel beyond 50 km per km and additional laboratory samples (Labour sheet of the Spare Parts Price List 2026).
+* [WQ-300 monitoring station — product sheet](wq-300-monitoring-station-product-sheet.md) - Specification of the WQ-300 water-quality monitoring station: parameters and ranges, cabinet and SM-40 module, maintenance (FS-12, RB-7) and list prices in EUR excl. VAT.
+* [Velbrook SM-40 sensor module — datasheet Rev C](velbrook-sm-40-sensor-module-datasheet-rev-c.md) - Specifications of the Velbrook Electronics SM-40 temperature and humidity sensor module, Rev C (February 2026): supply, accuracy, pins, ordering codes and revision history.
+* [Purchase Order PO-4471 — Velbrook Electronics, SM-40 modules](purchase-order-po-4471-velbrook-electronics-sm-40-modules.md) - PO-4471 of 18 February 2026: 120 SM-40-D sensor modules and 2 SM-40-E boards from Velbrook Electronics, EUR 2,322.00 excl. VAT, delivery by 20 March 2026.
+* [Velbrook SM-40 sensor module — datasheet Rev D](velbrook-sm-40-sensor-module-datasheet-rev-d.md) - Specifications of the Velbrook SM-40 temperature and humidity module, Rev D (September 2026): accuracy, supply, pins, ordering codes incl. SM-40-G, changes from Rev C.
+* [WQ-300 firmware 3.4 — release notes](wq-300-firmware-3-4-release-notes.md) - What WQ-300 firmware 3.4 (8 September 2026) adds and fixes: SM-40 Rev. D support, backup paging for OP-104 Rev. 2, cleaning-cycle hold, and how to update.

@@ -38,7 +38,7 @@ from llmw2.models.usage import UsageTracker
 from llmw2.settings import Settings
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_CORPUS = HERE.parent / "src" / "llmw2" / "demo" / "raw"
+DEFAULT_CORPUS = HERE / "corpus" / "coffee-demo" / "raw"
 DEFAULT_MODEL = "deepseek/deepseek-v4-flash"  # OpenRouter's slug for DeepSeek V4 Flash
 
 # "Near-duplicate" folders: two folders whose slugs are alike (difflib ratio) or whose descriptions say much the same

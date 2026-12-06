@@ -46,7 +46,7 @@ sys.path.insert(0, str(HERE.parent / "src"))
 from llmw2.bundle.document import OKFDocument, OKFDocumentError  # noqa: E402
 from llmw2.bundle.tree import split_see_also  # noqa: E402
 
-DEMO = HERE.parent / "src" / "llmw2" / "demo"
+DEMO = HERE / "corpus" / "coffee-demo"
 OVER = 1.2  # a note longer than this times the cap is over it
 
 GAP = " " + chr(0xA0) + chr(0x202F)  # the spaces that group thousands: plain, no-break, narrow no-break

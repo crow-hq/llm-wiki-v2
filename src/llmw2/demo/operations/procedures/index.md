@@ -1,0 +1,7 @@
+# Notes
+
+* [Procedure OP-104 — Alarm response, Revision 2](procedure-op-104-alarm-response-revision-2.md) - OP-104 Rev. 2 of 3 August 2026, replacing Rev. 1: 20-minute acknowledgement, backup paging, escalation at 40 minutes, arrival one hour before client response time, firmware 3.4.
+* [Procedure OP-104 — Alarm response](procedure-op-104-alarm-response.md) - How Aldervane responds to critical alarms from WQ-300 stations: paging the on-call technician, 30-minute acknowledgement, arrival within the client's response time, review and records (OP-104 Rev 1).
+* [Quality Notice QN-2026-07 — Withdrawal of WI-0212 Sample Preservation](quality-notice-qn-2026-07-withdrawal-of-wi-0212-sample.md) - Notice of 1 July 2026 withdrawing WI-0212 Rev. 2: metals samples now in pre-acidified bottles per WI-0230, destroy printed copies, return nitric acid kits by 15 July 2026.
+* [WI-0230 Pre-acidified Sample Bottles for metals](wi-0230-pre-acidified-sample-bottles-for-metals.md) - How field technicians sample dissolved metals with sealed pre-acidified SB-500 bottles: steps, 6 °C and 48-hour delivery, no acid kits, from 1 July 2026.
+* [Work Instruction WI-0212 — Sample preservation for metals](work-instruction-wi-0212-sample-preservation-for-metals.md) - How field technicians preserve dissolved metals (iron, manganese) samples with nitric acid: steps, pH check, 6 °C and 48-hour delivery, safety and records (WI-0212 Rev 2).

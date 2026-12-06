@@ -1,6 +1,6 @@
 """Build the deep demo wiki (`benchmarks/corpus/deep/base/`) and the growth part of the deep corpus. No model, free.
 
-    python benchmarks/make_deep_demo.py           # rebuild corpus/deep/base from src/llmw2/demo, and the 30 growth documents
+    python benchmarks/make_deep_demo.py           # rebuild corpus/deep/base from benchmarks/corpus/coffee-demo, and the 30 growth documents
     python benchmarks/make_deep_demo.py --check   # only check what is there
 
 The deep base holds the same 22 notes and `about-this-demo.md` as the demo, in a tree of three levels (FOLDERS and
@@ -28,7 +28,7 @@ from llmw2.bundle.document import OKFDocument  # noqa: E402
 from llmw2.bundle.store import WikiStore, write_atomic  # noqa: E402
 from llmw2.bundle.tree import INDEX, LOG, RAW, link_target, note_dir, rel_link  # noqa: E402
 
-DEMO = HERE.parent / "src" / "llmw2" / "demo"
+DEMO = HERE / "corpus" / "coffee-demo"
 GROWTH = HERE / "corpus" / "growth"
 DEEP = HERE / "corpus" / "deep"
 BASE = DEEP / "base"

@@ -408,7 +408,7 @@ def test_the_packaged_demo_is_a_valid_wiki() -> None:
     with resources.as_file(resources.files("llmw2") / "demo") as demo:
         root = WikiStore(demo, actor="test").load()
         assert errors(check(demo)) == []
-    assert len(root.all_notes()) > 20 and len(root.subfolders) >= 5
+    assert len(root.all_notes()) > 20 and len(root.subfolders) >= 4
 
 
 def test_demo_copies_the_example_once_and_opens_it(
@@ -423,7 +423,7 @@ def test_demo_copies_the_example_once_and_opens_it(
     assert cli.main(["demo", "--port", "8123"]) == 0
 
     assert (seen["bundle"], seen["open_browser"], seen["port"]) == (demo, True, 8123)
-    assert (demo / "products" / "aurora-espresso-blend.md").is_file()
+    assert (demo / "products" / "wq-300-monitoring-station-product-sheet.md").is_file()
     assert "copied to ~/llm-wiki-demo" in capsys.readouterr().out
 
     (demo / "mine.md").write_text("kept", encoding="utf-8")
