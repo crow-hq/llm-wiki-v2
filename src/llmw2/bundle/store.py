@@ -49,6 +49,7 @@ import yaml
 from llmw2.bundle import logfile, txn
 from llmw2.bundle.document import DELIMITER, OKFDocument, OKFDocumentError, read_bytes, read_frontmatter
 from llmw2.bundle.filelock import FileLock, WaitBudget
+from llmw2.bundle.files import SUFFIXES
 from llmw2.bundle.origin import Origin, OriginRecord, content_hash
 from llmw2.bundle.origin_index import OriginIndex
 from llmw2.bundle.tree import (
@@ -296,6 +297,7 @@ class WikiStore:
         # whether two notes may stay linked: set by a wiki that limits its links (`link_scope`), so that a note which changes
         # area loses the See-also entries that no longer fit; None: every link stays
         self.link_reach: Callable[[Note, Note], bool] | None = None
+        self._formats: dict[str, tuple[int, str]] = {}  # raw copy name -> (its modification time, the kind of file it was made from)
 
     # -- reading --------------------------------------------------------------
 
@@ -1188,6 +1190,22 @@ class WikiStore:
             with contextlib.suppress(OSError, OKFDocumentError):
                 doc = OKFDocument.read(path)
                 found.append((doc.frontmatter, doc.body))
+        return found
+
+    def source_formats(self) -> dict[str, str]:
+        """The kind of file each raw copy was made from, by its resource ("/raw/x.md" -> "pdf"): the suffix of the file name it was
+        filed under, when the wiki reads that kind of file. A copy whose name has none (pasted text, a URL) is left out. Each copy's
+        frontmatter is read again only when its file changed."""
+        found: dict[str, str] = {}
+        for path in (self.root / RAW).glob("*.md"):
+            with contextlib.suppress(OSError, OKFDocumentError):
+                mtime = path.stat().st_mtime_ns
+                held = self._formats.get(path.name)
+                if held is None or held[0] != mtime:
+                    suffix = os.path.splitext(str(read_frontmatter(path).get("resource") or ""))[1].lower()
+                    held = self._formats[path.name] = (mtime, suffix[1:] if suffix in SUFFIXES and "/" not in suffix else "")
+                if held[1]:
+                    found[f"/{RAW}/{path.name}"] = held[1]
         return found
 
     def find_origin(self, key: str) -> OriginRecord | None:

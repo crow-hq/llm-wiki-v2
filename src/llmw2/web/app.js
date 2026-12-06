@@ -7,9 +7,13 @@ import { showAreas } from "./areas.js";
 import { showMemory } from "./memory.js";
 import { enqueue, startQueue } from "./queue.js";
 import { loadSettings, showSettings } from "./settings.js";
+import { answerBlock, endCard, leaveVoyage, loadVoyage, recordedFor, replayCard, showVoyage, voyageSeen, wireAnswers } from "./voyage.js";
+import { deepField, loadD3 } from "./deepfield.js";
 
 const open = new Set(JSON.parse(localStorage.getItem("okf-open") || "[]"));
-let tree = null, current = "", noModel = false, missing = []; // noModel: a key is missing (said in `missing`), so the wiki can be read but not asked
+let tree = null, current = "", noModel = false, missing = [], settingsView = null; // noModel: a key is missing (said in `missing`), so the wiki can be read but not asked
+let voyage; // the voyage the wiki carries (`voyage.js`): undefined until looked for, null when it has none
+const findVoyage = async () => (voyage === undefined ? (voyage = await loadVoyage(tree.notes).catch(() => null)) : voyage);
 
 
 // -- sidebar -----------------------------------------------------------------
@@ -105,19 +109,41 @@ function home() {
         <p>Drop documents anywhere on this page: the librarian reads each one, picks its folder (or makes a new one), merges it with what the wiki already knows and links related notes.</p>
         <div class="actions"><button class="btn" type="button" data-new-note>+ Write a note</button><label class="btn ghost" for="files">↑ Add files</label><a class="btn ghost" href="#/graph">Open the brain</a>${notes || folders ? '<button class="btn danger" type="button" data-empty>Empty the wiki</button>' : ""}</div>
       </div>
-      <div class="art" role="img" aria-label="A pixel-art crow under a red moon, beside a glowing graph of notes"></div>
+      <div class="art" role="img" aria-label="A crow at night, the mascot of CROW"></div>
     </div>
     <div class="cards">
       <div class="card">${ICONS.folder}<div><b>${folders} folder${folders === 1 ? "" : "s"}</b><span>New ones appear when nothing fits, or make your own with + Folder in the sidebar.</span></div></div>
       <div class="card">${ICONS.note}<div><b>Notes and files</b><span>Write a note with + Note, or drop text, Markdown, PDF, Word, PowerPoint, Excel or OpenDocument files: a spreadsheet gives a note per sheet. PDFs need a text layer.</span></div></div>
       <div class="card">${ICONS.search}<div><b>Ask anything</b><span>Answers cite the notes they come from: click one to read it.</span></div></div>
     </div>`, true);
+  findVoyage().then((v) => { // a wiki that carries a voyage offers it again
+    const hero = $("#view .hero");
+    if (v && hero && !current) hero.before(replayCard(v));
+  });
 }
+
+const ARC_VERB = { // the update arcs of a note: how a later document changed it (`by`), how this one changes an earlier one (`of`)
+  amends: { by: "Amended by", of: "Amends" }, replaces: { by: "Replaced by", of: "Replaces" }, withdraws: { by: "Withdrawn by", of: "Withdraws" } };
 
 async function showNote(path) {
   current = path; reveal(path); await loadTree();
   show(`<span class="spin"></span>`);
   try {
+    const { html, n } = await noteView(path);
+    show(html);
+    wireLinks($("#body"), n.path);
+  } catch (e) { show(`<p class="lead">${esc(e.message)}</p>`); }
+}
+
+// A note read beside the voyage's brain: the same page, without its buttons, and a way to open it as a page.
+async function peekNote(path, el) {
+  const { html, n } = await noteView(path, { actions: false });
+  el.innerHTML = html + `<p class="actions"><a class="btn ghost small" href="#/note/${esc(n.path)}">Open as a page →</a></p>`;
+  wireLinks(el.querySelector(".md"), n.path);
+}
+
+async function noteView(path, { actions = true } = {}) {
+  {
     const n = await api("/note?path=" + encodeURIComponent(path));
     const fm = n.frontmatter, gen = fm.generated || {};
     const sources = (fm.sources || []).map((s) =>
@@ -127,10 +153,18 @@ async function showNote(path) {
     const versions = [ // a note revised in place points to its archived versions, an archived one to the current note
       archived && fm.archived_from ? `<div>Current version: ${link(fm.archived_from, fm.archived_from)}</div>` : "",
       fm.previous_version ? `<div>Previous version: ${link(fm.previous_version, fm.previous_version)}</div>` : ""].join("");
+    const arcs = (key) => (Array.isArray(fm[key]) ? fm[key] : []).filter((e) => e && e.note && !e.of && ARC_VERB[e.type]); // update arcs (`agents.arcs`); one inside the note itself is left out
+    const arcItem = (e, verb) => `<li><b>${verb}</b> ${link(e.note, e.title || e.note)}</li>`;
+    const later = arcs("changed_by"), earlier = arcs("changes");
+    const gone = later.some((e) => e.type !== "amends");
+    const arcsHtml = (later.length ? `<div class="arcs ${gone ? "superseded" : "amended"}" role="note" aria-label="${gone ? "Superseded" : "Amended"}">
+        <div class="state">${gone ? "Superseded" : "Amended"}</div><ul>${later.map((e) => arcItem(e, ARC_VERB[e.type].by)).join("")}</ul></div>` : "")
+      + (earlier.length ? `<ul class="arcs-from">${earlier.map((e) => arcItem(e, ARC_VERB[e.type].of)).join("")}</ul>` : "");
     const kind = fm.type === "Source" ? "raw source · " : archived ? "archived version · " : "";
-    show(`<div class="crumbs">${kind}/${esc(n.path)}</div>
+    return { n, html: `<div class="crumbs">${kind}/${esc(n.path)}</div>
       <h2 class="title">${esc(n.title)}</h2>
       ${n.summary ? `<p class="lead">${esc(n.summary)}</p>` : ""}
+      ${arcsHtml}
       <div class="meta">${n.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}
         ${gen.at ? `<span>updated ${esc(String(gen.at).slice(0, 10))}</span>` : ""}
         ${gen.by ? `<span>by ${esc(gen.by)}</span>` : ""}
@@ -138,9 +172,8 @@ async function showNote(path) {
       <div class="md" id="body">${md(n.body)}</div>
       ${sources ? `<div class="sources"><div class="label" style="padding:0">Sources</div>${sources}</div>` : ""}
       ${versions ? `<div class="sources"><div class="label" style="padding:0">Versions</div>${versions}</div>` : ""}
-      ${kind ? "" : '<div class="note-actions"><button class="btn ghost small" type="button" data-move-note>Move</button> <button class="btn danger small" type="button" data-delete-note>Delete note</button></div>'}`);
-    wireLinks($("#body"), n.path);
-  } catch (e) { show(`<p class="lead">${esc(e.message)}</p>`); }
+      ${kind || !actions ? "" : '<div class="note-actions"><button class="btn ghost small" type="button" data-move-note>Move</button> <button class="btn danger small" type="button" data-delete-note>Delete note</button></div>'}` };
+  }
 }
 
 function wireLinks(el, notePath) { // relative .md links open inside the UI
@@ -155,44 +188,112 @@ function wireLinks(el, notePath) { // relative .md links open inside the UI
   });
 }
 
+// A question: first what needs no model, at once (the notes a search finds, lit in the brain), then the model's answer with the time
+// it took. The steps say what the researcher does; a recorded answer to the same question, if the wiki's voyage has one, is shown
+// meanwhile and labelled as such.
+let asking = null; // {field, timer, ticket}
+function leaveAsk() { if (!asking) return; clearInterval(asking.timer); asking.field?.destroy(); asking = null; }
 async function ask(question) {
   current = ""; highlight();
   history.pushState(null, "", "#/ask"); // leaving the note, so clicking it again reopens it
-  show(`<div class="crumbs">question</div><div class="question">${esc(question)}</div><span class="spin"></span> <span class="crumbs">the researcher is reading…</span>`);
+  leaveGraph(); leaveVoyage(); leaveAsk();
+  const ticket = {}; asking = { ticket };
+  const view = $("#view");
+  view.className = "df-stage asking";
+  view.innerHTML = `<div class="vy-ui"><section class="df-plate vy-panel vy-live" aria-labelledby="ask-q">
+      <div class="df-eyebrow">Question</div><h2 id="ask-q" class="question" tabindex="-1">${esc(question)}</h2>
+      <ol class="vy-steps" aria-live="polite"><li class="run" id="st-search"><b></b><span>Searching the notes <em>no model</em></span></li></ol>
+      <div class="vy-found" id="found"></div><div id="answer-box"></div></section></div>`;
+  const ui = view.querySelector(".vy-ui"), steps = $("#st-search").parentElement;
+  const t0 = performance.now();
+  let hits = [];
+  try { hits = (await api(`/search?q=${encodeURIComponent(question)}&k=8`)).hits || []; } catch { /* the answer below still runs */ }
+  const ms = Math.max(1, Math.round(performance.now() - t0));
+  if (asking?.ticket !== ticket) return;
+  const ids = hits.map((h) => h.path);
+  $("#st-search").outerHTML = `<li class="ok"><b>✓</b><span>Found ${ids.length} note${ids.length === 1 ? "" : "s"} by search <em>no model · ${ms} ms</em></span></li>`;
+  $("#found").innerHTML = hits.map((h, i) => `<a href="#/note/${esc(h.path)}"><i>${i + 1}</i><span>${esc(h.title)}</span></a>`).join("");
+  try { // the brain, with the notes found lit and numbered in the search's order
+    await loadD3();
+    if (asking?.ticket !== ticket) return;
+    const field = asking.field = deepField(view, { label: "The brain, with the notes the search found", onOpen: (id) => (location.hash = "#/note/" + id) });
+    field.setGraph(await api("/graph"));
+    const left = ui.querySelector(".vy-panel").getBoundingClientRect().right - view.getBoundingClientRect().left;
+    field.set({ highlight: ids, rings: ids, arcFocus: ids, arcLabels: true, dust: 1.2 });
+    field.go(ids.length ? ids : null, { box: { x: left + 30, y: 30, w: field.width - left - 60, h: field.height - 60 }, pad: 90, maxK: 2.4, ms: 900 });
+  } catch { /* no brain: the steps and the answer still come */ }
+  if (asking?.ticket !== ticket) return;
+  const recorded = recordedFor(await findVoyage(), question);
+  if (noModel) {
+    steps.insertAdjacentHTML("beforeend", `<li class="stop"><b>!</b><span>Writing an answer needs a model <em>${esc(missing.join(" ")) || "none is set"}</em></span></li>`);
+    $("#answer-box").innerHTML = (recorded ? `<div class="vy-row"><b>RECORDED</b><div>${answerBlock(recorded, voyage?.recorded, asking.field?.graph)}</div></div>` : "")
+      + `<p class="vy-intro">The notes above are what a search finds with no model. <a href="#/settings">Connect a model</a> to have it read them and answer${voyage?.connect ? `, or see <a href="#/voyage/connect">where it can run</a>` : ""}.</p>`;
+    wireAnswers($("#answer-box"));
+    return;
+  }
+  const mode = $("#models .mode")?.textContent;
+  steps.insertAdjacentHTML("beforeend", `<li class="run" id="st-answer"><b></b><span>${mode === "crow" ? "CROW picks the notes to read from those found (its classifier orders them), adds the later notes their update arcs point to and the matching passages of the original documents" : "The model picks the notes to read, adds the later notes their update arcs point to and the matching passages of the original documents"}; your model writes the answer <em id="elapsed">0:00 · the time depends on the model and the computer</em></span></li>`);
+  if (recorded) $("#answer-box").innerHTML = `<div class="vy-row"><b>MEANWHILE</b><div>${answerBlock(recorded, (voyage?.recorded || "Recorded answer") + " · shown until the live answer arrives", asking.field?.graph)}</div></div>`;
+  wireAnswers($("#answer-box"));
+  const started = performance.now(), clock = () => { const s = Math.floor((performance.now() - started) / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+  asking.timer = setInterval(() => { const e = $("#elapsed"); if (e) e.textContent = `${clock()} · the time depends on the model and the computer`; }, 1000);
   try {
     const a = await post("/ask", { question });
+    if (asking?.ticket !== ticket) return;
+    clearInterval(asking.timer);
+    const secs = ((performance.now() - started) / 1000).toFixed(1);
     const label = (p) => { const s = ((a.titles || {})[p] || p.split("/").pop().replace(/\.md$/, "")).replace(/[\[\]]/g, ""); return s.length > 32 ? s.slice(0, 31) + "…" : s; };
     const text = a.text.replace(/\[([^\[\]]+)\]/g, (m, inside) => {
       const paths = inside.trim().split(/\s*[;,]\s*/); // "[a/x.md; b/y.md]": one link each
       return paths.every((p) => /^[^\s\[\];,]+\.md$/.test(p)) ? paths.map((p) => `[${label(p)}](#/note/${p} "${p}")`).join(" ") : m;
     });
     const u = a.usage;
-    show(`<div class="crumbs">question</div><div class="question">${esc(question)}</div>
-      <div class="md" id="answer">${md(text)}</div>
+    $("#st-answer").outerHTML = `<li class="ok"><b>✓</b><span>Answered in ${secs} s <em>read ${a.notes.length} note${a.notes.length === 1 ? "" : "s"}</em></span></li>`;
+    $("#found").hidden = true;
+    $("#answer-box").innerHTML = `<div class="md" id="answer">${md(text)}</div>
       <div class="read">${a.notes.length ? "read: " + a.notes.map((p) => `<a href="#/note/${esc(p)}">${esc(p)}</a>`).join(" · ") : "no notes read"}<br>
       <span style="color:var(--llm)">llm ${u.llm.calls} calls · ${fmt(u.llm.total_tokens)} tokens</span> ·
-      <span style="color:var(--clf)">classifier ${u.classifier.calls} calls · ${fmt(u.classifier.total_tokens)} tokens</span></div>`);
-    $("#answer").querySelectorAll('a[href^="#/note/"]').forEach((a) => a.classList.add("cite"));
-  } catch (e) { show(`<div class="question">${esc(question)}</div><p class="lead">${esc(e.message)}</p>`); }
+      <span style="color:var(--clf)">classifier ${u.classifier.calls} calls · ${fmt(u.classifier.total_tokens)} tokens</span></div>`;
+    $("#answer").querySelectorAll('a[href^="#/note/"]').forEach((x) => x.classList.add("cite"));
+    asking.field?.set({ highlight: a.notes, rings: a.notes, arcFocus: a.notes, arcLabels: true, dust: 1.2 });
+  } catch (e) {
+    if (asking?.ticket !== ticket) return;
+    clearInterval(asking.timer);
+    $("#st-answer").outerHTML = `<li class="stop"><b>!</b><span>${esc(e.message)}</span></li>`;
+  }
   loadUsage();
 }
 
-function route() {
+async function route() {
   const h = decodeURIComponent(location.hash);
-  if (h !== "#/graph") leaveGraph();
+  if (h !== "#/graph" && h !== "#/explore") leaveGraph();
+  if (!h.startsWith("#/voyage")) leaveVoyage();
+  if (h !== "#/ask") leaveAsk();
+  const brainActions = {
+    deleteFolder: async (path) => { await loadTree(); const f = findFolder(tree, path); if (f) deleteFolder(f); },
+    emptyWiki: async () => { await loadTree(); emptyWiki(); }, // counts as they are now
+    newFolder,
+  };
   if (h.startsWith("#/note/")) showNote(h.slice(7));
-  else if (h === "#/graph") {
+  else if (h === "#/graph") { current = ""; highlight(); showGraph(() => loadTree().then(loadUsage), brainActions); }
+  else if (h === "#/explore") { // free exploration after a voyage: the Brain with the changes lit, and what to do next
     current = ""; highlight();
-    showGraph(() => loadTree().then(loadUsage), {
-      deleteFolder: async (path) => { await loadTree(); const f = findFolder(tree, path); if (f) deleteFolder(f); },
-      emptyWiki: async () => { await loadTree(); emptyWiki(); }, // counts as they are now
-      newFolder,
-    });
+    const v = await findVoyage();
+    showGraph(() => loadTree().then(loadUsage), { ...brainActions, lens: "changes", extra: v ? endCard(v, { files: () => $("#files").click() }) : null });
   }
-  else if (h === "#/settings") { current = ""; highlight(); showSettings(saved); }
+  else if (h.startsWith("#/voyage")) {
+    current = ""; highlight();
+    const v = await findVoyage();
+    if (!v) { location.hash = ""; return; }
+    showVoyage(v, h.slice("#/voyage/".length), { noModel, settings: settingsView, peek: peekNote });
+  }
+  else if (h.startsWith("#/settings")) { current = ""; highlight(); showSettings(saved, "", Object.fromEntries(new URLSearchParams(h.split("?")[1] || ""))); }
   else if (h === "#/memory") { current = ""; highlight(); showMemory(saved); }
   else if (h === "#/areas") { current = ""; highlight(); showAreas(async () => { await loadTree(); refreshGraph(); }); }
-  else if (h !== "#/ask") home();
+  else if (h !== "#/ask") {
+    if (!h && !voyageSeen() && await findVoyage()) { history.replaceState(null, "", "#/voyage"); route(); return; } // the first visit opens the voyage
+    home();
+  }
 }
 
 // -- filing: drop, pick, paste ------------------------------------------------
@@ -367,14 +468,14 @@ async function loadModels() {
 
 async function saved(settings) { // the server rebuilt the wiki: show its models and (maybe new) folder
   await loadModels(); await loadTree(); loadUsage();
-  noModel = !settings.ready; missing = settings.missing || [];
+  noModel = !settings.ready; missing = settings.missing || []; settingsView = settings;
 }
 
 (async () => {
   const [settings] = await Promise.all([loadSettings(), loadModels()]);
   $("#gear").hidden = $("#memory").hidden = !settings;
   await loadTree(); loadUsage();
-  noModel = Boolean(settings && !settings.ready); missing = settings?.missing || [];
+  noModel = Boolean(settings && !settings.ready); missing = settings?.missing || []; settingsView = settings;
   if (noModel && settings.editable && !countNotes(tree) && !location.hash) history.replaceState(null, "", "#/settings"); // first run: ask for a key
   route();
   addEventListener("hashchange", route);
@@ -382,7 +483,7 @@ async function saved(settings) { // the server rebuilt the wiki: show its models
     if (document.hidden) return;
     const [s] = await Promise.all([loadSettings(), loadModels(), loadTree()]);
     loadUsage();
-    noModel = Boolean(s && !s.ready); missing = s?.missing || [];
+    noModel = Boolean(s && !s.ready); missing = s?.missing || []; settingsView = s;
     if (!location.hash || location.hash === "#/") route();
   });
 })();

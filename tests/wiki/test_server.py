@@ -416,10 +416,132 @@ def test_graph_returns_nodes_and_links(client: TestClient, llm: FakeLLM) -> None
     g = client.get("/graph").json()
 
     assert {n["id"] for n in g["nodes"]} == {"/", "/finance", NOTE}
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", next(n for n in g["nodes"] if n["id"] == NOTE)["updated"])  # the day it was written
     assert g["links"] == [
         {"source": "/", "target": "/finance", "kind": "contains"},
         {"source": "/finance", "target": NOTE, "kind": "contains"},
     ]
+
+
+LATER = f"""---
+type: Note
+title: Later
+changes:
+- note: {NOTE}
+  type: replaces
+  title: Revenue recognition
+- note: finance/gone.md
+  type: amends
+- note: finance/later.md
+  type: amends
+  of: s1
+---
+
+The new policy.
+"""
+
+
+def test_graph_carries_the_update_arcs_and_the_kind_of_file_of_each_note(client: TestClient, classic_wiki: Wiki, llm: FakeLLM) -> None:
+    # ARRANGE: a note filed from a Markdown file, and a later note whose `changes` replace it (plus an arc to a note that is gone
+    # and one inside the note itself, which the graph leaves out)
+    script_ingest(llm)
+    client.post("/upload", params={"filename": "memo.md"}, content=b"Booked on delivery.")
+    (classic_wiki.cfg.bundle / "finance" / "later.md").write_text(LATER, encoding="utf-8")
+
+    # ACT
+    g = client.get("/graph").json()
+
+    # ASSERT
+    arcs = [link for link in g["links"] if link["kind"] not in ("contains", "see_also")]
+    assert arcs == [{"source": "finance/later.md", "target": NOTE, "kind": "replaces"}]
+    kinds = {n["id"]: n.get("format") for n in g["nodes"] if n["kind"] == "note"}
+    assert kinds == {NOTE: "md", "finance/later.md": None}  # a note with no source file has no kind
+
+
+def test_the_page_has_one_look_and_no_theme_switch(client: TestClient) -> None:
+    page = client.get("/").text
+
+    assert "data-theme" not in page and 'role="radiogroup"' not in page and "metal.css" not in page
+    assert client.get("/web/metal.css").status_code == 404
+    style = client.get("/web/style.css").text
+    assert "data-theme" not in style and "classic" not in style.lower()
+    assert "prefers-reduced-motion" in style
+
+
+def test_the_page_shows_the_update_arcs_of_a_note(client: TestClient) -> None:
+    script = client.get("/web/app.js").text
+
+    for verb in ("Amended by", "Replaced by", "Withdrawn by", "Amends", "Replaces", "Withdraws", "Superseded"):
+        assert verb in script
+    assert ".arcs.superseded" in client.get("/web/style.css").text
+
+
+def test_the_brain_is_the_deep_field_drawn_from_the_graph(client: TestClient) -> None:
+    brain, field = client.get("/web/graph.js").text, client.get("/web/deepfield.js").text
+
+    assert 'from "./deepfield.js"' in brain and 'api("/graph")' in brain
+    assert "<canvas" not in brain and 'createElement("canvas")' in field
+    assert "prefers-reduced-motion" in field and "keydown" in field  # the camera jumps with reduced motion; keys pan and zoom
+    assert "requestAnimationFrame" in field and "document.hidden" in field  # alive, and still while the tab is hidden
+    assert 'from "./brainform.js"' in field and "export const BRAIN" in client.get("/web/brainform.js").text  # the brain's form
+
+
+VOYAGE = """---
+type: Note
+title: About
+voyage:
+  welcome: Welcome.
+  kicker: What you can do
+  title: A *voyage*
+  beacons:
+  - name: First
+    anchor: about.md
+    title: The first beacon
+    answer:
+      q: What is it?
+      text: It is this [about.md].
+      lead: It is this
+  connect:
+    name: Your turn
+    title: Ask
+---
+
+A wiki with a voyage.
+"""
+
+
+def test_a_wiki_carries_its_voyage_in_the_front_matter_of_a_root_note(client: TestClient, classic_wiki: Wiki) -> None:
+    # ARRANGE
+    (classic_wiki.cfg.bundle / "about.md").write_text(VOYAGE, encoding="utf-8")
+
+    # ACT
+    roots = client.get("/tree").json()["notes"]
+    note = client.get("/note", params={"path": "about.md"}).json()
+
+    # ASSERT: what the page reads to offer the voyage, as the wiki wrote it
+    assert [n["path"] for n in roots] == ["about.md"]
+    voyage = note["frontmatter"]["voyage"]
+    assert [b["name"] for b in voyage["beacons"]] == ["First"]
+    assert voyage["beacons"][0]["anchor"] == "about.md"
+    assert voyage["beacons"][0]["answer"]["lead"] in voyage["beacons"][0]["answer"]["text"]
+
+
+def test_the_voyage_engine_knows_no_wiki(client: TestClient) -> None:
+    script, engine = client.get("/web/app.js").text, client.get("/web/voyage.js").text
+
+    assert 'from "./voyage.js"' in script and "loadVoyage(tree.notes)" in script
+    assert "frontmatter?.voyage" in engine and "Array.isArray(v.beacons)" in engine  # a wiki without one shows no voyage
+    for step in ("Stop ", "Step ", "Next:"):  # lights to discover by zooming, or a guide from light to light: no steps
+        assert step not in engine
+    assert "Next light" in engine and 'href="#/voyage/guide"' in engine  # the guide, offered on the opening and from the home
+    assert "!nearest.core" in engine  # the core opens when asked for, never by coming near it
+    assert "v.welcome" in engine and "data-exit" in engine  # a welcome line, and a way out of the voyage to the normal page
+    assert "first: !voyageSeen()" in engine and "reducedMotion()" in engine  # a first visit is guided by default, not with reduced motion
+    assert engine.count("guideControls(") == 2 and "vy-gnav" not in engine  # the guide's controls live in the bar only, never twice
+    assert ".includes(part)" in engine  # a recorded answer is shown only in the words of its text
+    for word in ("Aldervane", "Brenmoor", "Kelstow", "WI-0212"):  # the demo's content lives in the demo wiki
+        assert word not in engine and word not in script
+    assert client.get("/web/tour.js").status_code == 404
 
 
 def test_the_page_and_its_modules_load_nothing_from_a_cdn(client: TestClient) -> None:

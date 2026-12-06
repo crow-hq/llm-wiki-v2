@@ -339,7 +339,8 @@ def create_app(
 
     @app.get("/graph")
     def brain() -> dict[str, Any]:
-        return graph(current().tree())
+        wiki = current()
+        return graph(wiki.tree(), wiki.store.source_formats())
 
     @app.get("/note")
     def note(path: str) -> dict[str, Any]:

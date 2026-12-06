@@ -17,7 +17,7 @@ import os
 import posixpath
 import re
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,7 @@ from typing import Any
 from llmw2.bundle.document import OKFDocument, OKFDocumentError
 
 INDEX, LOG, RAW = "index.md", "log.md", "raw"
+ARC_TYPES = ("amends", "replaces", "withdraws")  # the update arcs between two notes (`agents.arcs`), in `changes` and `changed_by`
 CLOSED = ".closed"  # the file that marks a folder closed to automatic filing (hidden, so the OKF layout stays as it is)
 NOTE_TYPE, SOURCE_TYPE = "Note", "Source"
 SEE_ALSO = "# See also"
@@ -438,8 +439,14 @@ def dead_links_to_text(body: str, from_rel: str, exists: Callable[[str], bool]) 
     return convert(body, _MD_LINK, md)
 
 
-def graph(root: Folder) -> dict[str, list[dict[str, Any]]]:
-    """The wiki as a graph: folders and notes as nodes; containment and See-also links as edges."""
+def graph(root: Folder, formats: Mapping[str, str] | None = None) -> dict[str, list[dict[str, Any]]]:
+    """The wiki as a graph: folders and notes as nodes; containment, See-also links and update arcs as edges.
+
+    An update arc goes from the note of the later document to the note it changes, its kind the arc's type (amends, replaces or
+    withdraws), as the `changes` of the later note record it; an arc inside one note is left out. `formats` gives a note the kind
+    of file its first source was made from ("pdf"), by the source's resource (`WikiStore.source_formats`), and `updated`, the day
+    it was last written.
+    """
     notes = {n.rel for n in root.all_notes()}
     nodes: list[dict[str, Any]] = []
     links: list[dict[str, Any]] = []
@@ -453,8 +460,23 @@ def graph(root: Folder) -> dict[str, list[dict[str, Any]]]:
         if folder.parent is not None:
             links.append({"source": folder.parent.label, "target": folder.label, "kind": "contains"})
         for note in folder.notes:
-            nodes.append({"id": note.rel, "kind": "note", "label": note.title, "summary": note.summary, "area": area})
+            node = {"id": note.rel, "kind": "note", "label": note.title, "summary": note.summary, "area": area}
+            sources = note.frontmatter.get("sources")
+            first = sources[0] if isinstance(sources, list) and sources and isinstance(sources[0], dict) else {}
+            if formats and (kind := formats.get(str(first.get("resource") or ""))):
+                node["format"] = kind
+            generated = note.frontmatter.get("generated")
+            if isinstance(generated, dict) and generated.get("at"):
+                node["updated"] = str(generated["at"])[:10]  # the day the note was last written, as its page shows it
+            nodes.append(node)
             links.append({"source": folder.label, "target": note.rel, "kind": "contains"})
+            changes = note.frontmatter.get("changes")
+            for e in changes if isinstance(changes, list) else []:
+                if not isinstance(e, dict) or e.get("type") not in ARC_TYPES or e.get("of"):
+                    continue
+                target = str(e.get("note") or "").lstrip("/")
+                if target in notes and target != note.rel:
+                    links.append({"source": note.rel, "target": target, "kind": e["type"]})
             for entry in split_see_also(note.body)[1]:
                 if not (m := _ENTRY.match(entry.strip())):
                     continue

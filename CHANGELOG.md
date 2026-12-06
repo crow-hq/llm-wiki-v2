@@ -170,6 +170,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not public yet. On a 50,000-note wiki with its index built, a new process makes its first search in 0.67 s (28.3 s with 1.0.5)
   and its first `delete_note` in 0.58 s (25.9 s), with test stubs for the models; its first answer with `answer_sources` on still
   reads every note (a known limit, listed there).
+- The page's Brain is a living deep field drawn on a canvas in the form of a brain: folders as glowing clusters placed inside it,
+  notes as tiles with the kind of their file and, close up, as cards with their date and state, links as filaments, update arcs as
+  chains labelled amended, replaced or withdrawn, with lights running along them. Zooming goes in one move from the brain's form
+  to its clusters to readable cards. It pans and zooms with the mouse, a pinch or the keys, zooms into a cluster on a double click,
+  opens a note on a click, and offers the lenses All, Changes and Formats. It pauses while the tab is hidden and stays still with
+  reduced motion.
+- A wiki can carry a voyage in the front matter of a root note (`voyage:`): beacons in its brain, each anchored on notes, that
+  unfold what the engine does there as the visitor zooms in, with a recorded answer quoted only in its own words and a measured
+  figure; a core beacon with the figures; and a way to connect a model. A guide flies from light to light for whoever would rather
+  be shown, and pauses as soon as the visitor moves the camera. The page offers it on the first visit and from the home; a wiki
+  without one shows none. A first visit lands in it and is guided by default after a welcome line; "Exit voyage" (or Esc at the
+  opening) leaves it for the normal page. The demo wiki carries one.
+- `/graph` returns the update arcs between notes (`kind` `amends`, `replaces` or `withdraws`, from the later note to the earlier one),
+  for each note filed from a file its kind (`format`, the suffix of its raw copy), and the day each note was last written
+  (`updated`).
+- Asking from the page shows at once the notes the search found, lit in the brain, then the answer with the time it took; with no
+  model it says so and shows the recorded answer to the same question, if the wiki's voyage holds one.
+- The settings page can be opened with a provider chosen (`#/settings?provider=ollama`) and a page to go to once the wiki is ready.
 
 ### Changed
 
@@ -179,6 +197,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaces the coffee roastery; the roastery wiki is kept as a benchmark corpus in `benchmarks/corpus/coffee-demo/`, where the
   benchmarks that started from it now read it. Whoever ran the demo before keeps the old copy in `~/llm-wiki-demo`, which the command
   reopens: delete that folder to get the new one.
+- The page has a new look, night blue and ember, with the metal crow; it is the only one (there is no theme to choose).
 - `llmwiki2 index` (`Wiki.build_index()`) also embeds the notes whose vector the bundle does not have yet, when the wiki has an
   embedder, in the batches the first search would make, and stores the vectors as a search does (`.llmw2/cache/embeddings.sqlite`, by
   the hash of the note's text, the model and the document prefix): the first search after it embeds its query alone, where before it

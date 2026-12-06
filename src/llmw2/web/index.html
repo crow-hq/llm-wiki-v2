@@ -7,6 +7,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CROW · LLM Wiki v2</title>
 <link rel="icon" href="/web/img/crow.png">
+<script>
+// The neon of the logo lights once per session.
+try { if (sessionStorage.getItem("llmw2-lit")) document.documentElement.classList.add("lit"); else sessionStorage.setItem("llmw2-lit", "1"); } catch (e) {}
+</script>
 <link href="/web/style.css" rel="stylesheet">
 <script src="/web/vendor/marked.min.js"></script>
 <script src="/web/vendor/purify.min.js"></script>
@@ -15,7 +19,7 @@
 <body>
 <aside>
   <div class="brand">
-    <a href="#"><img src="/web/img/crow.png" alt=""><div><h1>CROW</h1><small>LLM WIKI V2</small></div></a>
+    <a href="#"><img class="metal-mark" src="/web/img/metal-crow.png" alt="" width="56" height="39"><div><h1>CROW</h1><small class="metal-only">LLMWIKI2 · CROW 2.0</small></div></a>
     <div class="models" id="models"></div>
   </div>
   <nav><div class="label catalogue">Catalogue<button class="mini" id="newfolder" type="button" title="A new folder at the top level">+ Folder</button></div><div id="tree"></div></nav>
@@ -23,7 +27,7 @@
     <div class="label" style="padding:0">Tokens</div>
     <div class="ledger llm"><b>LLM</b><span class="bar"><i id="bar-llm"></i></span><span class="nums" id="num-llm"></span></div>
     <div class="ledger clf"><b>Classifier</b><span class="bar"><i id="bar-clf"></i></span><span class="nums" id="num-clf"></span></div>
-    <a class="source" href="https://github.com/crow-hq/llm-wiki-v2" target="_blank" rel="noopener">Source · AGPL-3.0</a>
+    <a class="source" href="https://github.com/crow-hq/llm-wiki-v2" target="_blank" rel="noopener">Source · AGPL-3.0-or-later</a>
   </div>
 </aside>
 <main>
