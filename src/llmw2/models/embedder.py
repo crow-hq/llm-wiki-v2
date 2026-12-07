@@ -28,7 +28,21 @@ BATCH = 16  # texts per request
 BATCH_CHARS = 24_000  # characters per request, but not on Ollama: a request of texts that together run past the window of common models
 # (8,192 tokens, about 4 characters a token) is refused by some providers
 _TOO_BIG = (
-    "too large", "too long", "too big", "too many", "exceed", "maximum", "context", "token", "size", "limit", "length",
+    "too large",
+    "too long",
+    "too big",
+    "too many",
+    "exceed",
+    "maximum context",
+    "maximum input",
+    "context length",
+    "context window",
+    "token limit",
+    "max tokens",
+    "input length",
+    "batch size",
+    "payload size",
+    "request size",
     "no endpoints",
 )
 

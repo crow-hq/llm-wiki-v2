@@ -34,6 +34,8 @@ class Item:
     origin: Origin | None = None
     resource: str | None = None
     fields: dict[str, Any] = field(default_factory=dict)
+    event_at: str | None = None
+    event_day: str | None = None
 
     def __post_init__(self) -> None:
         if sum(x is not None for x in (self.text, self.data, self.fetch)) != 1:

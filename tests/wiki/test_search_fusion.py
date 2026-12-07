@@ -6,6 +6,11 @@ reading further down the list by words than the 16 the slots take. The default; 
 
 from __future__ import annotations
 
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
+
 import math
 from pathlib import Path
 

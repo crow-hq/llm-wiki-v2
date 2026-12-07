@@ -42,7 +42,7 @@ OKF_MCP_MODELS=client                                     # or hybrid; or a prov
 ```
 
 `llmwiki2 mcp` is always on, whatever **Start** says, and takes `--bundle` (before `mcp`) for a wiki other than
-`~/llm-wiki`. Then just talk: "ricorda che il fornitore paga a 45 giorni", "what did we decide about pricing?", "add
+`~/llm-wiki`. Then just talk in any language: "remember that the supplier pays at 45 days", "what did we decide about pricing?", "add
 ~/Downloads/contract.pdf to the wiki", "move the note on pricing to suppliers". The client calls the tools by itself.
 
 Over stdio the memory has two more tools, for the files of your computer: `remember_file` and `sync_folder` (below).
@@ -93,7 +93,7 @@ approval_mode = "approve"
 | `remember(text, title?, key?)` | Keeps the text at once in the wiki's journal and files it in the background like a note written on the page: it goes in the right folder, or is merged into the note on the same subject, and is linked to related notes. `search` finds it at once, `recall` reads it, and `read_note` reads `pending:<id>` (then the note it went in). `key` names the memory: the same key with a new text is a new version of it: it goes to the note the earlier text made, wherever that note is now, and revises it or is merged into it when the subject is the same; when the key is reused for another subject it is filed as any text. If the queue of memories waiting to be filed stays full for a second, nothing is kept and it says so in one line (NOT saved, what to tell the user, when to try again). With the client's models it is kept and answered the same way, at once, and the filing is a job the client answers later (see [How the client does it](#how-the-client-does-it)). | `{"action": "queued", "note": "", "folder": "", "related": [], "saved": true, "id", "key", "state"}` (saved: on disk, found at once; `state` "filed": in its note; the same text again once filed: `"unchanged"` with its note and folder); a full queue: an error of the tool (`isError`) whose text says NOT saved, with `{"action": "not_saved", "note": "", "folder": "", "related": [], "saved": false, "retry_after_s", "queue", "queue_limit", "oldest_s", "message"}` as structured content; with the client's models the same receipt, with `job`, `"status": "to file"` and `how`: the server's filing job; its refusal too has `job`, as only the client files what waits |
 | `status()` | What `remember` kept that is still waiting to be filed, and whether the memory is filing it; `warnings` also names the notes the limit on top-level folders sent to an existing folder. Read-only. | `{"queue", "queue_limit", "filing", "failed", "oldest_s", "filer", "last_error", "journal_bytes", "disk_free", "warnings"}`, and with the client's models `job` (the server's filing job) while the queue is not empty |
 | `forget(key? \| id?, confirm)` | Takes out for good a memory `remember` kept, by its key or the id of its receipt (`pending:<id>` too), queued or filed, every version, with the notes written from it, as `llmwiki2 purge`; a full queue never holds it. Cannot be undone, so it does nothing unless `confirm` is `true`. | what went: `notes`, `sources`, `entries`…, and `pending` (empty when no file holds the text any more) |
-| `search(query, k?, where?)` | The notes that best match a query, as `Wiki.search` finds them (BM25, and the embedder when the settings have one), with no model call and no answer written: for a client that reads the notes itself with `read_note`. `k` from 1 to 50 (8). Read-only. | a list of `{"path", "title", "summary", "rank"}` |
+| `search(query, k?, where?)` | The notes that best match a query, as `Wiki.search` finds them (BM25, and the embedder when the settings have one), with no model call and no answer written: for a client that reads the notes itself with `read_note`. `k` from 1 to 50 (8). Read-only. | a list of `{"path", "title", "summary", "rank", "passages"}` (`passages` is omitted when none match or `OKF_SEARCH_PASSAGES=false`) |
 | `read_note(path)` | One note in full: title, summary and body. Read-only. | the note's text |
 | `rebuild(confirm)` | Deletes every note, raw copy and archived version and files the raw copies again on the same folders, with no new plan and no new folder. Destructive and slow: it does nothing unless `confirm` is `true`. It runs as a job like the others when the client does the model work. | the counts (`created`, `merged`, `unchanged`, `errors`, `stopped`) and the deviations |
 | `create_area(name, description)` | Opens a new top-level folder the user asked for. Refused when the wiki already has `max_top_folders` of them. The memory never opens or proposes an area on its own. | `{"folder", "description"}` |
@@ -113,7 +113,7 @@ approval_mode = "approve"
 The server tells the client's model how to use them:
 - the user speaks in plain words, in any language, and never names the tools: the model calls them by itself;
 - recall before answering about the user's work, projects, documents, decisions or preferences, or anything from before;
-- remember when asked ("remember that…", "ricorda che…") and what is settled, one topic per call;
+- remember when asked ("remember that…", in any language) and what is settled, one topic per call;
 - delete or merge only what the user asked for, and ask when unsure;
 - never store secrets.
 
@@ -134,8 +134,8 @@ Three setups, chosen under **Memory** in **Which models do the work**, or in `ll
   key in the wiki.
 - **Hybrid** (`hybrid`): the client's model writes, and this wiki's classifier decides (Jev through OpenRouter or
   TypeSafe, or a System One server on your computer: Ollama 0.35 or later, or Laya). Only the writing goes to the client
-  (in our tries, one or two replies per memory instead of four to seven), and the client takes no decision; the writing stays
-  on the client's plan.
+  (typically one or two writing replies per memory instead of handling every routing and linking decision too), and the client
+  takes no decision; the writing stays on the client's plan.
   Without a classifier set up (its key, or its address), it works as `client`.
 
 ### How the client does it
@@ -201,6 +201,145 @@ wiki's own models. Between two processes on one wiki, the one that holds the jou
 
 The page's own filing (files dropped on it) keeps using the wiki's own models, as no client is there to ask. The memory
 files through CROW whichever models do it.
+
+## Automated workflows and saving tokens
+
+In automated CLI workflows (`claude -p`, `codex exec`, CI jobs, or a custom agent loop), there are two complementary uses:
+
+- **Selective reading on a large document set**: instead of pasting a whole docs folder into the prompt, pre-index the
+  wiki and let the agent pull only the matching notes via `search` and `read_note`.
+- **Shared memory across fresh and parallel runs**: each run starts with empty chat history, reads decisions saved by
+  earlier runs, and writes back new settled decisions with `remember(key=...)`.
+
+### Fixed tool-schema overhead matters
+
+Connecting an MCP server adds a fixed context cost (tool schemas plus instructions) on top of each step's replies.
+All 18 tool definitions serialized as JSON take about 20 KB; restricting the client to the four read-only tools
+(`folders`, `search`, `read_note`, `recall`) cuts the schema overhead to about 4.3 KB:
+
+- **Claude Code** defers MCP tool definitions by default and loads schemas on demand, keeping the fixed overhead low.
+- **Codex** supports `enabled_tools` in `~/.codex/config.toml` to expose only the tools the workflow needs:
+  ```toml
+  [mcp_servers.llm-wiki]
+  command = "llmwiki2"
+  args = ["--bundle", "./wiki", "mcp"]
+  enabled_tools = ["folders", "search", "read_note", "recall"]
+  ```
+  Add `"remember"` (with `approval_mode = "approve"` under `[mcp_servers.llm-wiki.tools.remember]`) when the workflow
+  also writes decisions back.
+
+On a handful of short notes, pasting them directly is still smaller than connecting any MCP server; on tens to hundreds
+of documents (or multi-step sessions where the fixed cost is paid once), MCP retrieval saves most of the prompt budget.
+
+### Setup checklist
+
+1. **Import and pre-index before the run**, so the first search answers without triggering a background build:
+   ```bash
+   llmwiki2 --bundle ./wiki index
+   ```
+   To filter searches by domain with `where={"domain": ...}`, tag documents on import (for example with
+   `LocalFolderSource(folder, fields=...)`); a plain folder import without a `fields` callback has no custom fields to
+   filter on.
+2. **Connect locally (stdio) or share one HTTP server across parallel runners**:
+   ```bash
+   # Single machine, stdio:
+   claude mcp add --scope project llm-wiki -- llmwiki2 --bundle ./wiki mcp
+   codex mcp add llm-wiki -- llmwiki2 --bundle ./wiki mcp
+
+   # Multiple parallel agents or CI runners sharing one wiki:
+   OKF_MCP=1 OKF_MCP_MODELS=wiki llmwiki2 --bundle ./wiki serve --host 127.0.0.1 --port 8000
+   ```
+3. **Choose the retrieval mode and operator settings (`OKF_MCP_MODELS`, `OKF_SEARCH_PASSAGES`)**:
+   - **`search` + `read_note`** calls no model on the wiki side and works with no API key. By default each hit also
+     carries up to 3,000 characters of matching source `passages` from `/raw/`. If your workflow runs several `search`
+     calls per task and follows up with `read_note` anyway, set `OKF_SEARCH_PASSAGES=false` to keep search replies
+     compact while keeping source passages enabled on `recall` (`answer_sources`).
+   - **`recall`** synthesizes across notes, follows update arcs (`amends`/`replaces`/`withdraws`), and surfaces
+     contradictions (`answer_conflicts`); `search` does not reorder or flag superseded notes. Run the server with
+     `OKF_MCP_MODELS=wiki` and an economical model on the wiki side so the main agent receives only the short cited
+     answer; avoid `OKF_MCP_MODELS=client` on `recall` when saving tokens on the main agent is the goal.
+4. **Allow read tools in headless runs** (`search`, `read_note`, `recall`, `folders`, and `status` are read-only):
+   ```bash
+   claude -p "<task>" \
+     --allowedTools "mcp__llm-wiki__folders,mcp__llm-wiki__search,mcp__llm-wiki__read_note,mcp__llm-wiki__recall"
+   ```
+   Add `mcp__llm-wiki__remember` when the workflow writes decisions back.
+5. **Instrument `CLAUDE.md` / `AGENTS.md`** (or the workflow's system prompt) with a staged protocol overriding the
+   default conversational instructions:
+
+   ```markdown
+   ## Project knowledge (MCP `llm-wiki`) — Automated workflow
+
+   Do not paste full documentation folders into the prompt or guess prior decisions from memory.
+   Use the `llm-wiki` MCP server in stages:
+
+   1. **Discover cheaply first**: call `search(query, k=5)` with the task's keywords (or add
+      `where={...}` when your importer tags notes with `fields`). Call `folders()` at most once
+      if you need the taxonomy.
+   2. **Filter before reading**: inspect `title`, `summary`, and any returned `passages`.
+      Call `read_note(path)` only for the 1-3 notes that directly apply to the task.
+   3. **Cross-note synthesis**: use `recall(question)` only when the answer spans several notes
+      or depends on amendment/supersession history (update arcs).
+   4. **Stop early**: budget at most 2 `search` calls and 3 `read_note` calls per workflow step
+      unless a cited note explicitly points to another required note.
+   5. **Trace and write back**: cite consulted notes as `[path.md]`. When a durable decision or
+      fix is settled for later runs, store one concise note with `remember(text, title=..., key=...)`.
+      Never store secrets (keys, passwords, tokens).
+   ```
+
+See [examples/mcp_agent_workflow.py](../../examples/mcp_agent_workflow.py) for a runnable, key-free script that imports
+a 48-file docs folder, measures fixed plus per-step MCP overhead with break-even document counts, and runs sequential
+and concurrent agent sessions sharing one wiki.
+
+### A check before each task, with a person
+
+With a person at the keyboard the aim is another: that the agent does not act on a decision that was replaced, or on one
+of two notes that disagree. These lines in the project's `CLAUDE.md` or `AGENTS.md` make it look in the wiki before each
+task, and ask before it acts:
+
+```markdown
+## Before any task: check the project wiki (MCP `llm-wiki`)
+
+Before you start a task, look in the project wiki for what is already known about it:
+
+1. `recall` the task as a question, and name in it what you need exactly (a figure, a list, a date): the answer
+   reads the sources of the notes for the words of the question. It follows the wiki's update arcs: it says which
+   decision is in force and which was amended, replaced or withdrawn.
+2. `search` with 2 or 3 other phrasings of the task: its own words, the names of the parts it touches, what may
+   already exist (a tool, a plan, an audit). `search` ranks by words, and neither it nor `read_note` marks a
+   superseded note: take what is in force from `recall`.
+3. `read_note` the best hits. For an exact figure or item, read the `passages` of a hit: they are the words of the
+   source itself.
+
+Look for earlier plans and decisions with their reasons; contradictions (between two notes, or between a note and the
+request, the code or the live data); what was tried before and how it went; the tools, pages and people the task touches.
+
+Then say briefly what is relevant, citing the notes as `[path.md]`, and ask the user to settle any contradiction,
+ambiguity or missing decision before you act on it. When `search` finds nothing for any phrasing, say in one line
+that nothing relevant turned up, and proceed.
+```
+
+What the memory gives this check, and where it stops:
+
+- `recall` reads the note of a later document after the note it changed and tells the answering model which is in force
+  (the update arcs, in CROW with a classifier), and gives it a hint when the notes it reads disagree (`answer_conflicts`).
+  `search` and `read_note` return the notes as they are: nothing in them marks a note that was replaced.
+- The sources are read for the words of the question: a `recall` that names the figure it needs is given the passage that
+  holds it, and one that does not may get none. The `passages` of a `search` hit hold the source word for word, also what
+  the note left out.
+- When no note matches, `recall` still reads notes, found by walking the folders: a `search` that finds nothing is the
+  sign that the wiki holds nothing on the task.
+
+[examples/mcp_pretask_check.py](../../examples/mcp_pretask_check.py) runs this check over the MCP tools with no key, on a
+wiki with a replaced decision, an amended plan, two notes that disagree and an audit whose figures are only in its
+source, and prints each of these limits.
+
+### Upgrading a wiki used over MCP from 1.x
+
+A 1.x wiki opens as it is. Run `llmwiki2 --bundle ./wiki index` once after upgrading: the search index changed format and
+the index of the source passages (`.llmw2/cache/passages-v1.sqlite`) is new. Update arcs are written when a document is
+filed: two documents both filed with 1.x have none between them, and a document filed now that changes a 1.x note marks
+both. Go back to 1.x only with an empty queue (`status` shows `queue` 0).
 
 ## More than one wiki
 

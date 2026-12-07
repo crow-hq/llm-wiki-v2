@@ -8,6 +8,11 @@ the journal as they were."""
 
 from __future__ import annotations
 
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
+
 import os
 import sqlite3
 import subprocess
@@ -205,7 +210,7 @@ def test_a_process_that_dies_between_the_commit_and_the_index_loses_nothing(tmp_
 def test_a_reader_lists_the_wiki_at_most_once_a_window_and_sees_a_hand_edit_after_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(SI, "LISTING_LOOK", 0.5)
+    monkeypatch.setattr(SI, "LISTING_LOOK", 0.0)
     wiki = build(tmp_path)
     listed: list[int] = []
     real = S.WikiStore.scan_notes
@@ -215,13 +220,13 @@ def test_a_reader_lists_the_wiki_at_most_once_a_window_and_sees_a_hand_edit_afte
         return real(self, *a, **k)
 
     monkeypatch.setattr(S.WikiStore, "scan_notes", counted)
-    time.sleep(0.6)
     wiki.search("common", k=8)  # lists: the window is over
+    monkeypatch.setattr(SI, "LISTING_LOOK", 60.0)
     note = tmp_path / "wiki" / paths(wiki.search("common", k=1))[0]
     note.write_text(note.read_text(encoding="utf-8").replace("common", "yak"), encoding="utf-8")  # by hand
     assert wiki.search("yak", k=3) == []  # within the window: not listed again, not seen yet
     assert len(listed) == 1
-    time.sleep(0.6)
+    monkeypatch.setattr(SI, "LISTING_LOOK", 0.0)
     _age(tmp_path / "wiki")
     assert paths(wiki.search("yak", k=3)) == [note.relative_to(tmp_path / "wiki").as_posix()]  # after it: seen
     assert len(listed) == 2
@@ -685,18 +690,18 @@ def test_the_processes_of_a_machine_list_the_wiki_once_a_window_between_them(tmp
 def test_a_hand_edit_after_a_listing_another_process_shared_is_seen_after_the_window(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(SI, "LISTING_LOOK", 0.5)
+    monkeypatch.setattr(SI, "LISTING_LOOK", 0.0)
     wiki = build(tmp_path)
     other = Wiki(wiki.cfg, llm=ContentLLM(UsageTracker()))  # another process, which never listed
-    time.sleep(0.6)
     target = paths(wiki.search("common", k=1))[0]  # lists: its window is over, and shares the listing
+    monkeypatch.setattr(SI, "LISTING_LOOK", 60.0)
     note = tmp_path / "wiki" / target
     note.write_text(note.read_text(encoding="utf-8").replace("common", "yak"), encoding="utf-8")  # by hand, after that listing
     listed = _listings(monkeypatch)
     try:
         assert other.search("yak", k=3) == []  # within the window of the listing it took: not seen yet
         assert listed == []
-        time.sleep(0.6)
+        monkeypatch.setattr(SI, "LISTING_LOOK", 0.0)
         _age(tmp_path / "wiki")
         assert paths(other.search("yak", k=3)) == [target]  # after it: listed, seen
         assert listed == [other.store]

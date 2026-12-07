@@ -2,13 +2,13 @@
 type: Source
 title: Spare Parts Price List 2026, Parts
 resource: Spare Parts Price List 2026.xlsx
-hash: sha256:4bce0afbc3a4e149c41d127a9bf4538b826f3a4ac04cebce0bcb351a6397213d
+hash: sha256:00224a38477ab4e904190f11b843eb01f4d122e97511b521e6d4802541bc0750
 generated:
   by: llmw2/2.0.0rc1
   at: '2026-12-06T07:07:59+00:00'
 ---
 
-Sheet "Parts" of Spare Parts Price List 2026.xlsx: 8 rows, 5 columns.
+Sheet "Parts" of Spare Parts Price List 2026.xlsx: 9 rows, 5 columns.
 
 ```csv
 Code,Description,Unit,Price EUR,Notes
@@ -19,4 +19,5 @@ PK-3,Sample pump kit,each,210,
 CB-2,Calibration buffer set pH 4/7/10,set,27,
 EL-9,pH electrode,each,165,replace yearly
 SB-100,"Sample bottles 500 mL, plain",pack of 20,18,
+SB-500,"Sample bottles 500 mL, pre-acidified (metals)",pack of 20,32,"sealed, 6-month shelf life (WI-0230)"
 ```

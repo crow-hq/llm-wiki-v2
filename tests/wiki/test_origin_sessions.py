@@ -9,6 +9,11 @@ A session without `keep` (a CLI call, a batch) leaves the index empty, as before
 
 from __future__ import annotations
 
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
+
 import gc
 import os
 import sys

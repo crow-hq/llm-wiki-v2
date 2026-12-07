@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 """An upper bound of the tokens of a text, from the text alone, with no tokenizer: what keeps the prompt of an answer within the window
-of a model that cuts the start of a prompt in silence (Ollama). The bound is never under the count of the tokenizers of Granite 4.1,
-Gemma 4 and MiniCPM5 on the texts of `tests/wiki/data` (30 languages and kinds of text, `benchmarks/token_counts` makes the counts), nor on
-the 2,147 prompts of the answer measured with them. It is not tight: on English or Italian prose it is 1.4 to 1.7 times what they count.
+of a model that cuts the start of a prompt in silence (Ollama). The bound is checked against the reference tokenizers in
+`tests/wiki/data` across 30 languages and text kinds (`benchmarks/token_counts`). On English or Italian prose it is about 1.4 to 1.7
+times the tokenizer count.
 
 A kind of text it does not cover is a known limit: the tests say which.
 """
@@ -28,7 +28,7 @@ ACCENTED_SHARE = 0.003  # the share of non-ASCII letters from which a Latin text
 HEAVY_SHARE = 0.05
 ENGLISH_SHARE = 0.10  # a Latin text with less function words of English than this share of its words (and 20 words at least) is foreign
 LONG_RUN = 13  # an unbroken run of letters and digits this long (a hash, a base64 block, an identifier) is counted by its characters
-DIGIT_TOKENS, LONG_CHAR_TOKENS = 1.0, 0.85  # in it, a digit takes a token (Gemma's) and another character up to this many
+DIGIT_TOKENS, LONG_CHAR_TOKENS = 1.0, 0.85  # in it, a digit takes up to one token and another character up to this many
 WIDE_FROM = 0x0370  # from Greek on, a character takes up to this many tokens (a byte-level BPE takes more than one for it)
 WIDE_TOKENS = 1.5
 ASTRAL_FROM = 0x10000  # emoji and the rare ideographs: up to 4 bytes, a token for each in the worst case

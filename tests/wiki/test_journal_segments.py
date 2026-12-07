@@ -12,6 +12,7 @@ __copyright__ = (
 )
 
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -158,12 +159,258 @@ def test_read_from_reads_only_what_is_new(tmp_path: Path, monkeypatch: pytest.Mo
     j = new(tmp_path)
     for i in range(200):
         j.append_entry(f"e{i} " + "x" * 200)
+    if j._preparer is not None:
+        j._preparer.join(timeout=10)
     _, pos = j.read_from()
     j.append_entry("one more")
-    read = []
+    tid = threading.get_ident()
+    read: list[int] = []
     real = J._pread
-    monkeypatch.setattr(J, "_pread", lambda fd, n, off: read.append(n) or real(fd, n, off))
+
+    def counted(fd: int, n: int, off: int) -> bytes:
+        if threading.get_ident() == tid:
+            read.append(n)
+        return real(fd, n, off)
+
+    monkeypatch.setattr(J, "_pread", counted)
     got, pos = j.read_from(pos)
     assert [r.text for r in got] == [b"one more"] and sum(read) < 16 << 10  # a few bytes, not the 40 KB behind
     monkeypatch.setattr(Journal, "read", lambda self: pytest.fail("a full read"))
     assert j.read_from(pos)[0] == []
+
+
+def test_prepare_with_recycling_segment_never_deadlocks_with_rotate_or_big_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`prepare()` finishes `FLAG_RECYCLING` under `prepare.lock` without acquiring `append.lock`, keeping a single
+    global lock order (`admit.lock` -> `append.lock` -> `prepare.lock`) so concurrent `prepare()` and `_big_segment()`
+    never AB-BA deadlock."""
+    j = new(tmp_path)
+    try:
+        j.prepare()
+        j.append_entry("seed entry")
+        seg2 = seg_path(tmp_path, 2)
+        h2 = J.parse_header(J._pread_path(seg2, J.HEADER_SIZE))
+        assert h2 is not None
+        J._set_header(seg2, J.Header(h2.version, h2.number, h2.salt ^ 1, j.node_id(), J.FLAG_RECYCLING))
+
+        t1_in_zero = threading.Event()
+        t2_in_big = threading.Event()
+        real_zero = J._zero_used
+        real_big = Journal._big_segment
+
+        def hooked_zero(path: Path) -> None:
+            if path == seg2:
+                t1_in_zero.set()
+                t2_in_big.wait(timeout=3.0)
+            real_zero(path)
+
+        def hooked_big(self: Journal, need: int) -> None:
+            t2_in_big.set()
+            real_big(self, need)
+
+        monkeypatch.setattr(J, "_zero_used", hooked_zero)
+        monkeypatch.setattr(Journal, "_big_segment", hooked_big)
+
+        errors: list[BaseException] = []
+
+        def preparer() -> None:
+            try:
+                j1 = new(tmp_path)
+                try:
+                    j1.prepare()
+                finally:
+                    j1.close()
+            except BaseException as exc:
+                errors.append(exc)
+
+        def writer() -> None:
+            try:
+                assert t1_in_zero.wait(timeout=5.0), "preparer never entered _zero_used"
+                j2 = new(tmp_path)
+                try:
+                    j2.append_entry("big " + "z" * (SMALL + 4096))
+                finally:
+                    j2.close()
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=preparer, daemon=True)
+        t2 = threading.Thread(target=writer, daemon=True)
+        t1.start()
+        t2.start()
+        t1.join(timeout=8.0)
+        t2.join(timeout=8.0)
+        t1_in_zero.set()
+        t2_in_big.set()
+        assert not t1.is_alive() and not t2.is_alive(), "AB-BA deadlock between prepare() and _big_segment()"
+        assert not errors, f"concurrent journal operations failed: {errors!r}"
+        assert [p for p in j.check() if p.severity == "error"] == []
+        h2_after = J.parse_header(J._pread_path(seg2, J.HEADER_SIZE))
+        assert h2_after is None or not (h2_after.flags & J.FLAG_RECYCLING)
+    finally:
+        j.close()
+
+
+def test_finish_recycling_is_serialized_under_prepare_lock_and_never_zeroes_claimed_segment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent `finish_recycling()` calls and `prepare()`/`append()` claiming the recycled slot must be serialized
+    under `prepare.lock` so a stale recycler can never zero a segment after another writer claimed and appended to it."""
+    w = new(tmp_path)
+    try:
+        for i in range(45):
+            w.append_entry(f"seed{i} " + "x" * 3000)
+        w.prepare()
+        seg1 = seg_path(tmp_path, 1)
+        h1 = J.parse_header(J._pread_path(seg1, J.HEADER_SIZE))
+        assert h1 is not None
+        J._set_header(seg1, J.Header(h1.version, h1.number, h1.salt ^ 1, w.node_id(), J.FLAG_RECYCLING))
+
+        b_in_zero = threading.Event()
+        zero_count = 0
+        real_zero = J._zero_used
+
+        def hooked_zero(path: Path) -> None:
+            nonlocal zero_count
+            if path == seg1:
+                zero_count += 1
+                b_in_zero.set()
+                time.sleep(0.15)  # hold prepare.lock while A and C contend on prepare.lock
+            real_zero(path)
+
+        monkeypatch.setattr(J, "_zero_used", hooked_zero)
+
+        acked: list[str] = []
+        a_done: list[int] = []
+        errors: list[BaseException] = []
+
+        def run_b() -> None:
+            try:
+                jb = new(tmp_path)
+                try:
+                    jb.finish_recycling()
+                finally:
+                    jb.close()
+            except BaseException as exc:
+                errors.append(exc)
+
+        def run_a_and_c() -> None:
+            try:
+                assert b_in_zero.wait(timeout=5.0)
+                ja, jc = new(tmp_path), new(tmp_path)
+                try:
+                    a_done.append(ja.finish_recycling())
+                    jc.prepare()
+                    for n in range(200):
+                        text = f"C{n} " + "x" * 3000
+                        jc.append_entry(text)
+                        acked.append(text)
+                        hh = J.parse_header(J._pread_path(seg1, J.HEADER_SIZE))
+                        if hh is not None and hh.number > 0 and any(J._pread_path(seg1, 8192)[4096 : 4096 + 64]):
+                            break
+                    for k in range(3):
+                        text = f"Cinterest{k} " + "x" * 3000
+                        jc.append_entry(text)
+                        acked.append(text)
+                finally:
+                    ja.close()
+                    jc.close()
+            except BaseException as exc:
+                errors.append(exc)
+
+        tb = threading.Thread(target=run_b, daemon=True)
+        tac = threading.Thread(target=run_a_and_c, daemon=True)
+        tb.start()
+        tac.start()
+        tb.join(timeout=15.0)
+        tac.join(timeout=15.0)
+        assert not tb.is_alive() and not tac.is_alive()
+        assert not errors, f"concurrent recycling race failed: {errors!r}"
+        assert zero_count == 1  # only B zeroed seg1; A waited on prepare.lock and saw it already freed
+        assert a_done == [0]
+
+        fresh = new(tmp_path, writable=False)
+        try:
+            got = {e.text.decode() for e in fresh.read().entries()}
+            lost = [t for t in acked if t not in got]
+            assert lost == [], f"lost {len(lost)} acked records"
+            assert [p for p in fresh.check() if p.severity == "error"] == []
+        finally:
+            fresh.close()
+    finally:
+        w.close()
+
+
+def test_recycle_phase2_never_zeroes_segment_already_freed_and_claimed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Between `recycle()` Phase 1 (marking `FLAG_RECYCLING` under `append.lock`) and Phase 2 (zeroing under
+    `prepare.lock`), if another process calls `finish_recycling()`, claims the slot, and appends acked records,
+    Phase 2 re-reads the header under `prepare.lock`, sees the salt changed, skips `_zero_used`, and returns True."""
+    w = new(tmp_path)
+    try:
+        for i in range(45):
+            w.append_entry(f"seed{i} " + "x" * 3000)
+        w.prepare()
+        seg1 = seg_path(tmp_path, 1)
+
+        acked: list[str] = []
+        interleaved = False
+        after_interleave = False
+        zeroed_by_r = False
+        real_zero = J._zero_used
+
+        # Hook R._flock so right before R acquires prepare.lock in Phase 2, A frees seg1 and C claims & writes to it.
+        r = new(tmp_path)
+        a = new(tmp_path)
+        c = new(tmp_path)
+        try:
+            real_r_flock = r._flock
+
+            def hooked_r_flock(name: str) -> J.FileLock:
+                nonlocal interleaved, after_interleave
+                if name == "prepare.lock" and not interleaved:
+                    interleaved = True
+                    assert a.finish_recycling() == 1
+                    c.prepare()
+                    for n in range(200):
+                        text = f"C{n} " + "x" * 3000
+                        c.append_entry(text)
+                        acked.append(text)
+                        hh = J.parse_header(J._pread_path(seg1, J.HEADER_SIZE))
+                        if hh is not None and hh.number > 0 and any(J._pread_path(seg1, 8192)[4096 : 4096 + 64]):
+                            break
+                    for k in range(3):
+                        text = f"Ctail{k} " + "x" * 3000
+                        c.append_entry(text)
+                        acked.append(text)
+                    after_interleave = True
+                return real_r_flock(name)
+
+            def hooked_zero(path: Path) -> None:
+                nonlocal zeroed_by_r
+                if path == seg1 and after_interleave:
+                    zeroed_by_r = True
+                real_zero(path)
+
+            monkeypatch.setattr(r, "_flock", hooked_r_flock)
+            monkeypatch.setattr(J, "_zero_used", hooked_zero)
+            assert r.recycle(1) is True
+            assert interleaved and after_interleave
+            assert not zeroed_by_r
+        finally:
+            r.close()
+            a.close()
+            c.close()
+
+        fresh = new(tmp_path, writable=False)
+        try:
+            got = {e.text.decode() for e in fresh.read().entries()}
+            lost = [t for t in acked if t not in got]
+            assert lost == [], f"lost {len(lost)} acked records"
+            assert [p for p in fresh.check() if p.severity == "error"] == []
+        finally:
+            fresh.close()
+    finally:
+        w.close()

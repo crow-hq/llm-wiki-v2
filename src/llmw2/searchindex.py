@@ -54,7 +54,8 @@ from llmw2.agents import lexical
 from llmw2.bundle.filelock import FileLock
 from llmw2.bundle.journal import shared_bytes
 from llmw2.bundle.store import RACY_NS, Stamp, WikiStore, raw_sources, tree_key
-from llmw2.bundle.tree import arc_targets, fields_match, link_targets
+from llmw2.bundle.tree import RAW, arc_targets, fields_match, link_targets
+from llmw2.config import BUILD_WINDOW as BUILD_WINDOW
 
 SCHEMA = 6  # the layout of the file (and part of its name: a file of another schema is left alone, an older process may hold it)
 INDEX_FILE = f".llmw2/cache/search-v{SCHEMA}.sqlite"  # the postings of the notes' words, the fields of the notes and their links
@@ -71,19 +72,14 @@ WRITTEN_WAIT = 1.0  # seconds a section waits at most for the locks to put in wh
 LISTING_LOOK = 1.0
 # rows a file names in `recent` (its last writes, by generation, a generation with no row counted as one): a reader that finds the
 # file written by another process reads those rows instead of all (`_caught_up`); a write of more rows, or older writes, are read whole.
-# Measured with eight readers that search every 0.2 to 2 s, rows behind at each catch-up: filings that link and merge notes (the A1M
-# sequence) p99 54, max 57; one row a filing p99 33. 88 covers those, and stays within three pages of 512 even at one row a
-# generation (some 1.5 KB at most)
+# 88 covers concurrent filings that link and merge notes while staying within three 512-byte pages (about 1.5 KB at most).
 RECENT_IDS = 88
 # seconds a search waits for a build in the background, in whatever process of the machine: never past this long after the build
 # began, nor past this long after the search itself began (`Wiki.search`, once the wiki is open: one that began before the build, in
 # the journal, the lock or the lease, does not wait the window on top of that; `ask` counts each of its searches from its own start).
-# A build that ends within them is answered as before, from the file whole; past them a search answers at once from what the file
-# holds so far, marked partial (`NoteSearch.find`). Requirement B6 of the robots' table is a first
-# search within 5 s, the answer included: the partial answer after the wait was measured at p99 16-22 ms and 195 ms at most on 10k
-# notes, so 4.75 s leaves 250 ms for it and for the steps of the search before the wait (journal, lock), above the worst measured
-BUILD_WINDOW = 4.75
-PAGE_SIZE = 512  # a changed note touches pages at random: small pages write fewer bytes (measured at 512, 1024, 2048, 4096)
+# A build that ends within `BUILD_WINDOW` is answered from the whole file; past it, a search answers at once from what the file holds
+# so far, marked partial (`NoteSearch.find`), leaving headroom under 5 s for partial answering and pre-wait steps.
+PAGE_SIZE = 512  # a changed note touches pages at random: small pages write fewer bytes
 _K1, _B = lexical.K1, lexical.B  # read in its loops by local names: the same BM25 as `lexical.term`, its terms worked out ahead
 _MASK = (1 << 64) - 1
 _CORRUPT, _NOTADB = 11, 26  # SQLITE_CORRUPT, SQLITE_NOTADB
@@ -955,7 +951,7 @@ class SearchIndex:
             epoch, gen, began, check = _LISTED.unpack_from(self._listing, 0)
         except (ValueError, struct.error):
             return False
-        return (
+        return bool(
             check == epoch ^ gen ^ began ^ _LISTED_MASK
             and epoch == _epoch_number(self._gen[0])
             and gen <= self._gen[1]
@@ -1506,6 +1502,51 @@ class SearchIndex:
             query = f"SELECT d.rel FROM links l JOIN docs d ON d.id = l.doc WHERE l.target IN ({marks})"
             hits.update(rel for (rel,) in db.execute(query, chunk))
         return hits
+
+    def raw_citers(self, wait: float = WRITTEN_WAIT) -> dict[str, tuple[Stamp, str, list[str]]] | None:
+        """Every indexed note that cites at least one raw copy (`/raw/...`), mapped to `(stamp, doc_hash, raw_targets)` from
+        `links` and `docs` in one read transaction with no note file read. Returns None when the index is not on disk, not
+        complete (`ready`), damaged, or busy."""
+        if self._mem is not None or self.path is None or not self.path.exists():
+            return None
+        with self.held(wait) as got:
+            if not got:
+                return None
+            try:
+                return self._guarded(self._raw_citers)
+            except sqlite3.Error:
+                return None
+
+    def _raw_citers(self) -> dict[str, tuple[Stamp, str, list[str]]] | None:
+        if self._mem is not None:
+            return None
+        db = self._open()
+        if not self._is_complete(db):
+            return None
+        db.execute("BEGIN")
+        try:
+            hidden = self._hidden
+            out: dict[str, tuple[Stamp, str, list[str]]] = {}
+            prefix = f"/{RAW}/"
+            limit = f"/{RAW}0"  # '0' == chr(ord('/') + 1): range-scans only /raw/... entries in WITHOUT ROWID PK
+            for target, doc_id, rel, mtime, size, ino, doc_hash in db.execute(
+                "SELECT l.target, d.id, d.rel, d.mtime, d.size, d.ino, d.hash "
+                "FROM links l JOIN docs d ON d.id = l.doc "
+                "WHERE l.target >= ? AND l.target < ? AND d.bad = 0",
+                (prefix, limit),
+            ):
+                if doc_id in hidden:
+                    continue
+                raw = "/" + target.strip().lstrip("/")
+                entry = out.get(rel)
+                if entry is None:
+                    out[rel] = ((mtime, size, ino & _MASK), doc_hash, [raw])
+                else:
+                    entry[2].append(raw)
+        finally:
+            if db.in_transaction:
+                db.execute("COMMIT")
+        return out
 
 
 class Linked:

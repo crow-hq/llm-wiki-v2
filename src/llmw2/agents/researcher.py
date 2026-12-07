@@ -30,7 +30,7 @@ from llmw2.agents.prompts import Prompts
 from llmw2.agents.steps import CROW, WINDOW_MARGIN, StepContext, Steps, check_answer, check_select
 from llmw2.bundle.document import OKFDocumentError
 from llmw2.bundle.sheets import SHEET_CHARS, rows_for
-from llmw2.bundle.store import WikiStore
+from llmw2.bundle.store import Stamp, WikiStore
 from llmw2.bundle.tree import CHANGED_BY, Folder, Note, arcs_of, fields_match, matching
 from llmw2.config import PROMPT_ROOM, WikiConfig
 from llmw2.errors import InputError, ModelError, PromptOverWindow
@@ -52,6 +52,7 @@ REASONING_ONLY = "The notes were read, but no answer was written after the reaso
 # the last line of an answer whose search was answered while the index was being built (`Answer.partial`)
 PARTIAL_HINT = "(The search index is being built: the notes read may be incomplete.)"
 _BRACKET = re.compile(r"\[([^\[\]]+)\]")
+_UNSET: Any = object()
 _NOTE_PATH = re.compile(r"[^\s\[\];,]+\.md|" + re.escape(PENDING) + r"[\w-]+")  # a note, or an entry not filed yet (`Wiki.search`)
 
 
@@ -120,6 +121,7 @@ class Researcher:
         self._partial: str | None = None  # a search of this answer ran while the index was being built (`Found.partial`)
         self._found: list[Note] = []  # the notes the searches of this answer found, in their order (`answer_sources`)
         self._wiki: list[Note] | None = None  # the notes of the wiki whose sources this answer reads (`answer_sources`), once loaded
+        self._citers: dict[str, tuple[Stamp, str, list[str]]] | Any | None = _UNSET  # `SearchIndex.raw_citers()` for this answer
         self._there: dict[str, bool] = {}  # whether a note an update arc names is in the wiki, for this answer (`_with_status`)
         # the conflict question asked on the notes the search found, beside their reordering (`_conflict_ahead`); None: not asked yet
         self._ahead: Future[float] | None = None
@@ -145,6 +147,7 @@ class Researcher:
         self._partial = None
         self._found = []
         self._wiki = None
+        self._citers = _UNSET
         self._there = {}
         self._ahead = None
         self._question = question
@@ -331,6 +334,14 @@ class Researcher:
         hints = len(revisions.HISTORY_HINT) + len(conflicts.CONFLICT_HINT) + 4
         return self.cfg.effective_read_chars - PROMPT_ROOM - len(question) - more - hints - self._shrink
 
+    def _raw_citers(self, root: Folder | None, where: dict[str, Any] | None) -> dict[str, tuple[Stamp, str, list[str]]] | None:
+        """Per-note raw citations from the complete on-disk `SearchIndex`, cached for this answer; None when unavailable or unnecessary."""
+        if root is not None or where or self._partial is not None or self.search is None:
+            return None
+        if self._citers is _UNSET:
+            self._citers = self.search.index.raw_citers()
+        return cast(dict[str, tuple[Stamp, str, list[str]]] | None, self._citers)
+
     def _with_sources(
         self, question: str, notes: list[Note], root: Folder | None, more: int = 0, where: dict[str, Any] | None = None
     ) -> list[Note]:
@@ -338,30 +349,36 @@ class Researcher:
         (`reading.with_passages`): the latest raw copy of each origin they cite, a copy removed or of a spreadsheet left out (its rows have
         their own way in, `_with_rows`), ranked by BM25 on the question alone over the passages of all of them (the index on disk,
         `passageindex.PassageIndex`), each read under the first note that cites it: the notes read, then the others the search found, then
-        those of the wiki (`root`, the tree `where` keeps; loaded when the answer did not load it), so that a fact a note left out is read
-        even when the note is not found. The passages are ranked on what the question asks (`reading.focus`); the sources of a set it names
-        by a date, or a single source it names (`subset.named`), get a passage each first. Each passage goes through the wiki's `redact`. A
-        copy that cannot be read is left out (traced). No more characters than the notes alone, and no more pieces than the notes as found
-        less the instructions the options add to the answer's template; the decision is traced when a passage is read. A note read only for
-        its passages brings the notes of the later documents that changed it (`_with_updates`, `where` keeps them) inside the same room:
-        they are added to the notes as found and the whole is composed again. When the index's file fails (locked by another program
-        past its wait, a full disk, an I/O error) the answer goes on without it: the passages of the copies of the notes found, read now
-        (`Sources.read`), traced as a fallback; and so it does while the index is being made (a wiki that never had it, a raw folder
-        changed by another program), once MAKING_S seconds of the answer went to making it, counted from when the copies are first
-        looked for (the tree loaded) and only for the work to do: an index whole never makes the answer fall back. What was made is kept
-        for the next."""
+        those of the wiki (`root`, the tree `where` keeps; validated against `SearchIndex` without loading every note when complete, else
+        loaded), so that a fact a note left out is read even when the note is not found. The passages are ranked on what the question asks
+        (`reading.focus`); the sources of a set it names by a date, or a single source it names (`subset.named`), get a passage each first.
+        Each passage goes through the wiki's `redact`. A copy that cannot be read is left out (traced). No more characters than the notes
+        alone, and no more pieces than the notes as found less the instructions the options add to the answer's template; the decision is
+        traced when a passage is read. A note read only for its passages brings the notes of the later documents that changed it
+        (`_with_updates`, `where` keeps them) inside the same room: they are added to the notes as found and the whole is composed again.
+        When the index's file fails (locked by another program past its wait, a full disk, an I/O error) the answer goes on without it: the
+        passages of the copies of the notes found, read now (`Sources.read`), traced as a fallback; and so it does while the index is being
+        made (a wiki that never had it, a raw folder changed by another program), once MAKING_S seconds of the answer went to making it,
+        counted from when the copies are first looked for and only for the work to do: an index whole never makes the answer fall back.
+        What was made is kept for the next."""
         until: float | None = None
+        citers = self._raw_citers(root, where)
 
         def made(store: WikiStore, pool: Sequence[Note]) -> tuple[list[reading.Copy], int]:
             nonlocal until
-            if until is None:  # after the tree is loaded: its time is not the index's
+            if until is None:  # after the tree is loaded (or citers fetched): its time is not the index's
                 until = time.monotonic() + MAKING_S
-            got = self.sources.copies(store, pool, until)
+            if citers is not None:
+                got = self.sources.copies_indexed(store, pool, citers, with_status=self._with_status, until=until)
+            else:
+                got = self.sources.copies(store, pool, until)
             self.sources.passages.ready(got[0], until)
             return got
 
         try:
-            return self._sourced(question, notes, root, more, where, made, self.sources.passages.best, indexed=True)
+            return self._sourced(
+                question, notes, root, more, where, made, self.sources.passages.best, indexed=True, fast=citers is not None
+            )
         except Making as e:
             log.info("the passages' index is being made, the answer reads the sources of the notes found without it: %s", e)
             self.ctx.decide("answer_sources", "code", "the passages' index is being made: the sources of the notes found", fallback=True)
@@ -369,7 +386,7 @@ class Researcher:
             log.warning("the passages' index failed, the answer reads the sources of the notes found without it: %s", e)
             said = f"the passages' index failed ({type(e).__name__}): the sources of the notes found"
             self.ctx.decide("answer_sources", "code", said, fallback=True)
-        return self._sourced(question, notes, None, more, where, self.sources.read, None, indexed=False)
+        return self._sourced(question, notes, None, more, where, self.sources.read, None, indexed=False, fast=False)
 
     def _sourced(
         self,
@@ -382,14 +399,21 @@ class Researcher:
         best: Callable[[str, Sequence[reading.Copy], int], list[tuple[reading.Copy, int, str]]] | None,
         *,
         indexed: bool,
+        fast: bool = False,
     ) -> list[Note]:
         """`_with_sources` with the copies `sourced` gives and the ranking `best` (None: `reading.best_passages` on their text); with
-        `indexed` false, only the notes found are read for passages (no wiki loaded) and no subset is named (no fields kept)."""
+        `indexed` false, only the notes found are read for passages (no wiki loaded) and no subset is named (no fields kept). With `fast`
+        true, the remaining wiki notes come lazily from `SearchIndex.raw_citers` via `Sources.copies_indexed`, without calling
+        `store.load()`."""
         pool = list(notes)
         seen = {n.rel for n in pool}
-        if indexed and self._wiki is None:  # once an answer: a prompt over the window composes the notes again
-            self._wiki = (root if root is not None else self.store.load()).all_notes()
-        for note in self._with_status([*self._found, *(self._wiki or [])] if indexed else self._found):
+        if indexed and not fast:
+            if self._wiki is None:  # once an answer: a prompt over the window composes the notes again
+                self._wiki = (root if root is not None else self.store.load()).all_notes()
+            extra = [*self._found, *self._wiki]
+        else:
+            extra = self._found
+        for note in self._with_status(extra):
             if note.rel not in seen:
                 seen.add(note.rel)
                 pool.append(note)

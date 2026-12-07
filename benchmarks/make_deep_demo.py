@@ -1,15 +1,23 @@
+# Copyright 2026 Federico Cesarini, Marco Sassarini
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 """Build the deep demo wiki (`benchmarks/corpus/deep/base/`) and the growth part of the deep corpus. No model, free.
 
     python benchmarks/make_deep_demo.py           # rebuild corpus/deep/base from benchmarks/corpus/coffee-demo, and the 30 growth documents
     python benchmarks/make_deep_demo.py --check   # only check what is there
 
-The deep base holds the same 22 notes and `about-this-demo.md` as the demo, in a tree of three levels (FOLDERS and
+The deep base holds the same 22 notes and `about-this-demo.md` as `benchmarks/corpus/coffee-demo`, in a tree of three levels (FOLDERS and
 NOTES below). It is written with the library's own store (folders, indexes, log), every relative link between notes
 is rewritten to the notes' new places, and `check()` must pass. `corpus/deep/` also holds the 30 growth documents with
 their labels remapped to the deep tree (`remap_labels`); `make_deep_corpus.py` adds twelve documents of its own.
 """
 
 from __future__ import annotations
+
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
 
 import argparse
 import json

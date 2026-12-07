@@ -5,7 +5,7 @@
 
     wiki/
       index.md        root index (frontmatter: okf_version "0.2")
-      log.md          newest-first change log
+      log.md          oldest-first change log
       raw/            copies of every ingested source (type: Source): never edited, except that
                       `mark_origin_removed` adds a `removed` timestamp to the frontmatter
       <note>.md       type: Note, title, description (the one-line summary), tags, generated, sources
@@ -51,6 +51,7 @@ from llmw2.bundle.document import DELIMITER, OKFDocument, OKFDocumentError, read
 from llmw2.bundle.filelock import FileLock, WaitBudget
 from llmw2.bundle.files import SUFFIXES
 from llmw2.bundle.origin import Origin, OriginRecord, content_hash
+from llmw2.bundle.origin_index import RACY_NS as RACY_NS
 from llmw2.bundle.origin_index import OriginIndex
 from llmw2.bundle.tree import (
     CLOSED,
@@ -62,7 +63,6 @@ from llmw2.bundle.tree import (
     SOURCE_TYPE,
     Folder,
     Note,
-    Stamp,
     arcs_remapped,
     arcs_without,
     dead_links_to_text,
@@ -81,6 +81,9 @@ from llmw2.bundle.tree import (
     split_see_also,
     stamp_of,
     subfolder_of,
+)
+from llmw2.bundle.tree import (
+    Stamp as Stamp,
 )
 from llmw2.errors import InputError, NoteChanged, WikiError
 
@@ -197,8 +200,6 @@ def _entry(title: str, link: str, text: str) -> str:
     return f"* [{title}]({link})" + (f" - {text}" if text else "")
 
 
-RACY_NS = 2_000_000_000  # a file this recent is read again: two writes in one clock tick can leave the same time and size
-
 Stamps = tuple["array[int]", "array[int]"]  # the stamps of a folder's notes (`_kept_stamps`)
 STALE = -2  # the time of a kept folder that no folder has: the next load lists it again
 _U64 = (1 << 64) - 1
@@ -271,6 +272,7 @@ class WikiStore:
         self.actor = actor
         self._origins = OriginIndex(self.root)
         self._parsed: dict[str, _Parsed] = {}  # note path -> what its file held, as of the last load
+        self._parsed_epoch = 0  # bumped on `_delete` so a concurrent unlocked `load`/`note_at`/`folder_at` never restores evicted entries
         # a batch (`session`): the folders as the last load built them, by path, with the modification time of the folder
         # then, and the notes read while still recent (read again at the next load)
         self._depth = 0
@@ -573,9 +575,13 @@ class WikiStore:
                     live = {str(n.path) for n in root.all_notes()}
                     self._parsed = {w: p for w, p in list(self._parsed.items()) if w in live}
                 return root
+        with self._session_guard:
+            epoch = self._parsed_epoch
         seen: dict[str, _Parsed] = {}  # what this load met, so the cache never outgrows the wiki
         folder = self._load_folder(self.root, "", "", None, seen)
-        self._parsed = seen
+        with self._session_guard:
+            if self._parsed_epoch == epoch:
+                self._parsed = seen
         return folder
 
     @property
@@ -690,6 +696,9 @@ class WikiStore:
         except (FileNotFoundError, NotADirectoryError):
             return None
         folder = Folder(path, "/".join(parts))
+        with self._session_guard:
+            epoch = self._parsed_epoch
+        seen: dict[str, _Parsed] = {}
         descriptions: dict[str, str] | None = None
         for entry in entries:  # as `_load_folder` lists a folder
             name = entry.name
@@ -708,8 +717,12 @@ class WikiStore:
                     descriptions = _descriptions(path)
                 folder.subfolders.append(Folder(Path(entry.path), child_rel, descriptions.get(name, ""), parent=folder))
             elif name.endswith(".md") and name not in (INDEX, LOG):
-                if (note := self._note_of(entry.path, child_rel, folder, st, stamp_of(st), self._parsed)) is not None:
+                if (note := self._note_of(entry.path, child_rel, folder, st, stamp_of(st), seen)) is not None:
                     folder.notes.append(note)
+        if seen:
+            with self._session_guard:
+                if self._parsed_epoch == epoch:
+                    self._parsed.update(seen)
         return folder
 
     def notes_at(self, rels: Iterable[str], folders: dict[str, Folder | None]) -> list[Note]:
@@ -894,11 +907,22 @@ class WikiStore:
         try:
             st = os.stat(where)
         except OSError:  # gone: what was parsed of it is of no use any more
-            self._parsed.pop(where, None)
+            with self._session_guard:
+                self._parsed.pop(where, None)
             return None
         if not stat.S_ISREG(st.st_mode):
             return None
-        return self._note_of(where, rel, None, st, stamp_of(st), self._parsed)
+        with self._session_guard:
+            epoch = self._parsed_epoch
+        seen: dict[str, _Parsed] = {}
+        note = self._note_of(where, rel, None, st, stamp_of(st), seen)
+        with self._session_guard:
+            if self._parsed_epoch == epoch:
+                if where in seen:
+                    self._parsed[where] = seen[where]
+                else:
+                    self._parsed.pop(where, None)
+        return note
 
     # -- writing --------------------------------------------------------------
 
@@ -1419,7 +1443,7 @@ class WikiStore:
             core = f"{head['verb']}{PURGED}".encode(enc)
             room = len(kept) - len(core) - len(tail)
             if room < 0:
-                return self._scrub_log_whole(path, wanted)
+                return self._scrub_log_whole(path, wanted, kept_paths)
             new = core + b" " * room + tail
             if new != kept:
                 edits.append((start, kept, new))
@@ -1429,17 +1453,29 @@ class WikiStore:
             self._log = logfile.LogTail()  # the tail of the file may be a line that changed
         return len(edits)
 
-    def _scrub_log_whole(self, path: Path, wanted: list[str]) -> int:
+    def _scrub_log_whole(self, path: Path, wanted: list[str], kept_paths: Collection[str] = ()) -> int:
         """`scrub_log` for a log with a line too short to be overwritten in place: the file is written whole, lines of their own length.
         Counted in `log_rewrites` and said in the log of the library: it costs the whole file, as before the lines were written in place."""
         self.log_rewrites += 1
         log.warning("log.md has a line too short to be purged in place: the file is written whole")
         found = re.compile("|".join(re.escape(n) for n in wanted))
+        spared = {p.lstrip("/") for p in kept_paths}
         lines = read_utf8_or_latin1(path).splitlines()
         changed = 0
         for i, line in enumerate(lines):
             head = _LOG_LINE.match(line)
-            if head is not None and found.search(line) is not None:
+            if head is None:
+                continue
+            matched = False
+            for m in found.finditer(line):
+                if spared and m.group(0).startswith("[") and m.group(0).endswith("]("):
+                    close = line.find(")", m.end())
+                    target = line[m.end() : close].split("#")[0] if close >= 0 else ""
+                    if target.lstrip("/") in spared:
+                        continue
+                matched = True
+                break
+            if matched:
                 by = _LOG_BY.search(head["text"])
                 lines[i] = f"{head['verb']}{PURGED}{by[0] if by else ''}"
                 changed += lines[i] != line
@@ -1560,8 +1596,12 @@ class WikiStore:
         notes = {n.rel: n for n in root.all_notes()}
         plan: list[tuple[Note, Folder, str]] = []
         reserved: dict[str, set[str]] = {}
+        seen_sources: set[str] = set()
         for rel, folder_rel in moves:
             old = rel.strip().lstrip("/")
+            if old in seen_sources:
+                raise InputError(f"duplicate note /{old} in move_notes")
+            seen_sources.add(old)
             note = notes.get(old)
             if note is None or note.folder is None:
                 raise InputError(f"no note at /{old}: only notes of the tree can be moved, not the index, log, sources or archive")
@@ -1805,11 +1845,11 @@ class WikiStore:
                 self.append_log("Deleted note", f"{note.title} ({note.rel})")
                 return deleted
         root = root if root is not None else self.load()
-        note = next((n for n in root.all_notes() if n.rel == wanted), None)
-        if note is None:
+        target_note = next((n for n in root.all_notes() if n.rel == wanted), None)
+        if target_note is None:
             raise FileNotFoundError(rel)
-        deleted = self._delete(root, [note], [])
-        self.append_log("Deleted note", f"{note.title} ({note.rel})")
+        deleted = self._delete(root, [target_note], [])
+        self.append_log("Deleted note", f"{target_note.title} ({target_note.rel})")
         return deleted
 
     def delete_folder(self, rel: str, *, root: Folder | None = None) -> Deleted:
@@ -1882,6 +1922,7 @@ class WikiStore:
         gone_notes = {n.rel for n in notes}
         gone_dirs = [f.rel for f in folders]
         with self._session_guard:  # a `load` in another thread fills the cache under it too
+            self._parsed_epoch += 1
             for gone_note in [*notes, *(n for top in folders for n in top.all_notes())]:
                 self._parsed.pop(str(gone_note.path), None)  # what was deleted is kept in no cache (a purge leaves no text behind)
 

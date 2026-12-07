@@ -39,10 +39,22 @@ is in src/llmw2/web/vendor/fonts/OFL.txt:
 - IBM Plex Sans, Copyright 2019 IBM Corp.
 
 Everything else (Copyright 2026 Federico Cesarini, Marco Sassarini): src/llmw2/
-(outside web/vendor/), tests/wiki/, docs/wiki/, Dockerfile, docker-compose.yml,
-.env.example, NOTICE, CITATION.cff, and the modifications to the files carried
-over from OKF, is licensed under the GNU Affero General Public License v3.0 or
-later (AGPL-3.0-or-later), whose text is in LICENSE.
+(outside web/vendor/), tests/wiki/, docs/, docs/assets/, src/llmw2/web/img/,
+Dockerfile, docker-compose.yml, .env.example, NOTICE, CITATION.cff, and the
+modifications to the files carried over from OKF, is licensed under the GNU
+Affero General Public License v3.0 or later (AGPL-3.0-or-later), whose text is
+in LICENSE.
+
+Images and animations in docs/assets/ and src/llmw2/web/img/ are original assets
+created for this project by the authors (Copyright 2026 Federico Cesarini, Marco
+Sassarini, AGPL-3.0-or-later; see also REUSE.toml).
+
+External benchmark references: benchmarks/mhrag/ references the MultiHop-RAG
+dataset (https://github.com/yixuantt/MultiHop-RAG), whose dataset is published
+under ODC-BY 1.0 (Open Data Commons Attribution License 1.0; the repository
+carries no separate LICENSE file) and whose underlying news articles remain
+subject to their publishers' copyright. The dataset is not redistributed in
+this repository.
 
 Code of conduct: CODE_OF_CONDUCT.md is adapted from the Contributor Covenant 2.1
 (https://www.contributor-covenant.org), Creative Commons Attribution 4.0

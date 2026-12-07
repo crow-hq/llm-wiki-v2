@@ -190,10 +190,12 @@ def _follow(report: BatchReport, moved: list[tuple[str, str]]) -> None:
 
 
 def _raw_item(fm: dict[str, Any], text: str) -> Item:
-    """A raw copy as an item to file again: the text as it was ingested, with its title, origin and resource."""
+    """A raw copy as an item to file again: the text as it was ingested, with its title, origin, resource and event time."""
     filename = f"{str(fm.get('title') or 'untitled').replace('/', ' ')}.md"  # the title is title_of(filename) again
     resource = fm.get("resource") if isinstance(fm.get("resource"), str) else None
-    return Item(filename, text=text, origin=_origin_of(fm), resource=resource)
+    event_at = fm.get("event_at") if isinstance(fm.get("event_at"), str) else None
+    event_day = fm.get("event_day") if isinstance(fm.get("event_day"), str) else None
+    return Item(filename, text=text, origin=_origin_of(fm), resource=resource, event_at=event_at, event_day=event_day)
 
 
 _SourceOf = Callable[[StepContext], Source]
@@ -458,10 +460,10 @@ class Wiki:
         of the log.
 
         The queue limit (`QUEUE_LIMIT`) counts the entries that are open and the ones given up (X, after three failures that belong to the
-        entry): those are never filed and nobody resolves them yet, so a system with no operator, whose entries keep failing, ends with a
-        full queue and a memory that refuses new entries (`FailedBacklog`, a `QueueFull`; nothing is dropped silently). `status()` warns
-        as they accumulate. Entries open or given up that hold more than half a segment of text (8 MiB at 16 MiB segments) stop
-        the reuse of the journal behind them (`status` and `check` say so) until it is done.
+        entry): those are never filed again, so a system with no operator whose entries keep failing ends with a full queue and a memory
+        that refuses new entries (`FailedBacklog`, a `QueueFull`; nothing is dropped silently). `purge(key)` (or MCP `forget`) removes
+        individual failed entries by key, and `status()` warns as they accumulate. Entries open or given up that hold more than half a
+        segment of text (8 MiB at 16 MiB segments) stop the reuse of the journal behind them (`status` and `check` say so) until it is done.
 
         `timeout` bounds the wait for room when the queue is full: `REMEMBER_WAIT` (0.2 s) by default, None to wait as long as entries are
         being filed. Then `QueueFull`: NOT saved, nothing written, with `queue`, `queue_limit`, `oldest_s` and `retry_after_s`. The room
@@ -519,7 +521,7 @@ class Wiki:
                 # the entries given up fill the queue (in number or in bytes): waiting brings no room, and nothing is dropped silently
                 raise FailedBacklog(
                     f"NOT saved: nothing was written. {failed} entries were given up ({given_bytes} bytes) and fill the queue; their "
-                    "text stays in the journal; no call clears them yet, so remembering resumes only when one does (a later step)",
+                    "text stays in the journal; remove individual failed entries by key with purge(key) (or forget) to free room",
                     queue=hub.open_n + failed,
                     queue_limit=_filer.QUEUE_LIMIT,
                 )
@@ -528,11 +530,7 @@ class Wiki:
         ident = secrets.token_hex(8)  # the entry's id: counted among this process's own entries as it is admitted
         busy = False  # the last attempt found the journal's admission held for the whole of its wait
 
-        def admit() -> None:
-            check()
-            hub.mine[ident] = name
-
-        def check() -> None:
+        def check_room() -> None:
             # Under the journal's admission lock, which only the entries of `remember` take, the room is checked again against the tail,
             # so that callers of several processes never pass the check together; the filer's records never wait for it. No read when the
             # shared tail hint says nothing was written since this process's, or so little that there is room even if all of it were new
@@ -555,6 +553,10 @@ class Wiki:
             hub.refresh()
             if not room():
                 raise _NoRoom
+
+        def admit() -> None:
+            check_room()
+            hub.mine[ident] = name
 
         # the filer is told whose models to use before the entry is written: a filer of another wiki of this process, idle, that reads
         # the journal meanwhile would otherwise file it with that wiki's models
@@ -1207,7 +1209,9 @@ class Wiki:
                     data = item.fetch()
                 text = check_extract(self.steps.extract(ctx, data, item.filename))
             name = PurePath(item.filename).name if item.text is None else None  # a sheet or a text is shown as before
-            return Source(text, title_of(item.filename), link, item.origin, dict(item.fields), name)
+            return Source(
+                text, title_of(item.filename), link, item.origin, dict(item.fields), name, event_at=item.event_at, event_day=item.event_day
+            )
 
         return source
 
@@ -1237,6 +1241,8 @@ class Wiki:
                 origin=replace(item.origin, id=f"{item.origin.id}#{name}") if item.origin else None,
                 resource=item.resource or (item.origin.link if item.origin else None) or item.filename,
                 fields=dict(item.fields),
+                event_at=item.event_at,
+                event_day=item.event_day,
             )
             for name, text in found
         ]
@@ -1331,7 +1337,9 @@ class Wiki:
         (`Filer.answers`), and it tells the filer the tree it read, so that the route of the next entry is asked meanwhile
         (`Filer.rehearse_next`)."""
         librarian = self.librarian(fixed=fixed)
-        filer = filing.hub.filer if filing is not None else None
+        if filing is None:
+            return librarian
+        filer = filing.hub.filer
         if filer is None or filer is not threading.current_thread() or not self._rehearses():
             return librarian
         if (answers := filer.answers(filing.entry)) is not None:
@@ -1444,9 +1452,10 @@ class Wiki:
         through `redact` as the hit's title and summary. A note rewrites its sources: a caller that reads the hits instead of asking gets
         the facts the rewriting left out. The order of the hits does not change, and no model is called; a pending entry has none.
 
-        BM25 on each note (title, summary and body, without See also). With an `embedder` the first `k - 1` come from the
-        nearest by meaning and one from BM25, no note twice, the rest filled in the order of meaning; the vectors are kept
-        in the bundle under the hash of the note, so a search embeds only the notes new or changed since.
+        BM25 on each note (title, summary and body, without See also). With an `embedder`, word and meaning rankings are combined
+        by Reciprocal Rank Fusion (`fusion="rrf"`, the default), priming the top word and meaning hits; with `fusion="slots"`, the
+        first `k - 1` come from the nearest by meaning and one from BM25, no note twice, the rest filled in the order of meaning.
+        The vectors are kept in the bundle under the hash of the note, so a search embeds only the notes new or changed since.
 
         The words of the notes are kept in an index file of the bundle (`.llmw2/cache/search-v<schema>.sqlite`), shared by every process on
         the wiki: a search lists the wiki's files and reads only the notes new or changed since. The file is a cache, never the
@@ -2157,6 +2166,8 @@ class Wiki:
         """Empty the wiki: every note, folder, raw copy and archived version, and the sync cursors. Cannot be undone."""
         with self.store.lock(undo=False):  # moves or deletes whole folders: not covered by the undo log
             tomb = self._mark_journal(None)  # every raw copy goes: the journal's done entries go too
+            self._search.close()
+            self._sources.close()
             deleted = self.store.clear()
         self._close_journal(tomb, deleted)
         return deleted
@@ -2252,7 +2263,7 @@ class Wiki:
             kh = _filer.key_hash(_entry_key(key))
             left = next((t for t in hub.forgets() if t.forget is not None and t.forget.get("kh") == kh), None)  # a purge cut before
             # a purge of the key whose files are done already leaves nothing to do here: its journal is the filer's (or the close's)
-            if not queued and not self._raws_of(key) and (left is None or left.forget.get("files")):
+            if not queued and not self._raws_of(key) and (left is None or (left.forget is not None and left.forget.get("files"))):
                 return None
             tomb: list[str] = []
 
@@ -2463,14 +2474,14 @@ class Wiki:
         if others:
             with self.store.written_later():  # the index takes them at the end of the purge (`NoteSearch.forget`), within its wait
                 try:
-                    done = self.ingest_many([item for item, _ in others], plan=False)
+                    refiled = self.ingest_many([item for item, _ in others], plan=False)
                 except LockBusy as e:  # the wait ran out outside the filing of a document: none is counted filed, all keep their copies
-                    done = BatchReport(not_done=[item for item, _ in others], stopped=str(e))
-            report.stopped = done.stopped
-            report.errors = [(_named(item), str(r)) for item, r in done.results if isinstance(r, Exception)]
-            report.errors += [(_named(item), "not filed: the run stopped") for item in done.not_done]
-            report.filed = [r.note for _, r in done.results if isinstance(r, IngestResult) and r.note]
-            filed = {id(item) for item, r in done.results if isinstance(r, IngestResult)}
+                    refiled = BatchReport(not_done=[item for item, _ in others], stopped=str(e))
+            report.stopped = refiled.stopped
+            report.errors = [(_named(item), str(r)) for item, r in refiled.results if isinstance(r, Exception)]
+            report.errors += [(_named(item), "not filed: the run stopped") for item in refiled.not_done]
+            report.filed = [r.note for _, r in refiled.results if isinstance(r, IngestResult) and r.note]
+            filed = {id(item) for item, r in refiled.results if isinstance(r, IngestResult)}
         try:
             self._purged(key, report, others, filed, elsewhere)
         except LockBusy as e:  # the purge's wait is over: the raw copies those had before stay, no note cites them

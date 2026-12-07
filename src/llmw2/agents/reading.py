@@ -16,6 +16,7 @@ __copyright__ = (
 
 import re
 import sys
+import threading
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields, replace
@@ -186,15 +187,64 @@ PASSAGE_LABEL = "Source excerpt ({day}):"  # the line before a passage, read und
 PASSAGE_UNDATED = "Source excerpt:"  # the line before a passage of a source with no day
 
 
-@dataclass(frozen=True)
 class Copy:
     """A raw copy whose passages an answer may read (`with_passages`): its path ("/raw/…"), its text (`best_passages`; "" for the
     index on disk, `passageindex.PassageIndex`, which has it), and the note it is read under: the first note found that cites it, else
-    the first of the wiki."""
+    the first of the wiki. When built lazily from the search index, the note is loaded on demand (`resolve` / `note`) only for
+    winning passages or uncached `said`, while `body_hash` carries the cached digest of the note's main body."""
 
-    raw: str
-    text: str
-    note: Note
+    __slots__ = ("_body_hash", "_load", "_lock", "_note", "raw", "text")
+
+    def __init__(
+        self,
+        raw: str,
+        text: str,
+        note: Note | None = None,
+        *,
+        load: Callable[[], Note | None] | None = None,
+        body_hash: bytes | None = None,
+    ) -> None:
+        if note is None and load is None:
+            raise ValueError("Copy requires either note or load")
+        self.raw = raw
+        self.text = text
+        self._note = note
+        self._load = load
+        self._lock: threading.Lock | None = None if note is not None else threading.Lock()
+        self._body_hash = body_hash
+
+    @property
+    def body_hash(self) -> bytes | None:
+        return self._body_hash
+
+    def resolve(self) -> Note | None:
+        """Load the note if lazy and not loaded yet; None when the note disappeared from disk. Thread-safe."""
+        if self._note is not None or self._load is None:
+            return self._note
+        lock = self._lock
+        if lock is None:
+            return self._note
+        with lock:
+            if self._note is None and self._load is not None:
+                loader = self._load
+                self._note = loader()
+                self._load = None
+            return self._note
+
+    @property
+    def note(self) -> Note:
+        resolved = self.resolve()
+        if resolved is None:
+            raise FileNotFoundError(f"note for {self.raw} is no longer on disk")
+        return resolved
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Copy):
+            return NotImplemented
+        return (self.raw, self.text, self.resolve()) == (other.raw, other.text, other.resolve())
+
+    def __hash__(self) -> int:
+        return hash((self.raw, self.text, self.resolve()))
 
 
 def _segments(text: str) -> list[tuple[str, bool]]:

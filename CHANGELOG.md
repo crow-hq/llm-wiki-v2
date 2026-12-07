@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - 2026-12-07
 
 ### Upgrading from 1.x
 
@@ -108,7 +108,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to three seconds for each megabyte of raw copies, and takes about two and a half times the raw copies on disk; from then on a raw copy is split
   and counted when it is saved, and again only when its file changes, and which passages a note already says is worked out when the note
   is written (`llmwiki2 index` does it for the whole wiki, so that no first answer does). An answer reads the postings of the question's
-  words alone, so it holds in memory what it ranks, not the index. Every answer loads the tree of the wiki to see what its notes cite. A
+  words alone, so it holds in memory what it ranks, not the index. When the search index is complete, an answer reads only the
+  selected notes and winning passage notes rather than loading the full tree (falling back to loading the tree while the search index
+  is absent or partial). A
   raw copy that cannot be read (held by another program, not text) is left out, traced, and tried again once its file changes; one
   that cannot be read when what its note says of it is worked out keeps all its passages, and nothing of it is kept. When the index
   file fails (locked by another program past its wait, a full disk, an I/O error) the answer, or the search, goes on without it: the
@@ -133,9 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   notes were read, but no answer was written after the reasoning." and the decision `answer_reasoning` as a fallback. The output cap
   stays that of an answer. Off by default: the prompts and the decision hash are those of before. It asks more output and is slower, so
   it is an option to try on the model in use (a small local reader did worse with it), not a recommendation.
-- `llmw2.agents.tokens.token_bound(text)`: a bound of the tokens of a text from the text alone, never under the count of the tokenizers
-  of Granite 4.1, Gemma 4 and MiniCPM5 on texts of 30 kinds of language and data, and 42 held out (`tests/wiki/test_token_bound.py`;
-  `benchmarks/token_counts` makes the counts from the GGUF files).
+- `llmw2.agents.tokens.token_bound(text)`: a bound of the tokens of a text from the text alone, checked against reference tokenizers
+  across 30 kinds of language and data plus holdout texts (`tests/wiki/test_token_bound.py`; `benchmarks/token_counts`).
 - `errors.PromptOverWindow`, and `StepContext.window`: where the window is known, the prompt of an answer that the bound says
   does not fit is not sent.
 - Update arcs, in CROW with a classifier: whether a document filed amends, replaces or withdraws the document of an earlier note,
@@ -166,10 +167,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys reads as before, so a 1.x wiki reads the same until a document adds an arc; classic mode, or CROW without a classifier, asks
   and writes nothing.
 - `docs/reliability.md`: how `remember`'s confirmation, the process kills, many agents on one folder, `forget`, a search while
-  others write and the first calls on a large wiki are tested, with every figure's conditions, what it does not show and what is
-  not public yet. On a 50,000-note wiki with its index built, a new process makes its first search in 0.67 s (28.3 s with 1.0.5)
-  and its first `delete_note` in 0.58 s (25.9 s), with test stubs for the models; its first answer with `answer_sources` on still
-  reads every note (a known limit, listed there).
+  others write and the first calls on a large wiki are tested, with every figure's conditions and what it does not show.
+  On a 50,000-note wiki with its index built, a new process makes its first search in 0.67 s (28.3 s with 1.0.5)
+  and its first `delete_note` in 0.58 s (25.9 s), with test stubs for the models.
+- The passage index (`.llmw2/cache/passages-v1.sqlite`) stores each raw copy's default note and cached `said` hashes (validated against
+  the search index without storing note paths or titles in plaintext) so the first `ask` with `answer_sources` on reads only the selected
+  notes and winning passage notes instead of loading every note in the wiki when the search index is complete.
 - The page's Brain is a living deep field drawn on a canvas in the form of a brain: folders as glowing clusters placed inside it,
   notes as tiles with the kind of their file and, close up, as cards with their date and state, links as filaments, update arcs as
   chains labelled amended, replaced or withdrawn, with lights running along them. Zooming goes in one move from the brain's form
@@ -198,6 +201,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confident wrong answers, and an answer reads more text and costs more. The same file says how much the library has been tested.
 - `docs/configuration.md`, `docs/http-api.md`, `docs/on-disk-format.md`, `docs/troubleshooting.md`, `docs/library-extra.md`:
   the full tables and guides the README used to carry.
+- Runnable examples for whoever builds on the library, in `examples/`: `agent_memory.py`, `search_no_model.py`, `custom_providers.py`,
+  `errors_and_budget.py`, `areas_and_moves.py`, `batch_report.py`, `update_arcs.py`, `http_client.py`, `mcp_agent_workflow.py` and
+  `mcp_pretask_check.py`. Each runs with no key (the models are small stand-ins that subclass the real clients; `http_client.py` talks
+  to the server on 127.0.0.1; `mcp_agent_workflow.py` imports a docs folder, counts what the MCP connection and each step put in the
+  context, and runs sessions one after the other and at once on one wiki; `mcp_pretask_check.py` runs the check an agent makes before a
+  task, for decisions that were replaced and notes that disagree) and is run by the tests. The library guide lists them with what each
+  shows; its method table, results and errors table now include the memory calls (`remember`, `drain`, `status`, `receipt`) and the
+  errors they raise. The memory guide has the two blocks for `CLAUDE.md` or `AGENTS.md` these two examples export.
 
 ### Changed
 
@@ -356,6 +367,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `search`, `ask` and `read_note` show it as `pending:<id>` until the index has its note, as they show one still queued. It was
   found by neither: the entry was closed and its text dropped, and the index being built did not hold its note yet. A memory whose
   note was deleted (`delete_note`, `delete_folder`, `clear`) or forgotten (`purge`) is never shown again.
+- Journal segment recycling (`prepare`, `finish_recycling`, and `recycle` phase 2) now serializes zeroing and freeing `FLAG_RECYCLING`
+  segments under `prepare.lock` alone, keeping a single global lock order (`admit.lock` -> `append.lock` -> `prepare.lock`): this
+  prevents both AB-BA deadlocks with segment rotation and a race where a stale recycler could zero a segment already claimed by
+  another writer.
+- Concurrency and store hardening: `PassageIndex` guards format initialization inside `BEGIN IMMEDIATE`, moves `-wal` and `-shm`
+  together with a damaged DB (falling back to `:memory:` if any file cannot be moved on Windows), and closes handles before
+  `Wiki.clear()`; `Copy.resolve()` is thread-safe; `WikiStore` prevents unlocked reads from restoring a note evicted by a concurrent
+  delete, rejects duplicate sources in `move_notes` before writing, and preserves `event_at`/`event_day` in `raw_items()`.
 
 ## [2.0.0rc1] - 2026-11-23
 
@@ -564,23 +583,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sections stay one at a time, in the journal's order, whoever wrote the entries. A close does not wait for those calls and nothing of
   them is written (the entries stay first for the next holder of the lease); an entry forgotten while it is prepared is not filed; an
   entry that failed is not prepared ahead. What is kept meanwhile: the text and the summary of up to `2 × concurrency` entries.
-  Measured with real models (a GLM writer, the Jev classifier), 8 MCP sessions that remember 40 entries together: the release before,
-  which filed in each session's process, filed them all in 96 to 121 s (19.9 to 25.0 entries a minute); this version with one filer
-  and no preparation ahead in 425 to 459 s (5.2 to 5.6); with it and `concurrency` 4 in 181 to 195 s (12.3 to 13.3); with 8 in 113 s
-  (21.2), with no error and no refusal of the provider. Hence the default of `concurrency` is now 8, where it was 4: a batch and the
-  server prepare 8 documents at once too. With local models, which take the calls one at a time anyway, it can stay at 4 in the
-  settings. What still bounds the filing is its sections, one at a time: the classifier's calls inside them (routing, `match`,
-  `relate`, the fallback of routing, a merge, a split) took 65 to 106 s of the 40 entries in that measure.
+  The default of `concurrency` is now 8 (was 4), so batches, the server, and the filer prepare up to 8 documents at once; with local
+  models that handle one request at a time, lower it in settings.
 - The filer keeps its slots busy and asks the route of the next entry while it files one. A preparation starts as soon as a slot frees,
   in the journal's order, the entry being filed first, also while the filer waits for a slow summary at the head of the queue; up to
   `2 × concurrency` entries are kept prepared. While an entry's section runs, the route of the entry after it (the classifier's
   routing, its LLM fallback, `match`, the consolidation) is asked in a thread of its own on the tree that section read; the next
   section takes an answer only for a request it makes the same, byte for byte, each answer once, and asks again what differs (the
   section before opened a folder, or added a note the match reads). So every decision is the one the filer makes without it; what it
-  costs is the requests that turn out different. In CROW only, with `concurrency` above 1. Measured with real models (a GLM writer,
-  the Jev classifier, 8 MCP sessions, 40 entries), three times each, alternated with the release before in the same window: all
-  filed in a median of 89 s against 108 s for the release before (0.82 times) and 110 s without this step, 1.21 times the entries
-  per minute of the release before; a slow merge inside a section still holds the filing up.
+  costs is the requests that turn out different. In CROW only, with `concurrency` above 1.
+- The passages index (`passages-v1.sqlite`) stores hashed per-note and per-copy metadata validated against `SearchIndex` (`links` and
+  `docs`, with `RACY_NS` checks and zero plaintext note paths or titles), so the first `ask` with `answer_sources` on an indexed wiki
+  avoids loading the full wiki tree and reads only the selected notes and the notes of winning passages, falling back cleanly to a full
+  tree load when the search index is partial or absent.
 - With a hosted writer at its own address (OpenRouter, OpenAI, Gemini) the parts of a source too long for one call are summarized
   at once instead of one after the other (same prompts; the notes reach the call that writes the note in the order of the parts).
   They take no place of their own: each document being prepared holds one place of `concurrency` (a set shared by `ingest`, the
@@ -1301,6 +1316,7 @@ The first release of the `llm-wiki-v2` repository, built on Google's Open Knowle
 - The package and module are named `llmw2` and the command `llmwiki2`.
 - Dropped the OKF fork (own document parser, no viewer, no reference agent) and the Bifrost gateway.
 
+[2.0.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.0
 [2.0.0rc1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.0rc1
 [1.0.5]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v1.0.5
 [1.0.4]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v1.0.4

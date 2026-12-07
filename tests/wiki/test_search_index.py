@@ -6,6 +6,11 @@ many processes and still gives the right answer, and a note that changed costs i
 
 from __future__ import annotations
 
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
+
 import os
 import random
 import sqlite3
@@ -22,8 +27,10 @@ import pytest
 
 import llmw2
 from llmw2 import Wiki, WikiConfig
+from llmw2 import search as search_mod
 from llmw2 import searchindex as si
 from llmw2.agents import lexical
+from llmw2.bundle import store as S
 from llmw2.bundle.store import RACY_NS
 from llmw2.config import EmbedderConfig
 from llmw2.models.usage import UsageTracker
@@ -468,24 +475,34 @@ def _target_wiki(tmp_path: Path) -> tuple[Wiki, Path]:
     return wiki, Path(note.path)
 
 
-def test_a_note_rewritten_in_the_tick_it_was_read_is_read_again(tmp_path: Path) -> None:
+def test_a_note_rewritten_in_the_tick_it_was_read_is_read_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A note read while its time is recent, then rewritten with the same size and time: once it is old the next search, of this process
-    or of a new one, must serve the new text (v1.0.2 caches a note only once it is older than RACY_NS)."""
+    or of a new one, must serve the new text (caches a note only once it is older than RACY_NS)."""
+    long_racy = 60_000_000_000  # 60 s: guaranteed racy under parallel load during initial read
+    monkeypatch.setattr(si, "RACY_NS", long_racy)
+    monkeypatch.setattr(S, "RACY_NS", long_racy)
     wiki, path = _target_wiki(tmp_path)
     assert paths(wiki.search("alpha", 1)) == ["target.md"]  # read while racy
     _same_tick_rewrite(path, b"alpha", b"omega")
-    time.sleep(2.3)
+    time.sleep(0.05)  # advance wall clock past the file's mtime tick
+    monkeypatch.setattr(si, "RACY_NS", 0)
+    monkeypatch.setattr(S, "RACY_NS", 0)
 
     assert paths(wiki.search("omega", 1)) == ["target.md"] and paths(wiki.search("alpha", 1)) == []
     assert paths(Wiki(wiki.cfg, llm=wiki.llm).search("omega", 1)) == ["target.md"]
 
 
-def test_the_researchers_path_reads_a_note_rewritten_in_the_tick_again(tmp_path: Path) -> None:
+def test_the_researchers_path_reads_a_note_rewritten_in_the_tick_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    long_racy = 60_000_000_000
+    monkeypatch.setattr(search_mod, "RACY_NS", long_racy)
+    monkeypatch.setattr(S, "RACY_NS", long_racy)
     wiki, path = _target_wiki(tmp_path)
     notes = wiki.store.load().all_notes()
     assert [n.rel for n in wiki._search.search(notes, notes, "alpha", 1)] == ["target.md"]
     _same_tick_rewrite(path, b"alpha", b"omega")
-    time.sleep(2.3)
+    time.sleep(0.05)
+    monkeypatch.setattr(search_mod, "RACY_NS", 0)
+    monkeypatch.setattr(S, "RACY_NS", 0)
     notes = wiki.store.load().all_notes()
 
     assert [n.rel for n in wiki._search.search(notes, notes, "omega", 1)] == ["target.md"]

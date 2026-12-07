@@ -38,6 +38,11 @@ quality metrics of ingest_parallel.py. The raw numbers go to the JSON file.
 
 from __future__ import annotations
 
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
+
 import argparse
 import fnmatch
 import itertools
@@ -77,11 +82,11 @@ from llmw2.settings import Settings  # noqa: E402
 DEMO = HERE / "corpus" / "coffee-demo"
 MENUS = ("visited", "tree")
 GROWTH = HERE / "corpus" / "growth"
-DEFAULT_PIN = ["DeepInfra", "Novita"]  # fp8 providers of deepseek-v4-flash that support the seed (OpenRouter's endpoints list, 2026-10)
+DEFAULT_PIN = ["DeepInfra", "Novita"]  # fp8 providers of deepseek-v4-flash that support the seed on OpenRouter
 VARIANTS = ("base", "t0seed", "pin", "vote")
 SEED = 42
 FIRST_DAY = datetime(2026, 1, 1)
-COST_PER_DOC = 0.00017  # USD: about $0.005 for a 30-document run of deepseek-v4-flash in CROW mode (the plan's measure)
+COST_PER_DOC = 0.00017  # rough USD estimate per document for pre-run budget checks in CROW mode
 
 QUALITY = ["folders", "near_duplicate_folders", "notes", "merge_rate", "links", "check_problems", "not_done", "seconds", "cost_usd"]
 

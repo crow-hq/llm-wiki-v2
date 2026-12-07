@@ -46,16 +46,17 @@ equals a development question's (2,156 remain). It exits with an error if the dr
 - The judge was a model at temperature 0 with a symmetric rubric whose prompt does not name the system; the same answer gets the
   same verdict in every arm. The verdicts are in `outputs.jsonl`; the judge itself is not run by these scripts.
 - Primary result: for each question, the mean over the three readers of (CROW right minus BM25 right); a paired bootstrap 95%
-  interval (10,000 resamples, seed 20261206) and a two-sided sign-permutation p-value (10,000, seed 20261207). The plan fixed
-  before the first answer had two primary comparisons and a Holm correction; the other comparison had a larger p-value than
-  this one, so the corrected value is `min(1, 2 * p)`, reported next to the raw one.
+  interval (10,000 resamples, seed 20261206) and a two-sided sign-permutation p-value (10,000, seed 20261207). Holm-Bonferroni
+  adjusted across the two planned primary comparisons (`min(1, 2 * p)`), reported next to the raw p-value.
 - The yes/no split and the net score (+1 right, -1 wrong, 0 abstained; a null question +1 if abstained, else -1) are descriptive
   and use a normal-approximation interval (mean plus or minus 1.96 standard errors), without a test.
 
 ## What is not here
 
-Cost figures, the ingestion of the corpus into CROW's wiki, the replay with `answer_sources` off, and the hand reading of
-30 verdicts by an independent reviewer are not recomputable from these files. The answers are the models' own; where they quote
-the articles, the quotes are short.
+Cost figures, the ingestion of the corpus into CROW's wiki, the replay with `answer_sources` off, and the independent audit of
+30 verdicts are not recomputable from these files. The answers are the models' own; where they quote the articles, the quotes
+are short.
 
-The code in this folder is AGPL-3.0-or-later. The dataset keeps its own licence.
+The code in this folder is AGPL-3.0-or-later. The MultiHop-RAG dataset is published under ODC-BY 1.0 (Open Data Commons Attribution
+License 1.0; the upstream repository carries no separate LICENSE file), and the underlying news articles remain subject to their
+publishers' copyright and are not redistributed here.

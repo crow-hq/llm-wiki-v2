@@ -457,6 +457,7 @@ def _parse_at(data: bytes | memoryview, off: int, salt: int, *, limit: int | Non
 
 def _record_from(seg: int, salt: int, off: int, head: tuple[int, ...], body: bytes) -> Record | None:
     length, crc, seq, synced, rtype, flags = head
+    meta: dict[str, Any]
     if rtype in T_RESERVED or rtype not in KNOWN_TYPES:
         meta, text = {}, body
     else:
@@ -570,7 +571,7 @@ class _Hint:
             return None
         if got != salt or chk != (got ^ off ^ _HINT_MASK):
             return None
-        return off
+        return int(off)
 
     def put(self, salt: int, off: int) -> None:
         if self.mm is None:
@@ -600,7 +601,7 @@ class _Hint:
             return None
         if got != salt or chk != (got ^ off ^ seq ^ prev ^ _HINT_MASK):
             return None
-        return off, seq, prev
+        return int(off), seq, prev
 
     def word(self) -> tuple[int, int, int] | None:
         """(salt, tail offset, tail seq) as the last writer left them, whatever the segment: what a waiter compares to see that the
@@ -635,7 +636,7 @@ _IO = threading.Lock()  # where there is no pread: seek and read on a shared des
 
 def _pread(fd: int, n: int, off: int) -> bytes:
     if hasattr(os, "pread"):
-        return os.pread(fd, n, off)
+        return bytes(os.pread(fd, n, off))
     with _IO:
         os.lseek(fd, off, os.SEEK_SET)
         return os.read(fd, n)
@@ -848,7 +849,7 @@ class Journal:
         if number == 1:  # the journal is born: something a 1.x does not know, so the folder says its format before it holds an entry
             write_format(self.root)
         for path, h in headers:
-            if h is not None and h.number == 0 and h.version == VERSION:
+            if h is not None and h.number == 0 and not h.flags & FLAG_RECYCLING and h.version == VERSION:
                 fd = os.open(path, os.O_RDWR | _BINARY)
                 try:
                     _pwrite(fd, Header(VERSION, number, h.salt, self.node_id()).pack(), 0)
@@ -881,8 +882,10 @@ class Journal:
         from llmw2.bundle import txn
 
         txn.ensure_journal_dir(self.root)
+        # Global lock order: admit.lock -> append.lock -> prepare.lock (sync.lock is standalone).
+        # _finish_recycling() runs under prepare.lock (never acquires append.lock), so freed segments are ready for _claim_or_make().
         with self._flock("prepare.lock"):
-            self.finish_recycling()
+            self._finish_recycling()
             headers = self._headers()
             self._check_version(headers)
             live = self._live(headers)
@@ -1386,20 +1389,20 @@ class Journal:
             try:
                 size = os.fstat(fd).st_size
                 off = off0 if header.number == seg0 else HEADER_SIZE
-                seq = None if header.number == seg0 and off0 != HEADER_SIZE else 1
+                next_seq: int | None = None if header.number == seg0 and off0 != HEADER_SIZE else 1
                 cur = (header.number, off)
                 sealed = False
                 while True:
                     parsed = self._record_at(fd, off, size, header.salt)
                     record = None
-                    if parsed is not None and (seq is None or parsed[0][2] == seq):
+                    if parsed is not None and (next_seq is None or parsed[0][2] == next_seq):
                         record = _record_from(header.number, header.salt, off, parsed[0], parsed[1])
                     if record is None:
                         if off + HEAD_SIZE <= size and any(_pread(fd, HEAD_SIZE, off)):
                             self.stuck = (header.number, off)  # a record being written, or a fault: `check` tells which
                         break
                     out.append(record)
-                    off, seq = off + record.size, record.seq + 1
+                    off, next_seq = off + record.size, record.seq + 1
                     cur = (header.number, off)
                     if record.type == T_SEAL:
                         sealed = True
@@ -1517,11 +1520,13 @@ class Journal:
         in use or one after it, for a number that is not there, for a segment with a fault, and for one with a record that is not valid
         followed by valid ones. The caller copies forward what is not done first (`Filer._compact`).
 
-        The `append.lock` is held for short looks only, never while the journal is read or the bytes are zeroed: acks go on. Before
-        the zeroing, under the lock, the header gets a new salt (same number): a writer still attached to the segment (it has not
-        seen its seal yet) finds the salt changed under the lock, as `_catch_up` always looks, and attaches again; so nobody writes
-        into the bytes that are being zeroed. A crash during the zeroing
-        leaves a segment with a new salt and old bytes that nothing reads as records; the next `recycle` zeroes it again."""
+        The `append.lock` is held for short looks only, never while the journal is read or the bytes are zeroed, so normal appends
+        on the active segment go on. Before zeroing, under `append.lock`, the header gets `FLAG_RECYCLING` and a new salt (same
+        number): a writer still attached to the segment (it has not seen its seal yet) finds the salt changed under the lock, as
+        `_catch_up` always looks, and attaches again; so nobody writes into the bytes that are being zeroed. The zeroing and the
+        transition to free (`number = 0`) run under `prepare.lock` alone (preventing concurrent recyclers or claims from racing; a
+        rotation with no spare segment or a big-segment append waits on `prepare.lock`). A crash during zeroing leaves
+        `FLAG_RECYCLING` and the new salt so the next `prepare` or `finish_recycling` finishes zeroing it."""
         if not self.writable:
             raise JournalError("this journal was opened to be read")
         with self._flock("append.lock"):
@@ -1540,37 +1545,40 @@ class Journal:
             return False  # a record that is not valid with valid ones after it
         with self._flock("append.lock"):
             now = parse_header(_pread_path(path, HEADER_SIZE))
-            if now is None or now.salt != header.salt or now.number != number:
-                return False  # somebody else used it again
+            if now is None or now.salt != header.salt or now.number != number or now.flags & FLAG_RECYCLING:
+                return False  # somebody else used or started recycling it
             held = Header(header.version, number, secrets.randbits(64), self.node_id(), FLAG_RECYCLING)
             _set_header(path, held)
-        _zero_used(path)
-        with self._flock("append.lock"):
+        with self._flock("prepare.lock"):
             now = parse_header(_pread_path(path, HEADER_SIZE))
-            if now is not None and now.number == 0 and not now.flags & FLAG_RECYCLING:
-                return True  # a `prepare` found the segment half reused and finished it: it is free
-            if now is None or now.salt != held.salt:
+            if now is None:
                 return False
+            if now.salt != held.salt:
+                return not bool(now.flags & FLAG_RECYCLING)  # another prepare/finish_recycling already freed (and maybe claimed) it
+            if not now.flags & FLAG_RECYCLING:
+                return False
+            _zero_used(path)
             _set_header(path, Header(header.version, 0, secrets.randbits(64), self.node_id()))
         return True
+
+    def _finish_recycling(self) -> int:
+        """Caller holds `prepare.lock`: zero every segment marked `FLAG_RECYCLING` and mark it free (`number = 0, flags = 0`)."""
+        done = 0
+        for path, h in self._headers():
+            if h is None or not h.flags & FLAG_RECYCLING:
+                continue
+            _zero_used(path)
+            _set_header(path, Header(h.version, 0, secrets.randbits(64), self.node_id()))
+            done += 1
+        return done
 
     def finish_recycling(self) -> int:
         """A process died between the new salt of a segment that was being reused and its zeroing (the header says so, `FLAG_RECYCLING`):
         the old bytes are zeroed now and the segment is free. Nobody writes to such a segment (`_live` leaves it out). Returns how many."""
         if not self.writable:
             return 0
-        done = 0
-        for path, h in self._headers():
-            if h is None or not h.flags & FLAG_RECYCLING:
-                continue
-            _zero_used(path)
-            with self._flock("append.lock"):
-                now = parse_header(_pread_path(path, HEADER_SIZE))
-                if now is None or now.salt != h.salt or not now.flags & FLAG_RECYCLING:
-                    continue  # somebody finished it first
-                _set_header(path, Header(now.version, 0, secrets.randbits(64), self.node_id()))
-                done += 1
-        return done
+        with self._flock("prepare.lock"):
+            return self._finish_recycling()
 
     # -- end ----------------------------------------------------------------------------------------------------------------
 

@@ -2,7 +2,7 @@
 type: Source
 title: Customer Profile Brenmoor Dairy Cooperative
 resource: Customer Profile Brenmoor Dairy Cooperative.md
-hash: sha256:baf805de004b2dad76275c2f8291c38135a616cf8d3870090639cc97e5e79aa9
+hash: sha256:d62c2948588bfda9ecc2f0e8c048c6c839372bc3de72b423162b63da14351435
 generated:
   by: llmw2/2.0.0rc1
   at: '2026-12-06T07:09:01+00:00'
@@ -10,7 +10,7 @@ generated:
 
 # Customer profile: Brenmoor Dairy Cooperative
 
-Account manager: Theo Ashdown. Last updated 8 January 2026.
+Account manager: Theo Ashdown. Last updated 15 January 2026.
 
 ## Who they are
 

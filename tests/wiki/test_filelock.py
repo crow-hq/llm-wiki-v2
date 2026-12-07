@@ -76,19 +76,22 @@ def test_a_blocked_thread_gets_the_lock_when_it_is_freed(tmp_path: Path) -> None
     first, second = FileLock(path), FileLock(path)
     first.acquire()
     got: list[float] = []
+    started = threading.Event()
 
     def wait() -> None:
-        start = time.monotonic()
+        started.set()
         with second:
-            got.append(time.monotonic() - start)
+            got.append(time.monotonic())
 
     t = threading.Thread(target=wait)
     t.start()
-    time.sleep(0.2)
+    assert started.wait(5)
+    time.sleep(0.15)
     assert not got
+    released_at = time.monotonic()
     first.release()
     t.join(10)
-    assert got and got[0] >= 0.15
+    assert got and got[0] >= released_at
 
 
 def test_the_lock_creates_its_folder(tmp_path: Path) -> None:

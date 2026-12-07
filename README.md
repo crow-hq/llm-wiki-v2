@@ -3,7 +3,6 @@
     <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/metal-crow-hero-still.jpg">
     <img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/metal-crow-hero.webp" alt="The loop opens on the lit title; then a black robotic crow with red eyes perches on a metal chip with a glowing brain behind its glass, at night in the rain, beside the red neon title METAL CROW, CROW 2.0. Documents spiral down into the brain; lightning runs through the crow into the chip, the brain flares and the title lights again. An animation." width="100%">
   </picture>
-  <br><sub>An animation.</sub>
 </p>
 
 <h1 align="center">CROW</h1>
@@ -35,7 +34,7 @@
 | To build and calibrate my own brain in Python | `pip install llmwiki2`, then `import llmw2` | [Build on it](#build-on-it) |
 | A personal brain, with no code | | [Crow, the desktop app](https://crowllmwiki.com/) |
 
-<p align="center"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-tested.jpg" width="100%" alt="Tested through 4 public memory benchmarks and 11 real-document corpora, in English and Italian: 46k document filings by live models (exactly 45,588); 64k model answers (exactly 63,352) to 3,724 distinct questions; 3.5 billion tokens processed in our test runs (exactly 3.47 billion); 14 LLMs, 9 cloud and 5 local; 5,800 forced process kills in 29 campaigns, the last 15 with 0 lost. Documents: contracts, EU law, tax manuals, technical standards, scientific papers, company handbooks, email, news, chat histories."><br><sub>Contracts, EU law, tax manuals, technical standards, scientific papers, handbooks, email, news and chats: nearly 46,000 filings, nearly 64,000 answers, 3.5 billion tokens, 14 LLMs, 5,800 kills. <a href="https://github.com/crow-hq/llm-wiki-v2/blob/main/benchmarks/README.md#how-much-it-has-been-tested">What each number counts</a></sub></p>
+<p align="center"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-tested.jpg" width="100%" alt="Tested across public memory benchmarks and real-document corpora in English and Italian: nearly 46,000 document filings by live models (45,588), nearly 64,000 model answers (63,352) to 3,724 distinct questions, 14 LLMs (9 cloud and 5 local), and 0 confirmed writes lost across repeated crash-recovery kill campaigns. Documents: contracts, EU law, tax manuals, technical standards, scientific papers, company handbooks, email, news, chat histories."><br><sub>Contracts, EU law, tax manuals, technical standards, scientific papers, handbooks, email, news and chats: nearly 46,000 filings, nearly 64,000 answers, 14 LLMs, crash-recovery kill campaigns with 0 confirmed writes lost. <a href="https://github.com/crow-hq/llm-wiki-v2/blob/main/benchmarks/README.md#how-much-it-has-been-tested">What each number counts</a></sub></p>
 
 ## Three brains to build with it
 
@@ -48,7 +47,7 @@
 <tr>
 <td valign="top"><b><a href="#company-and-professional-brain">Company and professional brain</a></b><br>The documents of a team, a firm or a practice become a wiki that cites them in every answer and gives the version in force when they are revised.<br><b>99.5%</b>: the right note is among those it reads (79% when the LLM picks).</td>
 <td valign="top"><b><a href="#agentic-memory">Agentic memory</a></b><br>Claude Code, Codex or a hundred agents of your own share one memory; what it confirmed survives a killed process.<br><b>8 ms</b> to confirm a memory; <b>0 lost</b> with 100 agents.</td>
-<td valign="top"><b><a href="#robotic-brain">Robotic brain</a></b> <sub>preview</sub><br>A robot's memory that outlives its process: kill it, and a new one opens the same folder and carries on. Shown in simulation; the robot demo is not published yet.<br><b>3 of 3</b> confirmed memories found after the kill.</td>
+<td valign="top"><b><a href="#robotic-brain">Robotic brain</a></b> <sub>preview</sub><br>A robot's memory that outlives its process: kill it, and a new one opens the same folder and carries on. Preview shown in simulation.<br><b>3 of 3</b> confirmed memories found after the kill in the simulated run.</td>
 </tr>
 </table>
 
@@ -64,7 +63,7 @@ with answers recorded beforehand; browsing needs no key, asking your own questio
 No `uv`? [Install it](https://docs.astral.sh/uv/getting-started/installation/), or `pip install llmwiki2` (Python 3.11 or later) and run
 `llmwiki2 demo`.
 
-<p align="center"><a href="https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/assets/demo-voyage.webp"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/demo-brain.jpg" width="100%" alt="The Brain view of the demo wiki: its notes drawn as a field of light in the form of a brain, two hemispheres traced in red, with the areas customers, products, operations and human-resources as glowing clusters and a bright arc between two notes, an update arc. The Formats lens is on: DOCX 14, PDF 12, MD 8, TXT 7, XLSX 5, ODT 2, PPTX 1. On the left, the catalogue of areas with their descriptions and the token counters of the LLM and of the classifier; above, 50 notes, 12 folders, 89 links, 11 update arcs. Opens a recording of the voyage."></a></p>
+<p align="center"><a href="https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/assets/demo-voyage.webp"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/demo-brain.jpg" width="100%" alt="The Brain view of the demo wiki: its notes drawn as a field of light in the form of a brain, two hemispheres traced in red, with the areas customers, products, operations and human-resources as glowing clusters and a bright arc between two notes, an update arc. The Formats lens is on: DOCX 14, PDF 12, MD 8, TXT 7, XLSX 5, ODT 2, PPTX 1. On the left, the catalogue of areas with their descriptions and the token counters of the LLM and of the classifier; above, 50 notes (49 linked notes plus About this demo), 12 folders, 89 links, 11 update arcs. Opens a recording of the voyage."></a></p>
 
 <p align="center"><sub>A real screenshot of the demo page: the brain, the graph of the wiki's notes, here by kind of file. Click it for a
 recording of the guided voyage, which plays answers recorded beforehand and calls no model.</sub></p>
@@ -85,10 +84,10 @@ recording of the guided voyage, which plays answers recorded beforehand and call
   in both notes, and an answer that reads the old note reads the new one too.
 
 <sub>2.0 against 1.0.5 on one laptop, machine not isolated. `remember`: median call, 8 MCP sessions with cloud models, 3 runs
-against 6, on the 2.0.0rc1 build; the note is still filed in the background, in about the
-same total time. Kills: 200 hard process kills in one campaign, with test models, not a power cut; 1.x has no journal to compare with. First
+against 6; the note is still filed in the background, in about the
+same total time. Kills: 200 hard process kills in one campaign, with test fakes, not a power cut; 1.x has no journal to compare with. First
 search and delete: a new process on a 50,000-note wiki (Enron mails) whose index was already built, 3 runs each against
-1.0.5, model calls replaced by instant test stubs; building that index takes longer than in 1.0.5.
+1.0.5, model calls replaced by instant test fakes; building that index takes longer than in 1.0.5.
 [How it was measured](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/reliability.md) ·
 [everything that changed](https://github.com/crow-hq/llm-wiki-v2/blob/main/CHANGELOG.md). A 1.x wiki opens as it is: run
 `llmwiki2 index` once after upgrading, and go back to 1.x only with an empty queue.</sub>
@@ -116,9 +115,7 @@ can open and correct, and knowledge accumulates: a new source updates the note o
 every question. The answer reads those notes first, then the best passages of their sources, in no more room than the notes
 alone.
 
-**Why not a plain LLM wiki?** In [Karpathy's LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
-the model finds pages by reading an index, which, the gist says, works well at moderate scale (about a hundred sources). CROW lets a classifier choose among
-all the folders in one decision, so the wiki can keep growing and stay something a person can read.
+**Why not a plain LLM wiki?** Walking a folder index with an LLM works well at moderate scale (roughly a hundred sources), where the whole index fits comfortably in context. As a wiki grows, CROW lets a small classifier choose among all the folders in one decision, keeping the tree navigable for both people and models.
 
 **Which models?** Any provider: OpenRouter, OpenAI, Gemini, Ollama or any OpenAI-compatible server. The default classifier is
 Jev by TypeSafe AI (the authors have no ties to it; any classifier that returns those probabilities works). Everything can run
@@ -133,7 +130,7 @@ times the text of BM25 with the same reader, and 5 to 7 times the cost per answe
 saves almost nothing, since the notes take their room back: replaying that benchmark's answers without them, the prompts came
 out 0.1 to 0.2% shorter and held about a sixth fewer of the facts the questions needed.
 
-Every figure in this README comes with its conditions next to it; the methods and the scripts are in
+Every figure in this README comes with its conditions; the methods and scripts are in
 [benchmarks](https://github.com/crow-hq/llm-wiki-v2/blob/main/benchmarks/README.md) and
 [reliability](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/reliability.md).
 
@@ -197,7 +194,7 @@ Run it as a shared server with Docker, use the HTTP API or the Python library: [
 **Long-term memory for Claude Code, Codex and your own agents, many at once.** They remember, recall and forget in one
 folder of notes you can open, fix and keep in git. In a stress run, 100 processes remembered, read each other's memories
 and forgot in one wiki while 24 of them were killed mid-write: 502 memories confirmed, 0 lost, 0 duplicated, every
-cross-read found, 610 and 658 in the two runs (the library's test models, so it measures the memory, not an LLM; Linux ext4 in WSL2; 2 runs). <sub>An animation, not a recording: fewer crows than the 100 agents; the
+cross-read found (610/610 and 658/658 across two runs using test fakes on Linux ext4). <sub>An animation, not a recording: fewer crows than the 100 agents; the
 totals are those of one of the two runs; the lightning is a process kill, not a power cut.
 <a href="https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/reliability.md#7-100-agents-on-one-folder-linux">How it was measured</a>.</sub>
 
@@ -233,11 +230,10 @@ Tools, Docker, the hybrid and local modes, and security: [the memory guide](http
 |:---:|:---:|:---:|
 | confirmed memories found by the new process after the kill | of confirmed memories in the library's 200-kill test (not run on a robot) | to find a memory again with `search` |
 
-**A memory that outlives the robot's process** (preview: shown in a simulated run; the robot demo is not in this repository
-yet). A simulated arm (MuJoCo, ROS 2) sorts cubes, and CROW saves every
+**A memory that outlives the robot's process** (preview, shown in simulation, not a robotics benchmark). A simulated arm (MuJoCo, ROS 2) sorts cubes, and CROW saves every
 placement. The process holding its memory and planner is killed with SIGKILL; a new one opens the same folder, finds 3 of
-3 confirmed memories and locates the red cube by search, and the arm goes on. <sub>A real run with real models, cut
-together: every stretch is tagged as 1× speed, slowed for reading or sped up, and the offline counter plays at about 0.75×.
+3 confirmed memories and locates the red cube by search, and the arm goes on. <sub>A simulated run with real models, edited for length:
+stretches are tagged as 1× speed, slowed for reading or sped up, and the offline counter plays at about 0.75×.
 The world is simulated and the arm's motions are scripted; it is a process kill, not a power cut.</sub>
 
 A robot uses the same memory as an agent: `remember` to save what it did, confirmed once it is journaled on disk, and
@@ -327,7 +323,7 @@ curl -X POST localhost:8000/ask -H 'content-type: application/json' \
 
 Every request that changes the wiki may carry an `X-Author` header: the lines it adds to `log.md` end with ` · by <author>`. The author is declared, not verified: there is no authentication, so behind a reverse proxy that authenticates your users, have the proxy set the header. The CLI declares your login name.
 
-The web UI, the CLI commands that need no model (`search`, `index`, `move`, `describe`, `rebuild`, `audit`, `health`) and the table of every endpoint: [docs/http-api.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/http-api.md).
+The web UI, the CLI commands (`search`, `move`, `describe` and `health` need no model; `index` builds the search and passage indexes locally and calls an embedder only if configured; `rebuild` and `audit` use configured models) and the table of every endpoint: [docs/http-api.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/http-api.md).
 
 </details>
 
@@ -424,7 +420,8 @@ src/llmw2/agents/prompts/  shared/, librarian/, researcher/, classifier/ — one
 src/llmw2/web/        the web UI: plain ES modules, no build step; vendor/ holds marked, DOMPurify, d3 and the fonts
 src/llmw2/demo/       the example wiki behind `llmwiki2 demo` (a fictional company)
 tests/wiki/              tests for every feature, with scripted fake models (no network)
-docs/wiki/               providers, CROW, prompts
+docs/                    configuration, HTTP API, on-disk format, reliability, troubleshooting, extra library guide
+docs/wiki/               providers, CROW, memory, prompts
 docs/library/            the library: API guide and custom steps
 examples/                runnable examples of the library
 ```

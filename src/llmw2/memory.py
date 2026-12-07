@@ -488,7 +488,7 @@ class Memory:
                 # a memory not filed yet, as `search` shows it: a client of the release before deletes what it found; forgotten as
                 # `forget` by its id does, with what a delete returns and what `forget` returns, and `forgot`: the entry
                 ident = path.strip().removeprefix(PENDING)
-                kept = {"notes": [], "folders": [], "sources": [], "archived": [], "unlinked": [], "pending": []}
+                kept: dict[str, Any] = {"notes": [], "folders": [], "sources": [], "archived": [], "unlinked": [], "pending": []}
                 return {**kept, **self.forget_id(ident, ctx), "forgot": PENDING + ident}
             try:
                 return guarded(lambda: self.live().delete_note(path, author=author_of(ctx))).to_dict()

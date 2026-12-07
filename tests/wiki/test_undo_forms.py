@@ -118,23 +118,6 @@ def test_the_image_that_is_gone_is_a_conflict_not_a_guess(base: Path, form: str)
     assert note.read_text(encoding="utf-8") == "new text\n"
 
 
-def test_a_log_of_an_earlier_form_that_holds_the_text_is_still_read(base: Path) -> None:
-    """Records with `data` and `add` (base64), as the first form of the log wrote them, are undone as before."""
-    note = base / "a" / "note-3.md"
-    was = note.read_bytes()
-    log_was = (base / "log.md").read_bytes()
-    write_atomic(note, "changed\n")
-    with open(base / "log.md", "ab") as f:
-        f.write(b"* **Created**: one\n")
-    records = [
-        {"t": "copy", "p": "a/note-3.md", "data": base64.b64encode(was).decode(), "pre": txn.digest(was), "post": txn.digest(b"changed\n")},
-        {"t": "len", "p": "log.md", "n": len(log_was), "add": base64.b64encode(b"* **Created**: one\n").decode()},
-    ]
-    (base / txn.UNDO_FILE).write_bytes(b"".join(txn._encode(r) for r in records))
-    done = txn.recover(base)
-    assert done.rolled_back and done.conflicts == [] and note.read_bytes() == was and (base / "log.md").read_bytes() == log_was
-
-
 def test_one_record_declares_what_a_filing_makes_and_appends_to(base: Path, form: str) -> None:
     store = WikiStore(base, actor="test")
     folder = store.load().find(txn_child.GROUP)

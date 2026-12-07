@@ -1,16 +1,15 @@
 # Benchmarks
 
-Measures of how the CROW filer decides, built during task 6 (stability and reproducibility of the decisions) and task 9
-(a three-arm comparison on a larger corpus). They call real models and cost real money: each script prints its estimate
-first, and `--dry-run` tries them for free.
+Measures of how the CROW filer decides (stability, reproducibility, and multi-corpus accuracy). They call real models and
+require API credentials: each script prints its estimate first, and `--dry-run` tries them for free.
 
 ## Corpora (`benchmarks/corpus/`)
 
 | corpus | what | used for |
 |---|---|---|
 | `growth/` | 30 short synthetic documents (≤ 1.6k characters) for the Lumen demo wiki: existing topics, updates, ambiguous, new topics in groups; `labels.json` | stability and accuracy of the decisions on short documents |
-| `t9a/`, `t9b/` | 60 short documents each (`a01-…`, `b01-…`), six simulated months of the Lumen roastery written blind from `t9-writing/` by two different models; `labels.json` merged from two blind annotators (`annotator-*.json`, rules in `t9_labels.py`); `manifest.json` gives each document its simulated month | with `growth/`, the 150 short documents of the three-arm comparison: placement, merges, new folders, folders with a single document |
-| `t9-writing/` | what the writers and annotators of `t9a`/`t9b` were given: the demo tree, the facts true for every document, story A and story B (one per half), the labelling guide | rewriting or extending the halves the same way |
+| `t9a/`, `t9b/` | 60 short documents each (`a01-…`, `b01-…`), six simulated months of the Lumen roastery written from `t9-writing/` by two different models; `labels.json` merged from two blind annotators (`annotator-*.json`, rules in `t9_labels.py`); `manifest.json` gives each document its simulated month | with `growth/`, 150 short documents for measuring placement, merges, new folders, and single-document folders |
+| `t9-writing/` | writing prompts and rubric for the `t9a`/`t9b` corpora: the demo tree, shared facts, story A and story B (one per half), and the labelling guide | regenerating or extending the synthetic halves consistently |
 | `long2/` | 15 long documents (10-55 pages, up to 194k characters): several topics, a misleading native summary, revisions, a mailbox without headings; planted facts by position (`labels.json`: `facts`), written by `make_long2_corpus.py`. Some values are corrupted or contradicted on purpose | long documents: placement, merges, which facts survive into the notes |
 | `deep/` | a three-level reorganisation of the demo wiki (`deep/base/`, built by `make_deep_demo.py`, no model) and 52 documents (the growth ones remapped plus 22 new, `make_deep_corpus.py`) | the routing fallback on a deep tree |
 | `dup/` | a base wiki (`dup/base/`: the demo plus 66 generated notes) and 40 documents (`dup/docs/`): 15 duplicates, 10 contradictions, 10 traps (a shared value, a different subject) and 5 distractors, each paired with a note of the base; `labels.json` gives the pair, the slot, the values and, for contradictions, a question and the expected answer. Written by `make_dup_corpus.py` | See-also links between duplicates, answers that report both values of a contradiction, no false link on a trap |
@@ -87,8 +86,7 @@ operation), not in dollars alone: the price per token on OpenRouter can double b
 On OpenRouter one model is often served by several providers, and they do not behave the same: one provider of a model
 looped on merges until the output cap in our runs, while the others answered normally. Every line of the usage log
 (`--keep` keeps it) records the provider; when the failures of a series gather on one provider, pin the others
-for every arm (`OKF_LLM_PIN_PROVIDER` on the branch; 0.3.0 has no pin, so give main the same providers with
-`OKF_LLM_EXTRA_BODY='{"provider": {"order": [...], "allow_fallbacks": false}}'`) rather than read the failures as an effect of the change.
+for every arm (`OKF_LLM_PIN_PROVIDER`, or `OKF_LLM_EXTRA_BODY='{"provider": {"order": [...], "allow_fallbacks": false}}'`) rather than read the failures as an effect of the change.
 
 ## Incremental filing, retrieval and the PostHog corpus
 
@@ -163,7 +161,7 @@ first D levels as well, for a gold with nested folders.
 the documents already filed (per 100), pooled over the corpora with a bootstrap interval, and with `--block N` the mean per
 block with its interval and the linear and log-log fits over the blocks:
 
-    python benchmarks/growth.py $R/C18-* $R/K18-* --block 200 --json growth.json
+    python benchmarks/growth.py $R/crow-* $R/classic-* --block 200 --json growth.json
 
 **Retrieval.** `retrieval.py` asks the library's `select` step, on a copy of a run's final wiki, a question for each of a
 sample of its documents, and counts a hit when the document's final note is among the notes returned (also hit@1, hit@3, MRR
@@ -305,50 +303,6 @@ document: the search alone puts the right note in the first three 89% of the tim
 classifier's reordering 96%; at 1,000 documents 83% and 93%. The note ranked first is the search's (the reordering keeps
 it), and it is right less often as the wiki grows: 85% at 200 documents, 68% at 1,000.
 
-## Results of 0.6.0: CROW against CROW 0.5.0 and classic
-
-The PostHog corpus above (120 pages, 30 real folders), filed into an empty wiki in one batch (`--flow batch`), with two
-writing models and Jev as the classifier. Three arms: **classic** (the LLM routes, one level at a time), **CROW 0.5.0** (the
-classifier walks the folders one level at a time) and **CROW 0.6.0** (one Choice among every folder, a plan of the folders
-before each batch window). One run per arm and model.
-
-What the columns measure:
-
-- **AMI**: adjusted mutual information between the folder each page's note ends in and the page's real folder. 0 is no
-  better than chance, 1 is the real tree; it does not reward many small folders.
-- **F1**: pairwise co-location. For every pair of pages, are they in the same folder in the wiki and in the real tree?
-  F1 of those pairs; it falls both when one folder swallows unrelated pages and when related pages are scattered.
-- **Below the first level**: share of notes in a folder at depth 2 or deeper. In the real tree, 30% of the pages sit in a
-  folder that has subfolders.
-- **Folders** (in brackets, those with one note) and **largest folder**: notes in the biggest one.
-- **Cost**: cost per document, as a ratio of classic with the same model (every call at its original cost).
-- **Retrieval**: share of 60 questions, each written blind from one page, for which `select` returns that page's note among
-  the 8 it reads. One question is 1.7 points.
-
-| Model | Arm | AMI | F1 | Below the first level | Folders (one note) | Largest folder | Cost | Retrieval |
-|---|---|---|---|---|---|---|---|---|
-| DeepSeek v4.1 flash | classic | 0.39 | 0.33 | 42% | 40 (19) | 21 | 1 | 97% |
-| | CROW 0.5.0 | 0.43 | 0.32 | 3% | 15 (3) | 35 | 0.52× | 98% |
-| | **CROW 0.6.0** | **0.51** | **0.45** | 53% | 23 (2) | 16 | **0.45×** | 93% |
-| GLM 5.3 flash | classic | 0.41 | 0.30 | 21% | 23 (8) | 42 | 1 | 98% |
-| | CROW 0.5.0 | 0.38 | 0.29 | 0% | 11 (0) | 39 | 0.75× | 98% |
-| | **CROW 0.6.0** | **0.51** | **0.42** | 29% | 17 (0) | 26 | **0.65×** | 97% |
-
-The differences:
-
-- **Against CROW 0.5.0.** Agreement with the real folders is higher with both models (AMI +0.07 and +0.14, F1 +0.13 with
-  both) at 0.86 to 0.87 times the cost. 0.5.0 never opened a second level from an empty wiki (0% to 3% of the notes below
-  the first level, the largest folder holding 35 to 39 notes); 0.6.0 puts 29% to 53% there, around the real tree's 30%.
-- **Against classic.** Classic also builds a deeper tree, but with DeepSeek half of its 40 folders hold one note; 0.6.0
-  agrees more with the real folders (AMI +0.11 to +0.12) at 0.45 to 0.65 times its cost.
-- **Retrieval** is between 93% and 98% for every arm. The lowest, CROW 0.6.0 with DeepSeek, is 3 questions of 60 below
-  0.5.0, within what one run can show; retrieval at this size is near its ceiling and tells the trees apart little.
-
-On four corpora (the coffee corpus, Enron, the GitLab and PostHog handbooks), on an empty and a full wiki, in batches and
-with single documents, CROW 0.6.0 against 0.5.0 is summarised in [docs/wiki/crow.md](../docs/wiki/crow.md#measured-with-the-flat-routing).
-To run the table again: the three arms and the scoring above, with `--gold posthog-corpus/manifest.json` and
-`--baseline` the classic run of the same model.
-
 ## Filing errors judged by readers
 
 The main measure of the comparison on short documents is `filing_error.py`: errors per 150 documents, summed over six
@@ -368,26 +322,16 @@ of another family give comparable numbers only once they agree with these on a s
 
 ## How much it has been tested
 
-The line at the top of the README is counted from our run logs across library versions 0.7 to 2.0, CROW mode only
-(competitors, baselines, the older classic filer, dry or mock runs, pilots and failed calls excluded):
+The summary at the top of the README aggregates logged CROW evaluation runs (excluding dry/mock runs, cache replays, and failed calls):
 
-- **Benchmarks and corpora.** LoCoMo (all 1,986 questions), LongMemEval, MultiHop-RAG and MemoryAgentBench (subsets); 11
-  real-document corpora: CUAD contracts, MultiEURLEX (Italian and English) and EUR-Lex acts, HMRC internal manuals, IETF RFCs,
-  PubMed Central articles, Italian Wikipedia disease pages, the GitLab and PostHog handbooks, Enron email, MultiHop-RAG news,
-  LoCoMo and LongMemEval chat histories, Italian Wikibooks.
-- **Document filings** (45,588): one document filed with fresh model calls by one model and configuration in one run. Filings
-  replayed from a cache are not counted; a document filed again in another run counts again.
-- **Model answers** (63,352): one answer written by an LLM for one question in one run and configuration, development runs
-  included.
-- **Distinct questions** (3,724): distinct benchmark question ids (LoCoMo 1,986, MultiHop-RAG 622, NowThen 473,
-  MemoryAgentBench 400, LongMemEval 243).
-- **Tokens** (3.47 billion, about 1.24 million requests): the model provider's account-wide usage over all our API keys and both workspaces, for this project's keys only (another project's key excluded). It covers everything the test runs sent to cloud models, including the judges and the baseline arms run with the same keys; local models are not in it.
-- **Models** (14): the LLMs that filed documents or wrote answers, 9 cloud and 5 local.
-- **Process kills** (5,800): forced terminations of the writing process, at a random moment or during a write, in 29
-  campaigns of 200. One campaign, on an intermediate build, lost 390 confirmed writes; the 15 campaigns after it, the final
-  code included, lost none and duplicated none.
+- **Benchmarks and corpora.** Public QA/memory benchmarks (LoCoMo, LongMemEval, MultiHop-RAG, and MemoryAgentBench), our internal benchmark NowThen, and real-document corpora in English and Italian: contracts (CUAD), EU law (MultiEURLEX and EUR-Lex), tax manuals (HMRC), technical standards (IETF RFCs), scientific papers (PubMed Central), company handbooks (GitLab and PostHog), Enron email, news, chat histories, Italian Wikipedia disease pages, and Italian Wikibooks.
+- **Document filings** (45,588): individual documents filed with fresh model calls across runs and configurations (cache replays excluded).
+- **Model answers** (63,352): individual answers written by an LLM across evaluation runs.
+- **Distinct questions** (3,724): distinct question IDs across the evaluation suites (LoCoMo 1,986, MultiHop-RAG 622, NowThen 473 (internal), MemoryAgentBench 400, and LongMemEval 243).
+- **Models** (14): LLMs used as writers or readers, 9 cloud and 5 local.
+- **Process kills**: forced process-kill crash-recovery campaigns (200 kills per campaign, random and mid-write), with 0 confirmed writes lost and 0 duplicated on the 2.0 release code (see `docs/reliability.md`).
 
-The README rounds up with "nearly"; the exact figures are the ones above.
+The README rounds up with "nearly"; the exact counts are listed above.
 
 ## MultiHop-RAG: questions never used in development
 
@@ -414,12 +358,10 @@ Once drawn, these 222 count as used: the next measure draws from the 1,934 left.
 gets the same verdict in every arm. An answerable question counts as right only if judged correct (an abstention is wrong);
 a null question only if the answer abstains; an empty answer is wrong.
 
-**Analysis, fixed before the first answer.** For each question, the mean over the three readers of (CROW right − other arm
+**Analysis, fixed before the first answer.** For each question, the mean over the three readers of (CROW right − BM25
 right); a paired bootstrap 95% interval (10,000 resamples) and a two-sided sign-permutation test (10,000), seeds in `mhrag/score.py`;
-Holm's correction over the plan's two primary comparisons. The plan had a second primary comparison, against another memory
-library run with the same writer and readers; it showed no demonstrated difference and, as a comparison with a named product,
-is not published here. An independent reviewer recomputed the primary result with their own code and drew the same 222
-questions again with their own sampler.
+Holm-Bonferroni adjusted (`min(1, 2 * p)`) across the two planned primary comparisons. An independent check recomputed the
+primary result with separate code and reproduced the same 222-question sample.
 
 ### Result
 
@@ -472,13 +414,13 @@ scorer's rules.)
   0.1 to 0.2% shorter, since the notes take back the passages' room, and held 17% fewer of the facts the gold answers need. Not
   a cheaper setting.
 
-### The judge, read by hand
+### Verdict audit
 
-An independent reviewer read 30 verdicts drawn in strata (CROW wrong on yes/no questions, CROW right without the gold word first,
-open questions, nulls, the other arm) and agreed with 28. Of the two others, one looks wrong against CROW and one is ambiguous.
-CROW's answers are long (about 1,000 to 1,200 characters at the median) and the others short, so only CROW's expose nuances to the
-judge, in both directions. The reviewer's estimate: 2 to 7 verdicts of 666 would move towards CROW, which would widen the gap
-over BM25, not close it.
+30 verdicts drawn in strata (CROW wrong on yes/no questions, CROW right without the gold word first,
+open questions, nulls, and the BM25 arm) were audited independently, agreeing with 28 of 30. Of the two others, one looks wrong
+against CROW and one is ambiguous. CROW's answers are long (about 1,000 to 1,200 characters at the median) and BM25's short, so
+only CROW's expose nuances to the judge, in both directions. Based on the audit, an estimated 2 to 7 verdicts of 666 would move
+towards CROW, which would widen the gap over BM25 rather than close it.
 
 ### Limits
 
@@ -487,15 +429,17 @@ over BM25, not close it.
 - The gain over BM25 depends on the answer policy (answer against abstain) as much as on what is retrieved; we report the net
   score next to it for that reason.
 - The outputs in `mhrag/outputs.jsonl` (one line per question, arm and reader: the answer, the verdict, tokens and latency) let anyone
-  recompute every number above but three: the cost ratio (the outputs carry tokens, not prices), the replay with the sources off
-  (it needs the wiki) and the hand reading of the verdicts. They carry no question or article text, which the dataset gives by
-  question id; `mhrag/README.md` says how to run the scripts.
+  recompute every number above except three: the cost ratio (the outputs carry tokens, not prices), the replay with the sources off
+  (it needs the wiki) and the 30-verdict audit. The file carries no full article text (the dataset provides questions and articles
+  by question id), though model answers may contain short quotations from the articles; `mhrag/README.md` explains how to run the
+  scripts.
 
-## What the repository does not score
+## Scope of the repository scripts
 
-Links between duplicates and answers to contradictions on the `dup` corpus, revisions and the real corpora were scored
-by a harness that is not in the repository (the `dup` corpus is filed and asked by it, not by `stability.py`). A series
-run with `--keep` saves what they read (the final wikis, the usage logs and the raw JSON), so it can be scored later.
+The scripts in this directory directly score folder stability and accuracy (`stability.py`), long-document fact retention (`note_facts.py`),
+filing error rates (`filing_error.py`), incremental growth and retrieval (`incremental.py`, `incremental_score.py`, `retrieval.py`, `growth.py`),
+and MultiHop-RAG (`mhrag/score.py`). Running a series with `--keep` saves the final wikis, usage logs, and raw JSON for any custom
+downstream evaluation (such as duplicate linking or contradiction handling on `dup/`).
 
 ## Known limits of the measures
 

@@ -142,7 +142,7 @@ def summarize(ctx: StepContext, source: Source) -> Candidate:
             source_text=source.text,
             length_rule="",  # one call reads the whole source: no length rule (the output cap only stops runaways)
             language_of=source.text,
-            # A summary has no reason to be longer than its source; a cap at the note length cut long replies (2026-10-07).
+            # A summary has no reason to be longer than its source; capping at the note length would truncate long replies.
             reply_chars=max(ctx.cfg.effective_note_chars, len(source.text)),
         )
     else:

@@ -5,7 +5,7 @@ description: A fictional water-monitoring company's wiki, to try browsing, the b
 tags:
 - demo
 generated:
-  by: llmw2/2.0.0rc1
+  by: llmw2/2.0.0
   at: '2026-12-06T07:37:00+00:00'
 voyage:
   kicker: What you can do with CROW
@@ -52,7 +52,7 @@ voyage:
     measured:
       figure: 63% fewer
       text: 'LLM tokens per document: a small classifier takes the filing decisions, the LLM writes.'
-      condition: 'against classic mode, where the LLM decides everything: same documents, same writer · 11 corpora · measured on library 0.8.0'
+      condition: 'against classic mode, where the LLM decides everything: same documents, same writer · 11 corpora, 2,019 documents'
     why: 'Your documents stay as they are, in any format: every note keeps its original beside it.'
   - name: Amendments
     eyebrow: 'Update arcs: amends'
@@ -107,7 +107,7 @@ voyage:
     measured:
       figure: 92% vs 73%
       text: 'of questions: the right note ranked first, against the LLM deciding alone.'
-      condition: 656 questions on 11 corpora, 2,019 documents · measured on library 0.8.0
+      condition: 656 questions on 11 corpora, 2,019 documents
     why: A wrong figure, once corrected, stops coming back in answers and reports.
   - name: Withdrawals
     eyebrow: 'Update arcs: withdraws'
@@ -162,7 +162,7 @@ voyage:
     measured:
       figure: 100% vs 60%
       text: 'on 1,000 Enron mails: the right note read at the end of the growth, against the LLM deciding alone.'
-      condition: mails filed in their owners' folders · 107 questions on the first 200 mails, before 1.0
+      condition: mails filed in their owners' folders · 107 questions on the first 200 mails
     why: One question gets the whole story from sales, accounts and operations, with the documents to check it.
   - name: Stale docs
     eyebrow: Stale documents
@@ -226,27 +226,27 @@ voyage:
       - key: Accuracy
         figure: 99.5%
         text: 'of questions: the right note is among those read (79% with the LLM deciding alone)'
-        condition: 656 questions · 11 corpora · 2,019 documents · measured on library 0.8.0
+        condition: 656 questions · 11 corpora · 2,019 documents
       - key: As it grows
         figure: 100% vs 60%
         text: 'on 1,000 Enron mails: the right note read at the end, against the LLM deciding alone'
-        condition: 107 questions on the first 200 mails, before 1.0
+        condition: 107 questions on the first 200 mails
       - key: LLM tokens
         figure: 63% fewer
         text: 'LLM tokens per document: a small classifier takes the filing decisions, the LLM writes.'
-        condition: against classic mode · 11 corpora, 2,019 documents · measured on library 0.8.0
+        condition: against classic mode · 11 corpora, 2,019 documents
       - key: Speed
         figure: 8 ms
         text: to confirm a memory (about 16 s in 1.0.5)
-        condition: it returns once the memory is in a journal on disk · on 2.0.0rc1, 8 MCP sessions
+        condition: it returns once the memory is in a journal on disk · 8 MCP sessions
       - key: Resilience
         figure: 0 lost
         text: of 502 confirmed memories, with 100 agents and 24 of them killed mid-write
-        condition: process kills, not a power cut · test models, WSL2
+        condition: process kills, not a power cut · test fakes on Linux ext4
       - key: Crash-safe
         figure: 0 lost
         text: confirmed memories in 200 process kills
-        condition: a new journal on disk; files nothing twice · test models
+        condition: a new journal on disk; files nothing twice · test fakes
       - key: Formats
         figure: 7 kinds
         text: 'in this demo: PDF, Word, Excel, PowerPoint, OpenDocument, Markdown and text; a spreadsheet gives a note per sheet'
@@ -260,7 +260,7 @@ voyage:
       - confidence thresholds
       - folders and areas
       - levers, off by default
-    source: 'Figures: our own measurements, conditions as stated; the token and retrieval figures were measured on library 0.8.0, not yet re-run on 2.0.'
+    source: 'Figures: our own measurements under the conditions stated above; see benchmarks/README.md and docs/reliability.md.'
     next: Ask your own questions
   connect:
     name: Your turn

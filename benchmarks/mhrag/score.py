@@ -6,8 +6,8 @@ Rules. An answerable question counts as right when the judge's verdict is CORREC
 verdict is ABSTAIN. An empty answer or an error is wrong, always. A pair (arm, reader, question) with no row is left out.
 Primary comparison: for each question d_q = mean over the three readers of (CROW right - BM25 right); the estimate is the mean of
 d_q, the 95% interval a paired bootstrap over questions (10,000 resamples, seed 20261206), the p-value a two-sided sign-permutation
-test on d_q (10,000 permutations, seed 20261207, add-one). Holm: the plan had two primary comparisons; the other one had
-p = 0.131, larger than the BM25 one, so the Holm value for BM25 is min(1, 2 * p).
+test on d_q (10,000 permutations, seed 20261207, add-one). Holm: Bonferroni-Holm adjusted across the two planned primary
+comparisons, `min(1, 2 * p)`.
 Descriptive extras (yes/no split, net score) use a normal-approximation interval, mean +/- 1.96 standard errors, with no test.
 
 usage: python score.py [--questions questions.json] [--outputs outputs.jsonl] [--out score-results.json]
@@ -30,7 +30,6 @@ HERE = Path(__file__).resolve().parent
 READERS = ["ds", "glm", "mini"]
 READER_NAMES = {"ds": "DeepSeek V4.1 Flash", "glm": "GLM 5.3 Flash", "mini": "GPT-4o mini"}
 B, SEED_BOOT, SEED_PERM = 10000, 20261206, 20261207
-OTHER_PRIMARY_P = 0.131  # p of the plan's second primary comparison; larger than the BM25 one, so BM25's Holm factor is 2
 
 
 def boot_ci(d, seed=SEED_BOOT, n=B):

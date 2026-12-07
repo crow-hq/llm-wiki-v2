@@ -14,12 +14,12 @@ tags:
 generated:
   by: llmw2/2.0.0rc1
   at: '2026-12-06T07:10:12+00:00'
-  body_hash: sha256:7a5a753ceee1d0cc08614f797b0fcc38c5efa715612ecc6c0d4ec9e8dcbcd187
+  body_hash: sha256:de27430ecc7692e1e61cc51642ff0568d94748eb479c0eed4f745114845a1124
 sources:
 - id: s1
   resource: /raw/20261206-071012-product-sheet-wq-300-monitoring-station.md
   title: Product Sheet WQ 300 Monitoring Station
-  hash: sha256:8ba373f15bbf07ec7723319415905858cb18536480b56442d41a5fd430abd9e4
+  hash: sha256:89c373137601663ddf20aa216417819f786fb18004e246521194ec0ee6024311
   steps:
     name: crow
     hash: dd8f1efd
@@ -52,7 +52,9 @@ Monthly visit recommended. Filter set FS-12 replaced every three months, or soon
 |---|---|
 | WQ-300 station, standard | 14,800.00 |
 | Installation and commissioning, per station | 1,600.00 |
-| Maintenance, per station per month | from 280.00 |
+| Maintenance, per station per month | from 240.00 (multi-site agreements; single-station list from 280.00) |
+
+Volume discount: 5% on orders of five or more stations.
 
 # See also
 

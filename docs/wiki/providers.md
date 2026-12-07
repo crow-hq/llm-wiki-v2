@@ -189,8 +189,7 @@ vector was made from, so its key in `.llmw2/cache/embeddings.sqlite` holds it: w
 search embeds every note again, which on a large wiki takes as long as the first time and, with a hosted embedder, is paid
 again; the vectors of the old prefix are then dropped. Set it before the first search, or when you change the model anyway.
 
-The prefixes are a setting of the embedder, chosen with its model, not a way to make the answers better: on the benches they
-change the notes found little, a few in a thousand more on the whole, and on one bench a few less. A wiki whose notes are embedded
+The prefixes are a setting of the embedder, chosen to match the model's training convention. A wiki whose notes are embedded
 already can set only the query prefix, which embeds no note again.
 
 ## Everything on your computer, with small models
@@ -222,10 +221,8 @@ served by Ollama on your machine. Nothing leaves the computer and nothing is pai
 - **Reasoning before the answer: `answer_reasoning`.** An option, off: the model writes its reasoning first, so the answer takes more
   output and more time, and a small reader did worse with it. Try it on the model in use.
 - **Match and relate apart, with a small classifier.** By default `match` and `relate` share one classifier request for a
-  new note (`crow.joint_match_relate`): it saves money with a hosted classifier, but a small local one gains no time from it
-  and may file a few notes differently. With a small writer and classifier on one Ollama, filing 40 documents one by one
-  took about 7% longer than release 1.0.5 with `OKF_JOINT_MATCH_RELATE=false` and about 18% longer with it on, with folders
-  and answers as good or better: measure both on a sample of your documents and keep the faster.
+  new note (`crow.joint_match_relate`): it reduces calls with a hosted classifier, while a small local server may not gain time
+  from combining them. You can disable it with `OKF_JOINT_MATCH_RELATE=false` and compare on a sample of your documents.
 - **A short reply for the routing fallback.** When the classifier is unsure where a note goes, the writer picks the
   folder with a short JSON reply. A small local writer may ramble in that reply's `reasoning` up to the cap of a
   decision, which only costs time: `crow.fallback_reply_tokens` (`OKF_FALLBACK_REPLY_TOKENS`) caps it, for example at
@@ -233,11 +230,10 @@ served by Ollama on your machine. Nothing leaves the computer and nothing is pai
   Leave it unset with a hosted writer: some providers reason at length in that reply, and there a reply cut twice stops
   the ingest.
 - **One request at a time: `concurrency` 1 for `remember`.** The filer of `remember` prepares the next entries ahead
-  (`concurrency` 8 by default), which pays when the models answer several requests at once. An Ollama that serves one
-  request at a time (`OLLAMA_NUM_PARALLEL=1`) queues those preparations ahead of the routing of the first entries, so they
-  are filed later (about 30 s later at the median on 40 documents) while the whole is not slower. With `OKF_CONCURRENCY=1`
-  nothing is prepared ahead and each entry is filed within a second or two of release 1.0.5's time. `ingest` and `sync`
-  file one document at a time in any case.
+  (`concurrency` 8 by default), which pays when the models answer several requests at once. An Ollama server that handles one
+  request at a time (`OLLAMA_NUM_PARALLEL=1`) queues those preparations ahead of the routing of the first entries, delaying
+  when early entries finish filing. With `OKF_CONCURRENCY=1`, nothing is prepared ahead so each entry completes promptly in turn.
+  `ingest` and `sync` file one document at a time in any case.
 - **Build the search index before many users search.** After upgrading from 1.x, or on a copy without `.llmw2/cache`, the
   first search builds the index in the background and searches are slower and may be partial until it is done; run
   `llmwiki2 index` first (it returns when the index is whole and, with an embedder, the notes' vectors are made).

@@ -14,12 +14,12 @@ tags:
 generated:
   by: llmw2/2.0.0rc1
   at: '2026-12-06T07:07:59+00:00'
-  body_hash: sha256:ab83cf4e7a2b24094034a333332c4156a1b767cff96dc761c214905ce427d19d
+  body_hash: sha256:f190d0a08423deaf527d610e093786248ff9785a8bf4a52218ac112b5748df5c
 sources:
 - id: s1
   resource: /raw/20261206-070759-spare-parts-price-list-2026-parts.md
   title: Spare Parts Price List 2026, Parts
-  hash: sha256:4bce0afbc3a4e149c41d127a9bf4538b826f3a4ac04cebce0bcb351a6397213d
+  hash: sha256:00224a38477ab4e904190f11b843eb01f4d122e97511b521e6d4802541bc0750
   steps:
     name: crow
     hash: dd8f1efd
@@ -38,6 +38,7 @@ Spare Parts Price List 2026 (spreadsheet, sheet "Parts"). Lists code, descriptio
 | CB-2 | Calibration buffer set pH 4/7/10 | set | 27 | |
 | EL-9 | pH electrode | each | 165 | replace yearly |
 | SB-100 | Sample bottles 500 mL, plain | pack of 20 | 18 | |
+| SB-500 | Sample bottles 500 mL, pre-acidified (metals) | pack of 20 | 32 | sealed, 6-month shelf life (WI-0230) |
 
 # See also
 

@@ -101,12 +101,20 @@ def bound_of(messages: list[dict[str, str]]) -> int:
 def tokenizers() -> dict[str, Any]:
     """The three tokenizers rebuilt from their GGUF files, or a skip when this computer does not have them."""
     path = Path(__file__).parents[2] / "benchmarks" / "token_counts" / "count_tokens.py"
-    if not os.environ.get("OLLAMA_MODELS"):
+    had = "OLLAMA_MODELS" in os.environ
+    prev = os.environ.get("OLLAMA_MODELS")
+    if not prev:
         os.environ["OLLAMA_MODELS"] = str(REAL_HOME / ".ollama" / "models")  # the tests have a home of their own (conftest)
-    spec = importlib.util.spec_from_file_location("count_tokens", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        spec = importlib.util.spec_from_file_location("count_tokens", path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        if had and prev is not None:
+            os.environ["OLLAMA_MODELS"] = prev
+        elif not had:
+            os.environ.pop("OLLAMA_MODELS", None)
     out = {}
     for name, pattern in module.MANIFESTS.items():
         found = glob.glob(str(module.STORE / pattern))

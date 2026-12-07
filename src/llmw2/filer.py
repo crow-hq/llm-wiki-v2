@@ -323,6 +323,8 @@ class Hub:
                     self._state_of(old, meta)
                 return
             text = rec.text.decode("utf-8", errors="surrogatepass")
+            raw_fields = meta.get("fields")
+            fields: dict[str, Any] = raw_fields if isinstance(raw_fields, dict) else {}
             e = Entry(
                 ident,
                 str(meta.get("key", "")),
@@ -330,7 +332,7 @@ class Hub:
                 text,
                 str(meta.get("title", "")),
                 meta.get("origin") if isinstance(meta.get("origin"), dict) else None,
-                meta.get("fields") if isinstance(meta.get("fields"), dict) else {},
+                fields,
                 str(meta.get("author", "")),
                 str(meta.get("at", "")),
                 meta.get("event_at") if isinstance(meta.get("event_at"), str) else None,
@@ -348,9 +350,10 @@ class Hub:
             if e.closed:
                 self._closed(e)
             return
-        e = self.entries.get(ident)
-        if e is None or e.forgotten:
+        found = self.entries.get(ident)
+        if found is None or found.forgotten:
             return
+        e = found
         if rec.type == J.T_CLEANED:
             if e.forget is not None and not e.done:
                 e.done = True
@@ -420,7 +423,8 @@ class Hub:
 
     @staticmethod
     def _state_of(e: Entry, meta: dict[str, Any]) -> None:
-        state = meta.get("state") if isinstance(meta.get("state"), dict) else {}
+        raw_state = meta.get("state")
+        state: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
         if isinstance(state.get("filed"), dict):
             e.filed = state["filed"]
         if isinstance(state.get("attempts"), int):
@@ -1080,8 +1084,10 @@ class Filer(threading.Thread):
         from llmw2.wiki import PLAN_BATCH  # the lot of a plan: as many documents as a batch files in one session
 
         hub = self.hub
-        with contextlib.suppress(Exception):
+        try:
             self.wiki.store.recover()  # a section that a process died in, and the `F` record it owes
+        except Exception as e:
+            log.warning("filer recovery failed on startup: %s", e)
         try:
             while not self.stopping:
                 try:
@@ -1147,7 +1153,7 @@ class Filer(threading.Thread):
         goes first and an entry is never seen open again. A copy is one record (the entry with its state): a crash between the copies and
         the reuse leaves the same entry twice and the hub takes the copy; the next compaction finds it already ahead and copies nothing."""
         hub, j = self.hub, self.hub.journal
-        with contextlib.suppress(Exception):
+        try:
             if self.stopping or j.stuck is not None:  # one segment a time: the filing does not wait for a long compaction
                 return
             hub.refresh()
@@ -1156,6 +1162,8 @@ class Filer(threading.Thread):
             if not older:
                 return
             reuse(hub, older[0])
+        except Exception as e:
+            log.warning("journal compaction failed: %s", e)
 
     def _file(self, entry: Entry) -> None:
         hub = self.hub
@@ -1305,16 +1313,19 @@ def close_forget(hub: Hub, tomb: Entry, *, complete: bool = True) -> bool:
     j.finish_recycling()  # a reuse that a crash cut half way: its segment is no longer listed, and its old bytes are still there
     hub.refresh()
     peers = [t for t in hub.forgets() if t.id != tomb.id and t.forget is not None and t.forget.get("journal")]
-    fresh = [t for t in (tomb, *peers) if not isinstance(t.forget.get("upto"), int)]  # a tombstone cut half way keeps its own
+    # a tombstone cut half way keeps its own upto
+    fresh = [t for t in (tomb, *peers) if t.forget is not None and not isinstance(t.forget.get("upto"), int)]
     if fresh:
         number = j.seal()
-        last = None
+        last: J.Ref | None = None
         for t in fresh:
+            assert t.forget is not None
             t.forget["upto"] = number
             last = carry(hub, t)
-        j.sync(last)
+        if last is not None:
+            j.sync(last)
         hub.refresh()
-    upto = max(int(t.forget["upto"]) for t in (tomb, *peers))
+    upto = max(int(t.forget["upto"]) for t in (tomb, *peers) if t.forget is not None)
     hub.compact_stopped = None
     for number, _path, _header in j.segments():
         if number < upto and not reuse(hub, number, notes_gone=True):
@@ -1417,9 +1428,9 @@ def status(hub: Hub, root: Path) -> dict[str, Any]:
     failed = hub.failed_count()
     if failed:
         what = (
-            "remember now refuses new entries (FailedBacklog); there is no call yet that clears them"
+            "remember now refuses new entries (FailedBacklog); purge(key) or forget removes individual failed entries by key"
             if failed >= QUEUE_LIMIT
-            else "at that many remember refuses new entries; there is no call yet that clears them"
+            else "at that many remember refuses new entries; purge(key) or forget removes individual failed entries by key"
         )
         warnings.append(f"{failed} entries given up (text kept in the journal) fill {failed} of {QUEUE_LIMIT} places of the queue: {what}")
     if open_ or failed:

@@ -94,7 +94,7 @@ my-prompts/
 - Resolution is file by file. Any name missing from the folder falls back to
   the packaged file, so copy only what you change.
 - Copy the files to change from the packaged folder, whose path this prints:
-  `python -c "import llmw2, pathlib; print(pathlib.Path(llmw2.__file__).parent / 'prompts')"`.
+  `python -c "import llmw2, pathlib; print(pathlib.Path(llmw2.__file__).parent / 'agents' / 'prompts')"`.
 - After editing a classifier file, recalibrate the thresholds
   ([crow.md](crow.md)): the probabilities depend on the wording.
 - In Docker, mount the folder into the `wiki` service and add `OKF_PROMPTS_DIR`

@@ -623,10 +623,12 @@ def test_a_filer_that_finds_only_the_index_left_does_not_scan_or_wipe_again(bund
         reader.execute("BEGIN")
         reader.execute("SELECT count(*) FROM postings").fetchone()
         w._journal().journal.append_entry("", state={"forget": {"kh": F.key_hash(KEY)}})  # taken up by the filer, the reader holds on
-        time.sleep(3)
+        filer = w._journal().filer
+        assert filer is not None
+        wait_for(lambda: filer.forget_tries >= 2, 15)
         assert calls["keys"] == 1 and calls["wipe"] == 1 and pending(w)
-        tries = w._journal().filer.forget_tries  # type: ignore[union-attr]
-        assert 1 <= tries <= 5  # the delay doubles: a few looks in 3 s, not one every 0.2 s
+        tries = filer.forget_tries
+        assert 2 <= tries <= 8  # the delay doubles: a few looks, not tight polling every 0.2 s
         reader.execute("COMMIT")
         reader.close()
         wait_for(lambda: not pending(w), 60)

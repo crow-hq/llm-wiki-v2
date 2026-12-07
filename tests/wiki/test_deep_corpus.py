@@ -8,6 +8,11 @@ Written from the spec `benchmarks/results/specs/spec-giro2-passo3-deep.md` (with
 
 from __future__ import annotations
 
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
+
 import json
 import re
 import shutil
@@ -137,7 +142,7 @@ def test_base_starts_scenario_b_from_that_wiki(stability: ModuleType, tmp_path: 
 
 
 def test_several_fallback_menus_make_one_variant_each_named_menu(stability: ModuleType, tmp_path: Path) -> None:
-    # R2: "with more than one, each menu is a variant of its own (named `menu-visited`, `menu-tree`, …)"
+    # With more than one fallback menu, each menu produces its own variant (`menu-visited`, `menu-tree`, ...).
     out = tmp_path / "r.json"
 
     assert run_cli(stability, tmp_path, "--fallback-menu", "visited", "tree", "--runs", "2", "--out", str(out)) == 0
@@ -147,7 +152,7 @@ def test_several_fallback_menus_make_one_variant_each_named_menu(stability: Modu
 
 
 def test_one_fallback_menu_keeps_working_as_today(stability: ModuleType, tmp_path: Path) -> None:
-    # R2: "Keep `--fallback-menu visited` (one value) working as today"
+    # A single `--fallback-menu visited` value stays a single variant.
     out = tmp_path / "r.json"
 
     assert run_cli(stability, tmp_path, "--fallback-menu", "visited", "--out", str(out)) == 0

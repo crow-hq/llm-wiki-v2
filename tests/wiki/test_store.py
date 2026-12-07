@@ -3,6 +3,11 @@
 
 from __future__ import annotations
 
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
+
 import logging
 import re
 import sys
@@ -303,7 +308,7 @@ def _existing_note(store: WikiStore) -> Note:
     revenue = _note(store, folder, "Revenue", "Old summary.", tags=["money", "gaap"])
     store.link(revenue, _note(store, folder, "Costs", "What we spend."))
     doc = _read(revenue.path)
-    doc.frontmatter["verified"] = {"by": "human:fc", "at": "2026-01-01T00:00:00+00:00"}
+    doc.frontmatter["verified"] = {"by": "human:reviewer", "at": "2026-01-01T00:00:00+00:00"}
     revenue.path.write_text(doc.serialize(), encoding="utf-8")
     return store.load().find("finance").note("revenue")
 
@@ -322,7 +327,7 @@ def _update(store: WikiStore, note: Note) -> OKFDocument:
 
 def test_update_note_keeps_unknown_keys_and_the_see_also_section(store: WikiStore) -> None:
     doc = _update(store, _existing_note(store))
-    assert doc.frontmatter["verified"] == {"by": "human:fc", "at": "2026-01-01T00:00:00+00:00"}
+    assert doc.frontmatter["verified"] == {"by": "human:reviewer", "at": "2026-01-01T00:00:00+00:00"}
     assert doc.body == "# Overview\n\nNew body.\n\n# See also\n\n* [Costs](costs.md) - What we spend."
 
 

@@ -60,7 +60,6 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
-import base64
 import contextlib
 import contextvars
 import hashlib
@@ -847,7 +846,7 @@ def ensure_journal_dir(root: Path) -> None:
     if ignore.exists():
         return
     ignore.parent.mkdir(parents=True, exist_ok=True)
-    tmp = ignore.with_name(f".gitignore.{os.getpid()}.tmp")
+    tmp = ignore.with_name(f".gitignore.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(GITIGNORE_TEXT, encoding="utf-8", newline="\n")
     os.replace(tmp, ignore)
 
@@ -948,7 +947,6 @@ _clean: dict[str, tuple[Any, ...]] = {}  # a segment log known to hold nothing t
 class _Path:
     kind: str
     first: int  # index of the first record of the path: where in the order it is undone
-    data: bytes | None = None
     trash: str | None = None
     pre: str | None = None
     posts: set[str | None] = field(default_factory=set)
@@ -1034,8 +1032,6 @@ def recover(
             one = paths[rel] = _Path(str(kind), i)
             if kind == "copy":
                 one.trash, one.pre = rec.get("trash"), rec.get("pre")
-                if "data" in rec:  # a log of an earlier form held the image itself
-                    one.data = base64.b64decode(rec["data"])
             if kind == "len":
                 one.size = int(rec.get("n", 0))
         if one is None:
@@ -1043,9 +1039,6 @@ def recover(
         if "post" in rec:
             one.posts.add(rec["post"])
         if kind in ("len", "app"):
-            if "add" in rec:  # an earlier form held the text
-                piece = base64.b64decode(rec["add"])
-                one.adds.append((len(piece), digest(piece)))
             for n, h in rec.get("adds") or []:
                 one.adds.append((int(n), h))
             if "addn" in rec:
@@ -1107,9 +1100,7 @@ def _undo_one(path: Path, one: _Path, trash: Path | None = None) -> str | None:
             return None
         return "it did not exist before the interrupted filing and now has other content"
     if one.kind == "copy":
-        image = one.data
-        if image is None and one.trash is not None and trash is not None:
-            image = _read(trash / one.trash)
+        image = _read(trash / one.trash) if one.trash is not None and trash is not None else None
         if image is None or (one.pre is not None and digest(image) != one.pre):
             return "the image it had before the interrupted filing is not kept any more"
         if now is not None and digest(now) == one.pre:

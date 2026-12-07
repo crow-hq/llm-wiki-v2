@@ -13,12 +13,12 @@ tags:
 generated:
   by: llmw2/2.0.0rc1
   at: '2026-12-06T07:09:01+00:00'
-  body_hash: sha256:d281ef42a97b01c2fd4725dbcaf15eff7fa9472c00724d6e17e3f44f06edc660
+  body_hash: sha256:7be1715d5dd58d9b1eb7e8389a3725eaa2fb5aad2f7a02bd116d21638129aa4c
 sources:
 - id: s1
   resource: /raw/20261206-070901-customer-profile-brenmoor-dairy.md
   title: Customer Profile Brenmoor Dairy Cooperative
-  hash: sha256:baf805de004b2dad76275c2f8291c38135a616cf8d3870090639cc97e5e79aa9
+  hash: sha256:d62c2948588bfda9ecc2f0e8c048c6c839372bc3de72b423162b63da14351435
   steps:
     name: crow
     hash: dd8f1efd
@@ -26,7 +26,7 @@ checked_on: '2026-12-06'
 ---
 
 # Overview
-Customer profile of Brenmoor Dairy Cooperative. Account manager: Theo Ashdown. Last updated 8 January 2026. A dairy cooperative of about 140 farms that runs a creamery, a milk reception plant and its own wastewater treatment. Client of Aldervane since 2023.
+Customer profile of Brenmoor Dairy Cooperative. Account manager: Theo Ashdown. Last updated 15 January 2026. A dairy cooperative of about 140 farms that runs a creamery, a milk reception plant and its own wastewater treatment. Client of Aldervane since 2023.
 
 # Sites and stations
 | Site | What it is | WQ-300 stations |

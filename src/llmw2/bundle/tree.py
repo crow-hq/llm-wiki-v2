@@ -245,7 +245,6 @@ def matching(root: Folder, where: dict[str, Any]) -> Folder:
 
 
 CHANGES, CHANGED_BY = "changes", "changed_by"  # the update arcs of a note's frontmatter, both ways (see `agents.arcs`)
-ARC_TYPES = ("amends", "replaces", "withdraws")
 
 
 def _points(entry: Any) -> bool:

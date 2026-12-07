@@ -310,8 +310,11 @@ def _sync(state: dict[str, Any], seen: dict[str, os.DirEntry[str]], parse: Calla
         _update(state, name, entry, parse)
 
 
+_U64 = (1 << 64) - 1
+
+
 def _signature(st: os.stat_result) -> bytes:
-    return _SIG.pack(st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+    return _SIG.pack(st.st_mtime_ns, st.st_size, st.st_ino & _U64, st.st_ctime_ns)
 
 
 def _kept(st: os.stat_result, sig: bytes) -> bytes:
@@ -329,7 +332,8 @@ def _same(held: bytes, sig: bytes) -> bool:
 
 def _stat(state: dict[str, Any], name: str, entry: Any) -> os.stat_result | None:
     try:
-        return entry.stat()
+        st: os.stat_result = entry.stat()
+        return st
     except OSError:  # vanished since the scan
         state.pop(name, None)
         return None

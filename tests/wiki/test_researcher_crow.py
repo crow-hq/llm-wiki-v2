@@ -288,7 +288,7 @@ def test_a_question_the_search_answers_reads_only_the_notes_found_and_does_not_l
     def no_load() -> Folder:
         raise AssertionError("the tree was loaded")
 
-    wiki.cfg.answer_sources = False  # which reads the sources of every note of the tree (`test_with_the_sources_the_tree_is_loaded_once`)
+    wiki.cfg.answer_sources = False  # with the index built, `answer_sources` avoids loading the tree too
 
     read: list[str] = []
     reading = wiki.store.note_at
@@ -307,13 +307,13 @@ def test_a_question_the_search_answers_reads_only_the_notes_found_and_does_not_l
     assert sorted(read) == sorted(h.path for h in wiki.search(QUESTION, k=16))  # each note found, once
 
 
-def test_with_the_sources_the_tree_is_loaded_once(wiki: Wiki, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_with_the_sources_the_tree_is_not_loaded_when_indexed(wiki: Wiki, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch) -> None:
     loads = counted_loads(wiki, monkeypatch)
     llm.add(ANSWER, "Answer.")
 
     answer = wiki.ask(QUESTION)
 
-    assert wiki.cfg.answer_sources and answer.notes and len(loads) == 1
+    assert wiki.cfg.answer_sources and answer.notes and len(loads) == 0
 
 
 def test_the_tree_is_loaded_to_navigate_when_the_search_finds_nothing(

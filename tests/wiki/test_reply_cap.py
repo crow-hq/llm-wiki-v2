@@ -5,6 +5,11 @@
 
 from __future__ import annotations
 
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
+
 import json
 import math
 from pathlib import Path
@@ -581,8 +586,8 @@ def test_a_direct_call_to_the_llm_stays_uncapped(tracker: UsageTracker, tmp_path
 
 
 def test_the_classic_steps_use_the_reply_chars_of_the_table(tracker: UsageTracker, bundle: Path) -> None:
-    # A6: summarize default; route, name_folder, find_match, consolidate, relate: DECIDE_CHARS; merge revised with the
-    # user on 2026-10-06: the length of the existing note plus note_chars, so never under the note cap
+    # summarize default; route, name_folder, find_match, consolidate, relate: DECIDE_CHARS;
+    # merge uses the length of the existing note plus note_chars, never below the note cap.
     assert classic.DECIDE_CHARS == 2_000
     llm = ContentCapRecorder(tracker)
     wiki = Wiki(WikiConfig(bundle=bundle, mode="classic"), llm=llm)
@@ -618,8 +623,7 @@ class PartRecorder(CapRecorder):
 
 
 def test_summarize_part_and_the_combine_are_capped_by_a_note(tracker: UsageTracker, tmp_path: Path) -> None:
-    # A6, revised after the 2026-10-06 data (user's decision): summarize_part -> effective_note_chars, not its `cap`
-    # (the model never keeps to `cap`; cut_notes trims); summarize_combine -> default (effective_note_chars)
+    # summarize_part -> effective_note_chars (cut_notes trims); summarize_combine -> default (effective_note_chars).
     filler = "The parties agree on the terms that follow and on nothing else at all, as the text says here."
     text = "\n\n".join([filler] * 1_600)  # ~150k characters: two parts of the 94k text room
     llm = PartRecorder(tracker)

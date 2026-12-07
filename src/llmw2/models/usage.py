@@ -43,7 +43,7 @@ class Usage:
     cost_usd: float = 0.0  # cost the provider reported (OpenRouter does); 0 when it reports none
     cached_tokens: int = 0  # input tokens the provider served from its prompt cache (billed less)
     served: int = 0  # answers served from the classifier's answer cache: no call was made, so they are not in `calls`
-    # replies with no content whose text came in the reasoning field and was taken as the reply (`LLM._content`)
+    # replies with no content whose text came in the reasoning field and was taken as the reply (`LLM._from_reasoning`)
     from_reasoning: int = 0
 
     def add(
@@ -170,7 +170,7 @@ class UsageTracker:
         temperature: float | None = None,
         seed: int | None = None,
         finish_reason: str | None = None,  # why the reply ended ("stop", "length"), when the response says
-        from_reasoning: bool = False,  # the reply had no content and its text, in the reasoning field, was taken (`LLM._content`)
+        from_reasoning: bool = False,  # the reply had no content and its text, in the reasoning field, was taken (`LLM._from_reasoning`)
     ) -> None:
         if input_tokens is None and output_tokens is None:
             log.warning("%s call %r (%s) returned no usage", kind, op, model)

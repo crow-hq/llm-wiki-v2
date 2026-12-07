@@ -131,7 +131,7 @@ class LLM(HttpModel):
         self._cap_field = preset.max_tokens_field
         self._thinks = not off  # known not to think only while the off switch is applied
         # thinking was asked off (or to the least): a reply with no content and text in its reasoning field is the reply, put there by a
-        # provider's reasoning parser (`_content`)
+        # provider's reasoning parser (`_from_reasoning`)
         self._quiet = off is not None
         if cfg.provider == "ollama" and preset.reasoning_off and preset.reasoning_off.items() <= cfg.extra_body.items():
             self._thinks = False  # Ollama only: the caller's extra_body is the off switch itself, so the cap needs no reasoning room
@@ -303,7 +303,7 @@ class LLM(HttpModel):
         return no_surrogates(self.chat(messages, op=op, max_tokens=max_tokens, **extra))
 
     def json(self, system: str, user: str, schema: type[T], *, op: str = "", max_tokens: int | None = None) -> T:
-        """Ask for one JSON object and validate it; one retry that asks for JSON mode, then ModelError.
+        """Ask for one JSON object and validate it; up to two retries on invalid JSON (first in JSON mode, then plainly), then ModelError.
 
         With `max_tokens`, one more retry when the reply is cut at the limit; four requests at most.
 

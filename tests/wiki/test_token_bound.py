@@ -50,7 +50,7 @@ def test_the_bound_is_not_under_the_tokens_of_any_of_the_three_readers(kind: str
 
 
 @pytest.mark.parametrize("kind", sorted(HOLDOUT))
-def test_the_bound_is_not_under_the_tokens_of_a_text_written_after_its_constants_were_chosen(kind: str) -> None:
+def test_the_bound_is_not_under_the_tokens_of_holdout_texts(kind: str) -> None:
     counted = COUNTS["holdout"][kind]
     bound = token_bound(HOLDOUT[kind])
     if kind in KNOWN_LIMITS:

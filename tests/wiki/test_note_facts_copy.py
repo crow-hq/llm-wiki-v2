@@ -1,9 +1,14 @@
 # Copyright 2026 Federico Cesarini, Marco Sassarini
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""benchmarks/note_facts.py, phase 0: headline recall read next to the note length and the verbatim share of the note."""
+"""`benchmarks/note_facts.py`: headline recall read next to the note length and the verbatim share of the note."""
 
 from __future__ import annotations
+
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
 
 import json
 import re

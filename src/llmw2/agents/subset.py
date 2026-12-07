@@ -102,7 +102,7 @@ def periods(question: str) -> list[tuple[date, date]]:
 
 def _periods(question: str) -> tuple[list[tuple[date, date]], bool]:
     """`periods`, and whether they say all the question names of a date: False when a month it names in full is part of none of
-    them ("tra marzo e maggio 2023", where only "maggio 2023" is a date the code reads): the period would not be the one asked."""
+    them ("around March and May 2023", where only "May 2023" is a date the code reads): the period would not be the one asked."""
     out: list[tuple[date, date]] = []
     spans: list[tuple[int, int]] = []
     for m in _BETWEEN.finditer(question):

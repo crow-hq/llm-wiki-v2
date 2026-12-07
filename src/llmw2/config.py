@@ -39,9 +39,11 @@ class Provider(NamedTuple):
     parallel: bool = True
 
 
+# seconds a search or passage index waits for a build before answering from what is built so far
+BUILD_WINDOW = 4.75
+
 PROVIDERS: dict[str, Provider] = {
-    # Checked against each provider's model list on 2026-09-25. The settings page also
-    # asks the provider for its live list (GET {base_url}/models).
+    # The settings page also asks the provider for its live model list (GET {base_url}/models).
     "openrouter": Provider(
         "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY",
         # the first is the default: the writer CROW's thresholds and benchmarks are calibrated with
@@ -280,15 +282,12 @@ class CrowConfig(BaseModel):
         return data
 
 
-# CROW thresholds per classifier: Jev's (OpenRouter, TypeSafe) are CrowConfig's defaults, the paper's; a custom
-# classifier starts from Laya's, and one that is not a Laya checkpoint (a small model on Ollama, such as tev1 or kev)
-# merges at tau_cons 0.7 (SMALL_CLASSIFIER), the value it was measured with: Laya's merge confidence stays under it.
-# Laya's typed-decisions checkpoint answers with flatter probabilities; measured on 25 sample notes (2026-09-28):
-# a routing choice it gets wrong scores at most 0.61 and it never picks "New subfolder", so below 0.65 the LLM routes;
-# its merge confidence is 0.23-0.40 for a real follow-up and at most 0.25 for a related but distinct note (measured as
-# 0.04-0.12 and 0.044 on Laya's own scale, 1 - normalised entropy; the client now computes Jev's, see
-# classifier.confidence, and 0.26 is the old 0.05 on it: the same merges for two options); linked
-# notes score 0.5 or more, unrelated ones at most 0.49.
+# CROW thresholds per classifier: Jev's (OpenRouter, TypeSafe) are CrowConfig's defaults; a custom
+# classifier starts from Laya's, and one that is not a Laya checkpoint (a small local model)
+# merges at tau_cons 0.7 (SMALL_CLASSIFIER), where Laya's merge confidence stays below it.
+# Laya's typed-decisions checkpoint answers with flatter probabilities: below 0.65 the LLM routes,
+# merge confidence is thresholded at 0.26 on Jev's scale (`classifier.confidence`), and linked
+# notes threshold at 0.5.
 CROW_PRESETS: dict[str, dict[str, float | int]] = {
     "jev": {},
     "laya": {"tau_path": 0.65, "tau_ing": 0.45, "tau_cons": 0.26, "tau_link": 0.5, "k": 5},

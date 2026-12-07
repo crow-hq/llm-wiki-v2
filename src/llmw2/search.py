@@ -809,11 +809,12 @@ class NoteSearch:
             score = dict(ranked)
             waiting = sorted((j for j, s in enumerate(others) if s > 0), key=lambda j: -others[j])
             out = Found()
-            for hit in found:
-                while waiting and others[waiting[0]] > score.get(hit[0], 0.0):
-                    out.append(extra[waiting.pop(0)][:3])
-                out.append(hit)
-            out += [extra[j][:3] for j in waiting]
+            for item in found:
+                while waiting and others[waiting[0]] > score.get(item[0], 0.0):
+                    e = extra[waiting.pop(0)]
+                    out.append((e[0], e[1], e[2]))
+                out.append(item)
+            out += [(extra[j][0], extra[j][1], extra[j][2]) for j in waiting]
             out = Found(out[:k])
         if building:
             from llmw2.searchindex import progress
@@ -845,6 +846,7 @@ class NoteSearch:
                 return None
             text, text_hash = note_text.lower(), _hash(note_text)
             self._kept.pop(text_hash, None)
+        assert text_hash is not None
         self._kept[text_hash] = text
         if len(self._kept) > EXACT_KEPT:
             del self._kept[next(iter(self._kept))]
