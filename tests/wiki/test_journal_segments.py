@@ -30,6 +30,8 @@ def _spare_with_header(tmp_path: Path, payload: bytes | None) -> tuple[Journal, 
     j = new(tmp_path)
     j.append_entry("the first entry")
     j.prepare()
+    if j._preparer is not None:  # the background spare thread is done before we rewrite the spare segment
+        j._preparer.join(timeout=60)
     spare = seg_path(tmp_path, 2)
     data = bytearray(spare.read_bytes())
     data[20] ^= 0xFF  # the header CRC no longer holds
@@ -262,6 +264,8 @@ def test_finish_recycling_is_serialized_under_prepare_lock_and_never_zeroes_clai
         for i in range(45):
             w.append_entry(f"seed{i} " + "x" * 3000)
         w.prepare()
+        if w._preparer is not None:  # the background spare thread is done before we interleave finish_recycling()
+            w._preparer.join(timeout=60)
         seg1 = seg_path(tmp_path, 1)
         h1 = J.parse_header(J._pread_path(seg1, J.HEADER_SIZE))
         assert h1 is not None
@@ -353,6 +357,8 @@ def test_recycle_phase2_never_zeroes_segment_already_freed_and_claimed(
         for i in range(45):
             w.append_entry(f"seed{i} " + "x" * 3000)
         w.prepare()
+        if w._preparer is not None:  # the background spare thread is done before we interleave finish_recycling()
+            w._preparer.join(timeout=60)
         seg1 = seg_path(tmp_path, 1)
 
         acked: list[str] = []

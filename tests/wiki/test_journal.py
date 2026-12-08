@@ -11,14 +11,12 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
-import contextlib
 import os
 import random
 import struct
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -28,23 +26,6 @@ from llmw2.bundle.journal import Journal, JournalError, JournalVersionError
 
 ROOT = Path(__file__).resolve().parents[2]
 SMALL = 64 << 10  # a segment of 64 KiB: rotation and reuse in a test
-
-
-@pytest.fixture(autouse=True)
-def closed_journals(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Every `Journal` a test makes is closed after it, so its background spare-segment thread never outlives the test."""
-    made: list[Journal] = []
-    init = Journal.__init__
-
-    def tracked(self: Journal, *args: object, **kwargs: object) -> None:
-        init(self, *args, **kwargs)  # type: ignore[arg-type]
-        made.append(self)
-
-    monkeypatch.setattr(Journal, "__init__", tracked)
-    yield
-    for j in reversed(made):
-        with contextlib.suppress(Exception):
-            j.close()
 
 
 def new(root: Path, **kw: object) -> Journal:

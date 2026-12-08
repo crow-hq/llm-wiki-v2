@@ -439,7 +439,8 @@ def test_an_error_nobody_read_is_not_said_once_a_forget_emptied_the_queue(
 def test_a_client_that_stops_replying_ends_the_run_and_the_next_files_the_memory(
     memory: Memory, wiki: Wiki, bundle: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # ARRANGE: a client that waits 0.5 s at most
+    # ARRANGE: a client that waits 0.5 s at most (real retry delay so no second attempt overwrites the timeout error before drain sees it)
+    monkeypatch.setattr(F, "RETRY_FIRST", 2.0)
     monkeypatch.setattr(memory_module, "Relay", functools.partial(Relay, patience=0.5))
     session(memory, ("remember", {"text": FIRST}))
 

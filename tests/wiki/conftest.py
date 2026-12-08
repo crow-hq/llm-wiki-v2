@@ -48,28 +48,36 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
 def closed_wikis(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Every `Wiki` a test makes is closed after it, as a program closes the wikis it opens: its index files hold SQLite connections
     that would otherwise be left to the garbage collector (a `ResourceWarning` from Python 3.13), at a moment of another test. The same
-    for the searches and indexes a test makes on its own (`NoteSearch`, `SearchIndex`, `PassageIndex`, `Sources`), which no wiki owns."""
+    for the searches, indexes and journals a test makes on its own (`NoteSearch`, `SearchIndex`, `PassageIndex`, `Sources`, `Journal`):
+    closing `Wiki`s first lets `_finish_journal()` use their `Hub`'s journal, then closing remaining `Journal`s joins every background
+    spare-segment thread so none outlives its test."""
+    from llmw2.bundle.journal import Journal
     from llmw2.passageindex import PassageIndex, Sources
     from llmw2.search import NoteSearch
     from llmw2.searchindex import SearchIndex
 
-    made: list[Any] = []
+    wikis: list[Any] = []
+    others: list[Any] = []
+    journals: list[Any] = []
 
-    def track(cls: type) -> None:
+    def track(cls: type, bucket: list[Any]) -> None:
         init = cls.__init__
 
         def tracked(self: Any, *args: Any, **kwargs: Any) -> None:
             init(self, *args, **kwargs)
-            made.append(self)
+            bucket.append(self)
 
         monkeypatch.setattr(cls, "__init__", tracked)
 
-    for cls in (Wiki, NoteSearch, SearchIndex, PassageIndex, Sources):
-        track(cls)
+    track(Wiki, wikis)
+    for cls in (NoteSearch, SearchIndex, PassageIndex, Sources):
+        track(cls, others)
+    track(Journal, journals)
     yield
-    for owner in reversed(made):
-        with contextlib.suppress(Exception):  # a test may leave one in a state close() refuses: what it opened goes all the same
-            owner.close()
+    for bucket in (wikis, others, journals):
+        for owner in reversed(bucket):
+            with contextlib.suppress(Exception):  # a test may leave one in a state close() refuses: what it opened goes all the same
+                owner.close()
 
 
 @pytest.fixture(autouse=True)

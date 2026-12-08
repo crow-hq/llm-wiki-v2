@@ -90,8 +90,8 @@ def test_a_full_queue_refuses_after_a_short_wait_by_default(bundle: Path, monkey
         with pytest.raises(QueueFull):
             w.remember("topic: a-2\ntwo")  # no timeout given
         took = time.monotonic() - t
-        # the wait for room is bounded by REMEMBER_WAIT, whatever the load of the machine
-        assert all(0 < d <= F.REMEMBER_WAIT for d in waits), waits
+        # the wait for room is bounded by REMEMBER_WAIT, whatever the load of the machine (1e-6 for float rounding on monotonic())
+        assert all(0 < d <= F.REMEMBER_WAIT + 1e-6 for d in waits), waits
         # and on the clock the caller is back long before STALL (10 s): headroom for a busy runner's refreshes and scheduling
         assert took <= F.REMEMBER_WAIT + 1.0, took
         assert len(open_entries(bundle)) == 1
@@ -402,7 +402,7 @@ def test_a_caller_never_waits_past_its_timeout_for_the_admission_another_writer_
         release.set()
         th.join(10)
         # the lock is waited for what is left of `timeout` and the margin, no more: exact, whatever the load of the machine
-        assert waits and waits[-1] <= 0.2 + F.ADMIT_MARGIN, waits
+        assert waits and waits[-1] <= 0.2 + F.ADMIT_MARGIN + 1e-6, waits
         # and on the clock the caller is back long before the other writer lets go (10 s): the margin is for a busy runner (a worker per
         # core, a slower Python), where the work around the wait takes longer than on a quiet machine
         assert took <= 0.2 + 1.0, took
