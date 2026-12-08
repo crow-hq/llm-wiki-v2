@@ -38,7 +38,7 @@ from tests.wiki.problems import errors
 from tests.wiki.test_librarian_crow import add_folder, draft, make_wiki, uncertain_alpha
 from tests.wiki.test_txn import digest
 
-SECRET = "ZEBRA-QUINCE-4417 a sentence of the note that nothing but the note may hold"
+WORDS = "ZEBRA-QUINCE-4417 a sentence of the note that nothing but the note may hold"
 
 
 @pytest.fixture
@@ -68,20 +68,20 @@ def everything(root: Path) -> bytes:
 
 def test_the_log_holds_no_text(base: Path, form: str) -> None:
     note = base / "a" / "note-2.md"
-    write_atomic(note, SECRET + "\n")  # the text a rewrite is about to replace is on the disk; the log must not copy it
+    write_atomic(note, WORDS + "\n")  # the text a rewrite is about to replace is on the disk; the log must not copy it
     section = txn.Txn(base, id=None)
     with txn.active(section):
         write_atomic(note, "something else\n")
-        txn.append(base / "log.md", "* **Created**: " + SECRET + "\n")
-        txn.append(base / "log.md", "* **Created**: " + SECRET[::-1] + "\n")
+        txn.append(base / "log.md", "* **Created**: " + WORDS + "\n")
+        txn.append(base / "log.md", "* **Created**: " + WORDS[::-1] + "\n")
     blob = everything(base)
-    assert SECRET.encode() not in blob and SECRET[::-1].encode() not in blob
-    assert base64.b64encode(SECRET.encode()) not in blob and base64.b64encode(("* **Created**: " + SECRET + "\n").encode()) not in blob
+    assert WORDS.encode() not in blob and WORDS[::-1].encode() not in blob
+    assert base64.b64encode(WORDS.encode()) not in blob and base64.b64encode(("* **Created**: " + WORDS + "\n").encode()) not in blob
     records = txn.read_records(base / txn.UNDO_FILE)
     assert {"copy", "len"} <= {r["t"] for r in records}
     assert all("data" not in r and "add" not in r for r in records)
     done = txn.recover(base)
-    assert done.rolled_back and note.read_text(encoding="utf-8") == SECRET + "\n" and done.conflicts == []
+    assert done.rolled_back and note.read_text(encoding="utf-8") == WORDS + "\n" and done.conflicts == []
     assert not any((base / txn.TRASH_DIR).iterdir())  # the images go when the log is over
 
 
