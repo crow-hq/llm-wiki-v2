@@ -72,6 +72,32 @@ def closed_wikis(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
             owner.close()
 
 
+@pytest.fixture(autouse=True)
+def whole_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first search waits for the index's build: on a slow machine it can take more than `BUILD_WINDOW`, and the answer is then
+    partial (`test_search_background.py` covers that and sets its own window); the rest of the suite expects whole answers."""
+    from llmw2 import searchindex as si
+
+    monkeypatch.setattr(si, "BUILD_WINDOW", 30.0)
+
+
+@pytest.fixture(autouse=True)
+def no_disk_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip hardware disk barriers (`fsync`, `fdatasync`, `sync`) on ephemeral `tmp_path` test files while keeping every library call
+    path, spy hook and coverage line intact (`journal._SYNC` stays `_plain_fsync`, which calls `os.fsync`)."""
+    from llmw2.bundle import journal as J
+
+    def noop(_fd: int = 0) -> None:
+        return None
+
+    monkeypatch.setattr(os, "fsync", noop)
+    if hasattr(os, "fdatasync"):
+        monkeypatch.setattr(os, "fdatasync", noop)
+    if hasattr(os, "sync"):
+        monkeypatch.setattr(os, "sync", lambda: None)
+    monkeypatch.setattr(J, "_FLUSH", noop)
+
+
 @pytest.fixture
 def tracker() -> UsageTracker:
     return UsageTracker()

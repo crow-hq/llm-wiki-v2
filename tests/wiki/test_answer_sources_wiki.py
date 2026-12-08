@@ -521,6 +521,7 @@ def test_an_answer_with_the_index_locked_is_given(
 ) -> None:
     from tests.wiki.test_answer_sources import make_wiki as found_wiki
 
+    monkeypatch.setattr(passageindex, "BUSY_S", 0.05)  # set before the held connection opens, else it waits 30 s
     wiki, _, _ = found_wiki(bundle, llm, classifier)
     ask(wiki, llm)  # the file is made
     other = _locked(bundle, monkeypatch)
@@ -559,6 +560,7 @@ def test_a_search_with_the_index_locked_gives_the_passages_read_without_it(
 ) -> None:
     from tests.wiki.test_answer_sources import make_wiki as found_wiki
 
+    monkeypatch.setattr(passageindex, "BUSY_S", 0.05)  # set before the held connection opens, else it waits 30 s
     wiki, _, _ = found_wiki(bundle, llm, classifier)
     expected = {h.path: h.passages for h in wiki.search(QUESTION)}
     other = _locked(bundle, monkeypatch)

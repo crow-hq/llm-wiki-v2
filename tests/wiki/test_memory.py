@@ -497,15 +497,17 @@ def test_while_the_work_asks_nothing_the_job_says_it_is_waiting(
     bundle: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # ARRANGE: the wiki is held for writing elsewhere, so the summarized memory waits to be filed
-    monkeypatch.setattr("llmw2.memory.WAIT", 0.2)
     wiki = client_wiki(bundle, llm, classifier)
     memory = Memory(lambda: wiki)
 
     async def go() -> tuple[Any, Any]:
         async with Client(memory.server) as session:
             started = (await session.call_tool("remember", {"text": "Revenue is booked on delivery."})).structured_content
-            await session.call_tool("reply", {"job": started["job"], "replies": {}})  # the filing starts: f1.r1 is asked
-            with wiki.store.lock():
+            # the filing starts with the full wait: f1.r1 is asked before WAIT is shortened
+            asked = (await session.call_tool("reply", {"job": started["job"], "replies": {}})).structured_content
+            assert [r["id"] for r in asked.get("requests", [])] == ["f1.r1"]
+            with monkeypatch.context() as m, wiki.store.lock():
+                m.setattr("llmw2.memory.WAIT", 0.2)
                 summary = {"f1.r1": json.dumps(WRITES["librarian/summarize"])}
                 waiting = await session.call_tool("reply", {"job": started["job"], "replies": summary})
             return waiting, (await played(session, waiting))[0]

@@ -84,7 +84,9 @@ def test_check_reports_a_segment_that_was_half_reused_and_prepare_finishes_it(tm
     j = Journal(tmp_path, segment_size=SMALL)
     j.prepare()
     assert grep(tmp_path, b"FORGET-ME-TEXT") == 0 and j.check() == []
-    assert 1 in j.free_segments() or any(n == 1 for n, _p, _h in j.segments())
+    # 000001.wal is either free (number 0) or already claimed by prepare() as the next spare segment (number > 1)
+    assert 1 in j.free_segments() or any(p.stem == "000001" for _n, p, _h in j.segments())
+    j.close()
 
 
 
