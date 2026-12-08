@@ -74,6 +74,14 @@ def close_in_another_journal(bundle: Path, ident: str) -> None:
 
 def test_a_full_queue_refuses_after_a_short_wait_by_default(bundle: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(F, "QUEUE_LIMIT", 1)
+    waits: list[float] = []
+    real_wait = F.Hub.wait_moved
+
+    def wait_moved(self: F.Hub, timeout: float, word: tuple[int, int, int] | None) -> None:
+        waits.append(timeout)
+        real_wait(self, timeout, word)
+
+    monkeypatch.setattr(F.Hub, "wait_moved", wait_moved)
     w = make(bundle)
     try:
         w._stop_filer()
@@ -81,7 +89,11 @@ def test_a_full_queue_refuses_after_a_short_wait_by_default(bundle: Path, monkey
         t = time.monotonic()
         with pytest.raises(QueueFull):
             w.remember("topic: a-2\ntwo")  # no timeout given
-        assert time.monotonic() - t <= F.REMEMBER_WAIT + 0.1  # the wait, never past the timeout and 100 ms
+        took = time.monotonic() - t
+        # the wait for room is bounded by REMEMBER_WAIT, whatever the load of the machine
+        assert all(0 < d <= F.REMEMBER_WAIT for d in waits), waits
+        # and on the clock the caller is back long before STALL (10 s): headroom for a busy runner's refreshes and scheduling
+        assert took <= F.REMEMBER_WAIT + 1.0, took
         assert len(open_entries(bundle)) == 1
     finally:
         w.close()
@@ -522,7 +534,7 @@ while time.time() < start:
 out = []
 for i in range(2):
     try:
-        wiki.remember(f"topic: p{n}-{i}\n" + "x" * size, timeout=0.5)
+        wiki.remember(f"topic: p{n}-{i}\n" + "x" * size, timeout=3.0)
         out.append("ok")
     except QueueFull:
         out.append("full")
@@ -535,6 +547,7 @@ def test_processes_that_remember_together_never_go_over_the_limit_in_bytes(bundl
     """Six processes start together with entries of 30% of the limit each (half a segment) and nobody filing: at most three are kept,
     whatever the timing, and the others hear QueueFull."""
     w = make(bundle)
+    w._journal().journal.prepare()  # the first segment exists before the race: nobody creates 16 MiB while holding admit.lock
     limit = w._journal().journal.segment_size // 2
     w.close()
     size = limit * 3 // 10

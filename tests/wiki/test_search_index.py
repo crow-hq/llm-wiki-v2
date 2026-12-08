@@ -41,6 +41,13 @@ from tests.wiki.test_search import make, paths
 VOCAB = [f"word{i}" for i in range(40)] + ["alpha", "beta", "gamma", "delta", "tiger", "river", "market", "garden"]
 
 
+@pytest.fixture(autouse=True)
+def whole_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first search waits for the index's build: on a slow machine it can take more than `BUILD_WINDOW`, and the answer is then
+    partial (`test_search_background.py` covers that); these tests are about the whole index."""
+    monkeypatch.setattr(si, "BUILD_WINDOW", 30.0)
+
+
 def _index_file(tmp_path: Path) -> Path:
     return tmp_path / "wiki" / si.INDEX_FILE
 

@@ -21,6 +21,7 @@ import pytest
 
 from llmw2 import Wiki, WikiConfig
 from llmw2 import search as S
+from llmw2 import searchindex as si
 from llmw2.models.usage import UsageTracker
 from tests.wiki.fakes import FakeLLM
 
@@ -212,6 +213,7 @@ def test_bm25_sums_in_numpy_to_the_same_scores(tmp_path: Path, monkeypatch: pyte
 def test_the_search_of_a_wiki_gives_the_same_notes_with_numpy_and_without(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fusion: str
 ) -> None:
+    monkeypatch.setattr(si, "BUILD_WINDOW", 30.0)  # the first search answers whole, however slow the machine (else partial)
     cfg = WikiConfig.from_env({"OKF_EMBEDDER_FUSION": fusion}, bundle=tmp_path / "wiki", mode="classic")
     rnd = random.Random(5)
     words = ["river", "stone", "market", "winter", "garden", "letter", "engine", "signal", "harbor", "meadow"]

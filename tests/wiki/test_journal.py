@@ -11,12 +11,14 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import contextlib
 import os
 import random
 import struct
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,23 @@ from llmw2.bundle.journal import Journal, JournalError, JournalVersionError
 
 ROOT = Path(__file__).resolve().parents[2]
 SMALL = 64 << 10  # a segment of 64 KiB: rotation and reuse in a test
+
+
+@pytest.fixture(autouse=True)
+def closed_journals(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Every `Journal` a test makes is closed after it, so its background spare-segment thread never outlives the test."""
+    made: list[Journal] = []
+    init = Journal.__init__
+
+    def tracked(self: Journal, *args: object, **kwargs: object) -> None:
+        init(self, *args, **kwargs)  # type: ignore[arg-type]
+        made.append(self)
+
+    monkeypatch.setattr(Journal, "__init__", tracked)
+    yield
+    for j in reversed(made):
+        with contextlib.suppress(Exception):
+            j.close()
 
 
 def new(root: Path, **kw: object) -> Journal:
@@ -616,10 +635,14 @@ def test_a_tail_hint_does_not_hide_a_torn_record_it_jumps_over(tmp_path: Path) -
     a.append_entry("a0")
     b = new(tmp_path)
     refs = [b.append_entry(f"b{i}") for i in range(6)]
+    b.close()
+    if a._preparer is not None:  # the spare-segment thread is done before the file is rewritten from outside
+        a._preparer.join(timeout=60)
     path = seg_path(tmp_path, 1)
     data = bytearray(path.read_bytes())
     data[refs[2].off + J.HEAD_SIZE + 6] ^= 0xFF
-    path.write_bytes(bytes(data))
+    with open(path, "r+b") as f:  # rewrite in place, never truncating the live segment to zero bytes
+        f.write(data)
     ref = a.append_entry("a1")
     assert ref.off == refs[-1].end  # what follows the damage is not written over
     c = new(tmp_path)
@@ -636,10 +659,14 @@ def test_a_tail_hint_beyond_what_the_file_holds_is_not_followed(tmp_path: Path) 
     a.append_entry("a0")
     b = new(tmp_path)
     refs = [b.append_entry(f"b{i}") for i in range(5)]
+    b.close()
+    if a._preparer is not None:  # the spare-segment thread is done before the file is rewritten from outside
+        a._preparer.join(timeout=60)
     path = seg_path(tmp_path, 1)
     data = bytearray(path.read_bytes())
     data[refs[1].off : refs[4].end] = bytes(refs[4].end - refs[1].off)
-    path.write_bytes(bytes(data))
+    with open(path, "r+b") as f:  # rewrite in place, never truncating the live segment to zero bytes
+        f.write(data)
     ref = a.append_entry("a1")
     assert ref.off == refs[1].off and ref.seq == refs[1].seq  # in front of the zeros, where the journal ends
     assert texts(new(tmp_path)) == ["a0", "b0", "a1"] and a.check() == []
@@ -654,12 +681,16 @@ def test_a_tail_hint_after_a_crash_in_the_middle_of_an_append(tmp_path: Path, cu
         b.append_entry(f"text {i}")
     mid = a.append_entry("a0")  # a is attached at the tail
     last = b.append_entry("the last one")
+    b.close()
+    if a._preparer is not None:  # the spare-segment thread is done before the file is rewritten from outside
+        a._preparer.join(timeout=60)
     if cut != "hint-not-written":
         path = seg_path(tmp_path, 1)
         data = bytearray(path.read_bytes())
         keep = (last.end - last.off) // 2 if cut == "half" else J.HEAD_SIZE
         data[last.off + keep : last.end] = bytes(last.end - last.off - keep)  # a torn record
-        path.write_bytes(bytes(data))
+        with open(path, "r+b") as f:  # rewrite in place, never truncating the live segment to zero bytes
+            f.write(data)
     set_tail(a, mid.salt, mid.end, mid.seq + 1, prev=mid.off)  # the hint is where it was before b's record
     ref = a.append_entry("next")
     if cut == "hint-not-written":
@@ -789,6 +820,8 @@ def test_on_macos_the_acknowledgement_is_a_full_fsync(tmp_path: Path, monkeypatc
     monkeypatch.setitem(sys.modules, "fcntl", fake)
     j = new(tmp_path)
     j.append_entry("first text")  # the segment exists now
+    if j._preparer is not None:  # the spare-segment thread calls _fsync_dir(os.fsync); finish it before asserting on the ack alone
+        j._preparer.join(timeout=60)
     before = len(fake.calls)
     monkeypatch.setattr(os, "fsync", lambda fd: pytest.fail("the acknowledgement went to os.fsync"))
     j.append_entry("second text")  # nothing but the acknowledgement flushes here

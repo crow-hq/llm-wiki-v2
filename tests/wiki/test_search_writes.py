@@ -14,9 +14,19 @@ __copyright__ = (
 import random
 from pathlib import Path
 
+import pytest
+
 from llmw2 import Wiki
+from llmw2 import searchindex as si
 from tests.wiki.test_search import paths
 from tests.wiki.test_search_index import VOCAB, _age, _expected, _fresh_rows, _index_file, _random_wiki, _rows
+
+
+@pytest.fixture(autouse=True)
+def whole_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first search waits for the index's build: on a slow machine it can take more than `BUILD_WINDOW`, and the answer is then
+    partial (`test_search_background.py` covers that); these tests are about the whole index."""
+    monkeypatch.setattr(si, "BUILD_WINDOW", 30.0)
 
 
 def test_a_sequence_of_notes_with_searches_between_ranks_as_the_bm25_of_the_files(tmp_path: Path) -> None:
