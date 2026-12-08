@@ -86,26 +86,30 @@ if sys.platform == "win32":
     _SHARED_READ = (0x80000000, 0x7, None, 3, 0x80, None)  # GENERIC_READ; share read, write and delete; OPEN_EXISTING; normal
     _INVALID_HANDLE = wintypes.HANDLE(-1).value
 
+    def _open_shared(path: Path) -> IO[bytes]:
+        """`open_note` on Windows: the file open for reading, shared for reading, writing and deleting."""
+        handle = _kernel32.CreateFileW(str(path), *_SHARED_READ)
+        if handle in (None, _INVALID_HANDLE):
+            error = ctypes.get_last_error()
+            raise OSError(0, ctypes.FormatError(error), str(path), error)  # FileNotFoundError, PermissionError... from the Windows error
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)  # type: ignore[attr-defined,unused-ignore]
+        except BaseException:
+            _kernel32.CloseHandle(handle)
+            raise
+        try:
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
 
 def open_note(path: Path) -> IO[bytes]:
     """A file of the wiki open for reading. On Windows it is shared for deleting too (FILE_SHARE_DELETE), as any open file is on POSIX:
     another process may delete or replace it while this one reads it (a purge, a filing), and is never refused because of it."""
-    if sys.platform != "win32":
-        return open(path, "rb")
-    handle = _kernel32.CreateFileW(str(path), *_SHARED_READ)
-    if handle in (None, _INVALID_HANDLE):
-        error = ctypes.get_last_error()
-        raise OSError(0, ctypes.FormatError(error), str(path), error)  # FileNotFoundError, PermissionError... from the Windows error
-    try:
-        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)  # type: ignore[attr-defined,unused-ignore]
-    except BaseException:
-        _kernel32.CloseHandle(handle)
-        raise
-    try:
-        return os.fdopen(fd, "rb")
-    except BaseException:
-        os.close(fd)
-        raise
+    if sys.platform == "win32":
+        return _open_shared(path)
+    return open(path, "rb")
 
 
 def read_bytes(path: Path) -> bytes:

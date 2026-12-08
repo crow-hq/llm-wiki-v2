@@ -391,8 +391,8 @@ def test_a_load_while_another_agent_removes_a_folder_leaves_it_out(tmp_path: Pat
 
     def scandir(path: Any) -> Any:
         if Path(path) == folder:
-            for f in folder.iterdir():
-                f.unlink()
+            for name in os.listdir(folder):  # not iterdir: from Python 3.13 it calls os.scandir, this function
+                (folder / name).unlink()
             folder.rmdir()
         return real(path)
 

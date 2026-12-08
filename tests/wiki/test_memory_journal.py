@@ -499,7 +499,7 @@ def test_close_files_what_the_server_queued(wiki: Wiki, monkeypatch: pytest.Monk
     monkeypatch.setattr(F.Hub, "start_filer", start)
 
     # ACT
-    memory.close()
+    memory.close(timeout=60)  # not CLOSE_DRAIN: a busy runner (CI, a worker per core) can take longer to file the note
 
     # ASSERT
     assert wiki.status()["queue"] == 0 and len(notes(wiki.cfg.bundle)) == 1

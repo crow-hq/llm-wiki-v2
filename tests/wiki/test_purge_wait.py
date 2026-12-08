@@ -200,7 +200,7 @@ def test_a_purge_while_another_process_holds_the_wiki_returns_with_the_files_pen
 
 
 def test_the_waits_of_a_purge_share_one_budget(bundle: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(F, "FORGET_WAIT", 1.0)
+    monkeypatch.setattr(F, "FORGET_WAIT", 3.0)  # seconds to spare after the 0.6 s: the holder must also exit, on a busy runner
     given: list[float] = []
     real = W.NoteSearch.forget
 

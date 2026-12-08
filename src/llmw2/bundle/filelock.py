@@ -266,7 +266,7 @@ class FileLock:
             time.sleep(min(POLL_S, left))
 
     def release(self) -> None:
-        if self._queued is not None:
+        if sys.platform == "win32" and self._queued is not None:  # set on Windows only, where the function is
             handle, self._queued = self._queued, None
             try:
                 _queued_unlock(handle)
