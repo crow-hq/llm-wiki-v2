@@ -104,12 +104,14 @@ class Held:
 def test_remember_answers_while_the_wiki_is_held_for_writing_and_search_and_read_note_find_it(wiki: Wiki) -> None:
     # ARRANGE: a filing elsewhere holds the wiki, which `ingest` would wait for
     memory = Memory(lambda: wiki)
+    wiki._journal().journal.prepare()  # segment files ready before we time the calls under the held lock
     held = Held(wiki)
     try:
         # ACT
         start = time.monotonic()
         kept, found, waiting = calls(memory, ("remember", {"text": FACT, "title": "Dock"}), ("search", {"query": WORD}), ("status", {}))
         took = time.monotonic() - start
+        still_held = held.thread.is_alive()
     finally:
         held.release()
     wiki.drain(30)
@@ -117,7 +119,7 @@ def test_remember_answers_while_the_wiki_is_held_for_writing_and_search_and_read
 
     # ASSERT
     body = kept.structured_content
-    assert not kept.is_error and took < 10  # the lock was held for 20 s
+    assert not kept.is_error and still_held and took < 20  # the lock was still held (would stay held for 20 s)
     assert body["state"] in ("queued", "filing") and body["key"].startswith("text:") and body["id"]
     assert [h["path"] for h in found.structured_content["result"]] == [f"pending:{body['id']}"]
     assert set(waiting.structured_content) == set(F.ENTRY_KEYS) and waiting.structured_content["queue"] == 1

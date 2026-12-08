@@ -579,7 +579,7 @@ def test_one_wait_in_all_with_a_reader_on_the_index_and_the_lease_held_elsewhere
 
     from llmw2 import searchindex as si
 
-    monkeypatch.setattr(F, "FORGET_WAIT", 3.0)
+    monkeypatch.setattr(F, "FORGET_WAIT", 5.0)
     w, _ = make(bundle)
     w.remember(TEXT, key=KEY, title=TITLE)
     w.drain(60)

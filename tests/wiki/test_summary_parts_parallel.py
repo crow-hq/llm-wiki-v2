@@ -171,14 +171,17 @@ def test_the_calls_of_the_parts_count_in_the_usage_of_the_document(tracker: Usag
 class LongLLM(ContentLLM):
     """tests.wiki.fakes.ContentLLM with the calls of a long source, each part taking PAUSE seconds, and a gauge."""
 
-    def __init__(self, usage: UsageTracker) -> None:
+    def __init__(self, usage: UsageTracker, *, together: int = 0) -> None:
         super().__init__(usage)
         self.gauge = Gauge()
+        self.together = threading.Barrier(together, timeout=10) if together else None
 
     def chat(self, messages: list[dict[str, str]], *, op: str = "", json_mode: bool = False, max_tokens: int | None = None) -> str:
         self.gauge.enter(op)
         try:
             if op == PART:
+                if self.together is not None:
+                    self.together.wait()  # BrokenBarrierError unless all of them are asked at once
                 time.sleep(PAUSE)
             return super().chat(messages, op=op, json_mode=json_mode, max_tokens=max_tokens)
         finally:
@@ -197,8 +200,8 @@ def long_source(topic: str) -> str:
     return f"topic: {topic}\n\n" + document()
 
 
-def make(bundle: Path, concurrency: int) -> tuple[Wiki, LongLLM]:
-    llm = LongLLM(UsageTracker())
+def make(bundle: Path, concurrency: int, *, together: int = 0) -> tuple[Wiki, LongLLM]:
+    llm = LongLLM(UsageTracker(), together=together)
     w = Wiki(WikiConfig(bundle=bundle, mode="classic", concurrency=concurrency, llm=LLMConfig(read_chars=READ)), llm=llm)
     w.init()
     return w, llm
@@ -227,11 +230,12 @@ def test_a_batch_at_one_asks_the_parts_in_turn(tmp_path: Path) -> None:
 
 
 def test_the_filer_asks_the_parts_of_an_entry_at_once_within_the_concurrency(tmp_path: Path) -> None:
-    w, llm = make(tmp_path / "wiki", 4)
+    w, llm = make(tmp_path / "wiki", 4, together=4)
     try:
         w.remember(long_source("alpha-1"), title="One")
         w.drain(30)
         assert llm.gauge.parts_peak == 4
+        llm.together = None
         for i in range(3):  # three entries prepared at once (the filer's and the prefetch's) and their parts: still 4 calls at most
             w.remember(long_source(f"beta-{i}"), title=f"B{i}")
         w.drain(60)

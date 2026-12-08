@@ -1072,7 +1072,8 @@ class Filer(threading.Thread):
             self.hub.notify()
 
     def _sleep(self, seconds: float) -> None:
-        self.kicked.wait(seconds)
+        if not self.stopping:
+            self.kicked.wait(seconds)
         self.kicked.clear()
 
     def _serve(self) -> None:
@@ -1218,6 +1219,7 @@ class Filer(threading.Thread):
     def _retry(self, entry: Entry, e: BaseException, *, quick: bool = False) -> None:
         """A failure that may pass (a model, the network, a cap, a full disk): the entry stays first, and is tried again after a delay
         that grows, which `drain` cuts short."""
+        self.kicked.clear()  # a kick before this failure got this attempt started; only a kick after it cuts its backoff short
         count, message = self._note_error(entry, e)
         log.warning("filing entry %s failed, to be tried again: %s", entry.id, message)
         self.state = "error"
