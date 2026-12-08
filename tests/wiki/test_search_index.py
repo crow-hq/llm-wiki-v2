@@ -328,6 +328,38 @@ def test_a_file_that_cannot_be_written_leaves_the_search_working_in_memory(tmp_p
     assert paths(Wiki(wiki.cfg, llm=wiki.llm).search("refund thirty days", k=1)) == ["refunds.md"]
 
 
+def test_an_index_kept_in_memory_searches_what_is_left_after_the_wiki_is_cleared(tmp_path: Path) -> None:
+    wiki = make(tmp_path)
+    cache = tmp_path / "wiki" / ".llmw2" / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    for f in cache.glob("search-v*.sqlite*"):
+        f.unlink()
+    if not any(cache.iterdir()):
+        cache.rmdir()
+    (tmp_path / "wiki" / ".llmw2" / "cache").write_bytes(b"a file where the folder should be")
+    kept = Wiki(wiki.cfg, llm=wiki.llm)
+    assert paths(kept.search("refund thirty days", k=1)) == ["refunds.md"] and kept._search.index.in_memory
+
+    # ACT
+    kept.clear()
+
+    # ASSERT: the index let go of its connection and of what it held, and the next search reads the wiki as it is now
+    assert paths(kept.search("refund thirty days", k=1)) == []
+
+
+def test_an_index_of_no_file_is_made_again_after_it_was_closed() -> None:
+    index = si.SearchIndex(None)
+    first = index._open()
+
+    # ACT
+    index.close()
+
+    # ASSERT
+    with pytest.raises(sqlite3.ProgrammingError):
+        first.execute("SELECT 1")  # its connection was closed, not left to the garbage collector
+    assert index._open().execute("SELECT count(*) FROM docs").fetchone() == (0,) and len(index) == 0
+
+
 def test_a_bad_file_in_the_wiki_is_left_out_and_not_read_again(tmp_path: Path) -> None:
     wiki = make(tmp_path)
     broken = tmp_path / "wiki" / "broken.md"

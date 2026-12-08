@@ -354,11 +354,21 @@ def test_an_entry_closed_between_the_read_and_the_wait_is_not_missed(bundle: Pat
         w.close()
 
 
-def test_a_caller_never_waits_past_its_timeout_for_the_admission_another_writer_holds(bundle: Path) -> None:
+def test_a_caller_never_waits_past_its_timeout_for_the_admission_another_writer_holds(
+    bundle: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Another writer holds the journal's admission lock (a long line of callers before this one): the wait for it ends with the wait
     for room, `timeout` and a margin, and the call says NOT saved; nothing is written."""
     w = make(bundle)
     held, release = threading.Event(), threading.Event()
+    waits: list[float] = []
+    real_append = J.Journal.append_entry
+
+    def append_entry(self: J.Journal, *args: Any, **kwargs: Any) -> Any:
+        waits.append(kwargs["admit_wait"])
+        return real_append(self, *args, **kwargs)
+
+    monkeypatch.setattr(J.Journal, "append_entry", append_entry)
 
     def other_writer() -> None:
         gate = FileLock(bundle / J.JOURNAL_DIR / "admit.lock")
@@ -379,7 +389,11 @@ def test_a_caller_never_waits_past_its_timeout_for_the_admission_another_writer_
         took = time.monotonic() - t
         release.set()
         th.join(10)
-        assert took <= 0.2 + 0.1, took
+        # the lock is waited for what is left of `timeout` and the margin, no more: exact, whatever the load of the machine
+        assert waits and waits[-1] <= 0.2 + F.ADMIT_MARGIN, waits
+        # and on the clock the caller is back long before the other writer lets go (10 s): the margin is for a busy runner (a worker per
+        # core, a slower Python), where the work around the wait takes longer than on a quiet machine
+        assert took <= 0.2 + 1.0, took
         assert str(e.value).startswith("NOT saved") and "admission" in str(e.value)
         assert e.value.reason == "busy" and "not full" in str(e.value) and "is full" not in str(e.value)  # the true reason
         assert len(open_entries(bundle)) == 1

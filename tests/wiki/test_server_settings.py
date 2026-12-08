@@ -245,3 +245,83 @@ def test_without_the_mcp_extra_mcp_says_what_to_install_and_the_page_knows(
     # ASSERT
     assert (mcp.status_code, mcp.json()["detail"]) == (501, NO_MCP)
     assert view["mcp_installed"] is False
+
+
+def test_a_settings_file_that_cannot_be_read_is_a_500_that_says_why(local: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(self: Settings) -> dict[str, Any]:
+        raise ValueError("config.json is not valid JSON")
+
+    monkeypatch.setattr(Settings, "view", broken)
+
+    response = local.get("/settings")
+
+    assert response.status_code == 500 and response.json()["detail"] == "config.json is not valid JSON"
+
+
+class Closing:
+    """Records the wikis the app made and then let go of because the save failed."""
+
+    def __init__(self, llm: FakeLLM) -> None:
+        self.llm, self.made, self.closed = llm, [], []
+
+    def make_wiki(self, cfg: WikiConfig) -> Wiki:
+        wiki = Wiki(cfg, llm=self.llm)
+        self.made.append(wiki)
+        real = wiki.close
+        wiki.close = lambda: (self.closed.append(wiki), real())[1]  # type: ignore[method-assign]
+        return wiki
+
+
+@pytest.mark.parametrize("path", ["/settings", "/settings/memory"])
+def test_a_save_that_the_file_refuses_is_a_422_and_the_wiki_made_for_it_is_let_go_of(
+    classic_wiki: Wiki, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    spy = Closing(llm)
+
+    def refuse(self: Settings, *args: Any, **kwargs: Any) -> None:
+        raise ValueError("the file changed meanwhile")
+
+    monkeypatch.setattr(Settings, "save", refuse)
+    client = TestClient(create_app(classic_wiki, settings=Settings({}), make_wiki=spy.make_wiki), **LOCAL)
+    body = {"provider": "ollama", "mode": "classic"} if path == "/settings" else {"mcp": "true"}
+
+    response = client.post(path, json=body)
+
+    assert response.status_code == 422 and "the file changed meanwhile" in response.json()["detail"]
+    assert spy.closed == spy.made and len(spy.made) == 1
+
+
+@pytest.mark.parametrize("path", ["/settings", "/settings/memory"])
+def test_a_save_that_the_disk_refuses_is_the_disks_error_and_the_wiki_made_for_it_is_let_go_of(
+    classic_wiki: Wiki, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    spy = Closing(llm)
+
+    def refuse(self: Settings, *args: Any, **kwargs: Any) -> None:
+        raise PermissionError("the settings file cannot be written")
+
+    monkeypatch.setattr(Settings, "save", refuse)
+    client = TestClient(create_app(classic_wiki, settings=Settings({}), make_wiki=spy.make_wiki), **LOCAL)
+    body = {"provider": "ollama", "mode": "classic"} if path == "/settings" else {"mcp": "true"}
+
+    with pytest.raises(PermissionError, match="cannot be written"):
+        client.post(path, json=body)
+
+    assert spy.closed == spy.made and len(spy.made) == 1
+
+
+def test_a_memory_switch_that_is_not_valid_is_a_422(local: TestClient, rebuilt: list[WikiConfig]) -> None:
+    response = local.post("/settings/memory", json={"mcp_models": "nobody"})
+
+    assert response.status_code == 422 and rebuilt == []
+
+
+def test_the_settings_test_passes_on_the_warning_about_a_model_with_a_small_context(
+    local: TestClient, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    llm.add("settings/probe", "OK")
+    monkeypatch.setattr("llmw2.server.context_warning", lambda cfg: "this model reads 4k tokens: notes may be cut")
+
+    body = local.post("/settings/test", json={"provider": "ollama", "model": "tiny", "mode": "classic"}).json()
+
+    assert body["ok"] is True and body["warning"] == "this model reads 4k tokens: notes may be cut"

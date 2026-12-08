@@ -15,6 +15,7 @@ from llmw2 import CLASSIC, Candidate, Route, StepContext, StepError, Steps, Wiki
 from llmw2.bundle.document import OKFDocument
 from llmw2.bundle.store import LOCK_FILE
 from llmw2.bundle.tree import Folder, Note
+from llmw2.bundle.txn import UNDO_FILE
 from tests.wiki.fakes import FakeLLM
 
 
@@ -23,8 +24,9 @@ def read(path: Path) -> OKFDocument:
 
 
 def snapshot(bundle: Path) -> dict[str, bytes]:
-    """Every file of the bundle, to prove a failed operation wrote nothing."""
-    files = [p for p in sorted(bundle.rglob("*")) if p.is_file() and p.relative_to(bundle).as_posix() != LOCK_FILE]
+    """Every file of the bundle, to prove a failed operation wrote nothing. Not the undo log: a segment (POSIX) takes a new salt at
+    each section, one rolled back too."""
+    files = [p for p in sorted(bundle.rglob("*")) if p.is_file() and p.relative_to(bundle).as_posix() not in (LOCK_FILE, UNDO_FILE)]
     return {str(p.relative_to(bundle)): p.read_bytes() for p in files}
 
 

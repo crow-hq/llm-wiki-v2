@@ -193,7 +193,13 @@ def test_any_number_of_different_wheres_reads_the_fields_once_until_the_file_cha
     """The notes are grouped by their fields text once: forty different `where` (more than any small cache of answers) read `docbody`
     once, and a write reads it again."""
     wiki = build(tmp_path)
+    for f in (tmp_path / "wiki").glob("*.md"):  # a note written a moment ago is read again by each search until it is old enough to trust
+        _age(f)  # (its stamp is then written: a write, so the fields are grouped again), however slow the machine is
     assert wiki.search("pricing", k=3)  # the index is there, no `where` asked yet
+    # the build in the background is over, and this process has read what it wrote last: a write after the fields were grouped would make
+    # the scan stale, and the search would group them again
+    wiki._search.complete(wiki.store)
+    assert wiki.search("pricing", k=3)
     db = wiki._search.index._open()
     seen: list[str] = []
     db.set_trace_callback(seen.append)
@@ -207,6 +213,7 @@ def test_any_number_of_different_wheres_reads_the_fields_once_until_the_file_cha
             wiki.store.load(), title="Iota", summary="pricing", body="pricing iota", tags=[], source={"resource": "/raw/i.md"},
             fields={"owner": "nobody3"},
         )
+        _age(tmp_path / "wiki" / "iota.md")
         assert paths(wiki.search("pricing", k=8, where={"owner": "nobody3"})) == ["iota.md"]
         assert len([s for s in seen if "FROM docbody" in s and "fields" in s]) == 2
     finally:

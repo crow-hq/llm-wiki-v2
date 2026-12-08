@@ -93,6 +93,7 @@ def test_what_was_purged_is_in_no_byte_of_the_bundle_not_even_in_the_journal(lin
     assert SECRET.encode() in every_byte(linked)
 
     run_here(linked, "scrub")
+    txn.wipe(linked)  # as `Wiki.purge` does after its sections: a segment (POSIX) keeps the bytes of its records until then
 
     data = every_byte(linked)
     assert b"note-3.md" not in data and b"Note 3](" not in data and b"note-5.md" not in data
@@ -217,7 +218,9 @@ def test_the_journal_of_a_section_that_patched_and_committed_is_only_emptied(lin
     after = digest(linked)
     done = txn.recover(linked)
     assert done.committed and digest(linked) == after
-    assert not list((linked / txn.TRASH_DIR).iterdir()) and b"note-3.md" not in every_byte(linked)
+    assert not list((linked / txn.TRASH_DIR).iterdir())
+    txn.wipe(linked)  # as `Wiki.purge` does after its sections: a segment (POSIX) keeps the bytes of its records until then
+    assert b"note-3.md" not in every_byte(linked)
 
 
 # -- Wiki.purge as a whole: the B11 criterion (the text is gone; a power cut leaves nothing half done) ----------------------------

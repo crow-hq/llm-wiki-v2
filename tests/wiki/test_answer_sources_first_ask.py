@@ -11,7 +11,9 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import contextlib
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -170,9 +172,10 @@ def test_hand_edit_invalidates_cached_said_on_fast_path(
     finally:
         w1.close()
 
-    # Hand-edit archive note on disk to say PLACE word-for-word, then age past RACY_NS
+    # Hand-edit archive note on disk to say its source word-for-word (every passage, PLACE's among them: a passage is said only
+    # whole, and PLACE shares one with the filler), then age past RACY_NS
     note_path = bundle / archive
-    note_path.write_text(note_path.read_text(encoding="utf-8") + f"\n\n{PLACE}\n", encoding="utf-8")
+    note_path.write_text(note_path.read_text(encoding="utf-8") + f"\n\n{FILLER} {PLACE} {FILLER}\n", encoding="utf-8")
     _age(bundle)
 
     # New Wiki: SearchIndex updates docs stamp/hash, PassageIndex invalidates cached said -> PLACE is no longer added as a passage
@@ -189,8 +192,9 @@ def test_hand_edit_invalidates_cached_said_on_fast_path(
     try:
         p2, _ = ask(w2, llm)
         assert loads == 0
-        # Because shipping-archive.md now states PLACE itself, `said` was invalidated and PLACE is NOT added as a source excerpt
-        assert "Source excerpt" not in p2 or PLACE not in p2.split("Source excerpt", 1)[1]
+        # Because shipping-archive.md now states its source itself, `said` was invalidated and PLACE is NOT added as a source excerpt
+        # (an excerpt is the paragraph after its heading: the note's own text, PLACE included, may come after another note's excerpt)
+        assert not [e for e in re.findall(r"Source excerpt:\n\n(.*?)(?:\n\n|$)", p2, re.S) if PLACE in e]
     finally:
         w2.close()
 
@@ -249,7 +253,7 @@ def test_partial_or_absent_search_index_falls_back_cleanly(
 
     # Simulate partial (incomplete) search index by deleting meta 'complete'
     idx_path = bundle / si.INDEX_FILE
-    with sqlite3.connect(idx_path) as db:
+    with contextlib.closing(sqlite3.connect(idx_path)) as db, db:  # `with db` commits, `closing` closes
         db.execute("DELETE FROM meta WHERE k = 'complete'")
 
     loads = 0
@@ -425,7 +429,7 @@ def test_copies_indexed_cold_notes_table_populates_cache_and_second_ask_hits_it(
     assert loads == 0
     assert PLACE in p1
     cold_note_ats = len(set(note_ats))
-    with sqlite3.connect(bundle / PASSAGES_FILE) as db:
+    with contextlib.closing(sqlite3.connect(bundle / PASSAGES_FILE)) as db, db:  # `with db` commits, `closing` closes
         cached_count = db.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
     assert cached_count >= 10  # cold path populated `notes` for all non-front aged notes
 
@@ -518,7 +522,7 @@ def test_racy_notes_are_not_persisted_in_notes_table(
     try:
         wiki._sources.passages.sync(wiki.store, again=True)
         wiki._sources.prime(wiki.store, wiki.store.load().all_notes(), sync=False)
-        with sqlite3.connect(bundle / PASSAGES_FILE) as db:
+        with contextlib.closing(sqlite3.connect(bundle / PASSAGES_FILE)) as db, db:  # `with db` commits, `closing` closes
             assert db.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 0
 
         wiki._search.complete(wiki.store)
@@ -526,14 +530,14 @@ def test_racy_notes_are_not_persisted_in_notes_table(
         assert citers is not None and rel in citers
         copies, unread = wiki._sources.copies_indexed(wiki.store, [], citers)
         assert len(copies) == 1 and unread == 0
-        with sqlite3.connect(bundle / PASSAGES_FILE) as db:
+        with contextlib.closing(sqlite3.connect(bundle / PASSAGES_FILE)) as db, db:  # `with db` commits, `closing` closes
             assert db.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 0
 
         # Once the note ages past RACY_NS, `prime` persists its hashed row
         _age(bundle)
         monkeypatch.setattr(pi, "RACY_NS", RACY_NS)
         wiki._sources.prime(wiki.store, wiki.store.load().all_notes(), sync=False)
-        with sqlite3.connect(bundle / PASSAGES_FILE) as db:
+        with contextlib.closing(sqlite3.connect(bundle / PASSAGES_FILE)) as db, db:  # `with db` commits, `closing` closes
             assert db.execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 1
     finally:
         wiki.close()

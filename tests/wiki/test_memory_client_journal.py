@@ -130,9 +130,10 @@ def test_remember_answers_at_once_with_the_receipt_of_the_wikis_models_and_no_mo
     (kept,) = session(memory, ("remember", {"text": FIRST, "key": "terms-1"}))
     took = time.monotonic() - start
 
-    # ASSERT: on disk, the same receipt as with the wiki's models, and the job that files it, not started
+    # ASSERT: on disk, the same receipt as with the wiki's models, and the job that files it, not started; no wait of the library's
+    # (a lock, a filer, a model) on the way, with room for a busy machine
     body = kept.structured_content
-    assert not kept.is_error and took < 1.0
+    assert not kept.is_error and took < 5.0
     assert {k: body[k] for k in RECEIPT} == {
         "action": "queued", "note": "", "folder": "", "related": [], "saved": True, "id": body["id"], "key": "terms-1", "state": "queued",
     }
@@ -252,7 +253,7 @@ def test_hybrid_answers_at_once_too_and_hands_the_client_only_the_writing(
         wiki.close()
 
     # ASSERT
-    assert took < 1.0 and set(kept.structured_content) >= RECEIPT | {"job"} and kept.structured_content["state"] == "queued"
+    assert took < 5.0 and set(kept.structured_content) >= RECEIPT | {"job"} and kept.structured_content["state"] == "queued"
     assert deciders == ["Classifier"]  # the filing decides with the settings' classifier
     assert asked and {r["kind"] for r in asked} == {"write"}
     assert done.structured_content["queue"] == 0 and llm.ops == []

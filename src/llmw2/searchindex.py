@@ -385,6 +385,8 @@ class SearchIndex:
 
     def _to_memory(self) -> None:
         self._close_held()
+        if self._mem is not None:
+            self._mem.close()
         self._mem = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         self._schema(self._mem)
         self._clear()
@@ -420,6 +422,10 @@ class SearchIndex:
 
     def _open(self) -> sqlite3.Connection:
         if self._mem is not None:
+            return self._mem
+        if self.path is None:  # an index of no file, closed (`close`): made again in memory, empty
+            self._to_memory()
+            assert self._mem is not None
             return self._mem
         search = getattr(self._looks, "on", None)
         if self._held is not None:
@@ -727,6 +733,10 @@ class SearchIndex:
         """Let go of the file, and of the listing shared for it."""
         with self._mutex:
             self._close_held()
+            if self._mem is not None:  # an index in memory goes with its connection: the next use reads the notes again, from the
+                self._mem.close()  # file if it can be used now, else in memory (`_open`)
+                self._mem = None
+                self._clear()
             listing, self._listing = self._listing, None
             if listing is not None:
                 listing.close()

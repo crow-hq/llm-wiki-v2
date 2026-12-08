@@ -171,8 +171,9 @@ def test_a_log_with_a_commit_is_only_emptied(base: Path) -> None:
     with txn.active(section):
         write_atomic(kept / "extra.md", "x\n")
     section.commit()
-    os.close(section._fd)  # type: ignore[arg-type]
-    assert txn.pending(kept)
+    section.abandon()  # the log as the process left it, in either format
+    # it ends with the commit (pending in the line format; a segment that committed is done and only waits for its new salt)
+    assert txn.read_records(kept / txn.UNDO_FILE)[-1]["t"] == "commit"
     store.init()
     assert (kept / "extra.md").exists() and not txn.pending(kept)
 

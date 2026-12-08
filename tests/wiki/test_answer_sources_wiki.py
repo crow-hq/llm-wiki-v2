@@ -13,6 +13,7 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import contextlib
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
@@ -595,7 +596,7 @@ def test_a_copy_unreadable_while_its_note_is_compared_loses_no_passage(
     prompt, _ = ask(wiki, llm)
     assert seen["n"] >= 2
     assert "could not be read to see what its note says" in caplog.text
-    with sqlite3.connect(str(bundle / PASSAGES_FILE)) as db:
+    with contextlib.closing(sqlite3.connect(str(bundle / PASSAGES_FILE))) as db, db:  # `with db` commits, `closing` closes
         said = db.execute("SELECT count(*) FROM said s JOIN copies c ON c.id = s.copy WHERE length(s.js) / 4 = c.count").fetchone()[0]
     assert said == 0  # no copy kept as wholly said
     monkeypatch.setattr(wiki.store, "read", read)

@@ -150,6 +150,8 @@ def test_a_search_looks_at_the_index_file_once_and_still_sees_a_replaced_file_or
         held = index._held
         assert paths(wiki.search(query, k=1)) == expected
         assert index._held is not held
+    assert index._held is not None
+    index._held.close()  # opened as of another pid: the library leaves such a connection to the process it was opened by, here this one
 
 
 @pytest.mark.parametrize("writer", ["another process", "this process"])

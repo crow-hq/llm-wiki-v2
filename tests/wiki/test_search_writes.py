@@ -93,6 +93,7 @@ def test_a_held_connection_is_opened_again_after_a_replaced_file_or_a_fork(tmp_p
     index._held_id = (os.getpid() + 1, *index._held_id[1:])  # a fork: the connection belongs to the parent
     assert paths(wiki.search("alpha", 3))
     assert not Spy.closed and index._held is not spy  # the parent's connection is left alone, a new one is used
+    spy.db.close()  # the library leaves what it takes for its parent's to the parent: the pid was shifted here, it is ours
     wiki.close()
 
 

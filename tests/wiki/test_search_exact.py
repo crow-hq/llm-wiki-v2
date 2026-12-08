@@ -150,3 +150,34 @@ def test_a_query_with_no_expression_keeps_the_order(tmp_path: Path) -> None:
 )
 def test_exact_expressions(query: str, expected: list[str]) -> None:
     assert exact_expressions(query) == expected
+
+
+def test_only_the_last_texts_a_process_read_are_kept_and_the_order_is_still_the_whole_ones(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wiki = make(tmp_path, [*FILLER, ("Ticket", f"Ticket AB-1001 was closed after the {PROCESS}.")])
+    expected = paths(Wiki(wiki.cfg, llm=wiki.llm), f"{PROCESS} for AB-1001", k=3)
+    monkeypatch.setattr(search_module, "EXACT_KEPT", 2)
+
+    got = paths(wiki, f"{PROCESS} for AB-1001", k=3)
+
+    assert got == expected and got[0] == "ticket.md"
+    assert len(wiki._search._kept) == 2  # the others were let go, the least recently used first
+
+
+def test_a_candidate_taken_away_while_the_search_reads_it_does_not_stop_the_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wiki = make(tmp_path, [*FILLER, ("Ticket", f"Ticket AB-1001 was closed after the {PROCESS}.")])
+    real = search_module.NoteSearch._read
+
+    def read(self: search_module.NoteSearch, rel: str) -> object:
+        if rel == "ticket.md":
+            raise FileNotFoundError(rel)
+        return real(self, rel)
+
+    monkeypatch.setattr(search_module.NoteSearch, "_read", read)
+
+    got = paths(wiki, f"{PROCESS} for AB-1001", k=4)
+
+    assert len(got) == 4 and sorted(got) == sorted(paths(Wiki(wiki.cfg, llm=wiki.llm), f"{PROCESS} for AB-1001", k=4))

@@ -323,3 +323,15 @@ def test_the_vectors_keep_their_rollback_journal_between_writes_and_a_purge_cuts
     assert journal.exists() and journal.stat().st_size > 0  # PERSIST: not made and deleted at every write
     cache.truncate_journal()
     assert journal.stat().st_size == 0 and set(cache.get(["a", "b", ""])) == {"a", "b"}
+
+
+def test_an_embedder_that_gives_a_different_number_of_vectors_than_texts_is_a_configuration_error(tmp_path: Path) -> None:
+    from llmw2.errors import ConfigError
+
+    def short(texts: list[str]) -> list[list[float]]:
+        return [[1.0, 0.0, 0.0]]
+
+    wiki = make(tmp_path, short)  # type: ignore[arg-type]
+
+    with pytest.raises(ConfigError, match=r"the embedder returned 1 vectors for \d+ texts"):
+        wiki.search("refund within thirty days", k=2)

@@ -162,7 +162,7 @@ def bundle_format(root: Path) -> int:
         try:
             data = path.read_bytes()
             break
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):  # no such folder; on POSIX, a file where a folder of the path should be
             return 1
         except PermissionError:
             if attempt == FORMAT_READS - 1:

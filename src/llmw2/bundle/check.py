@@ -186,7 +186,7 @@ def _check_leftovers(root: Path) -> list[Problem]:
     """The temporary file of a write that was cut (`.<name>.<pid>.<thread>.tmp`), anywhere in the bundle."""
     found: list[Problem] = []
     for folder, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d != ".git"]
+        dirs[:] = sorted(d for d in dirs if d != ".git")  # in order of name, as on every system (a listing is not, on POSIX)
         found += [
             Problem((Path(folder) / name).relative_to(root).as_posix(), "left by an interrupted write")
             for name in sorted(files)

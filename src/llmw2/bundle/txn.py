@@ -352,6 +352,11 @@ class Txn:
             fresh = not self.undo.exists()
             self.undo.parent.mkdir(parents=True, exist_ok=True)
             self._fd = os.open(self.undo, os.O_RDWR | os.O_CREAT | _BINARY)
+            if os.read(self._fd, len(journal.MAGIC)) == journal.MAGIC:
+                # a segment left by a system that preallocates (a wiki moved from POSIX): it holds nothing owed (a section starts on a
+                # recovered log), and lines written after it would be read as the segment and never undone, so it goes first
+                os.ftruncate(self._fd, 0)
+                os.fsync(self._fd)
             os.lseek(self._fd, 0, os.SEEK_END)
             if fresh:
                 _fsync_path(self.undo.parent, directory=True)
