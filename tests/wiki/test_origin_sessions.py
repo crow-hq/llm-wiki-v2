@@ -245,20 +245,32 @@ def _hand_notes(bundle: Path, n: int) -> None:
 
 def test_what_the_index_keeps_of_a_note_is_small(store: WikiStore, bundle: Path) -> None:
     """What stays from one lot to the next is one object a note (its signature and what it cites), not a tuple of tuples and a list."""
+    import yaml
+
     n = 400
     _hand_notes(bundle, n)
+    with store.session():  # warm up one-time parser/runtime caches, then drop the index (`keep=False`) before measuring
+        assert store._origins.citing(["/raw/none.md"]) == {}
+    assert store._origins._notes == {}
+    # count everything retained by llmw2 (and yaml frontmatter objects if ever kept), ignoring unrelated pytest/coverage allocations
+    tracked = (
+        tracemalloc.Filter(True, f"{Path(OI.__file__).parents[1]}{os.sep}*"),
+        tracemalloc.Filter(True, f"{Path(yaml.__file__).parent}{os.sep}*"),
+    )
     gc.collect()
     tracemalloc.start()
     try:
-        before = tracemalloc.get_traced_memory()[0]
+        before = tracemalloc.take_snapshot().filter_traces(tracked)
         with store.session(keep=True):
             assert store._origins.citing(["/raw/none.md"]) == {}
         gc.collect()
-        kept = (tracemalloc.get_traced_memory()[0] - before) / n
+        after = tracemalloc.take_snapshot().filter_traces(tracked)
     finally:
         tracemalloc.stop()
+    diffs = after.compare_to(before, "lineno")
+    kept = sum(d.size_diff for d in diffs) / n
     assert len(store._origins._notes) == n
-    assert kept < 330, kept  # bytes a note, with its path and the dict; the layout of tuples and a list kept ~540
+    assert kept < 330, (kept, [str(d) for d in diffs[:5]])  # bytes a note, with its path and the dict; the old layout kept ~540
 
 
 def test_a_copy_whose_name_starts_with_another_is_not_taken_for_it(store: WikiStore, bundle: Path) -> None:

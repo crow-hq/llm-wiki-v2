@@ -428,6 +428,8 @@ def test_a_reader_in_the_middle_of_a_segment_agrees_with_a_new_one_wherever_the_
         monkeypatch.setattr(J, "_pwrite", real_pwrite)
         look("after-zero")
 
+    if w._preparer is not None:  # the background spare thread is done before we monkeypatch _set_header and _zero_used
+        w._preparer.join(timeout=60)
     monkeypatch.setattr(J, "_set_header", set_header)
     monkeypatch.setattr(J, "_zero_used", zero_used)
     assert w.recycle(1)

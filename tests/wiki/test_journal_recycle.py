@@ -64,6 +64,8 @@ def half_recycled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Journal:
     for i in range(40):
         j.append_entry(f"filler {i} " + "f" * 3000)
     assert j.segments()[-1][0] >= 2
+    if j._preparer is not None:  # the background spare thread is done before we simulate a crash mid-recycle
+        j._preparer.join(timeout=60)
 
     def crash(path: Path) -> None:
         raise Cut("crash before the zeroing")

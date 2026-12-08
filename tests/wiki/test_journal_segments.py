@@ -72,6 +72,8 @@ def _filled(tmp_path: Path) -> tuple[Journal, J.Ref]:
     for i in range(40):
         j.append_entry(f"filler {i} " + "f" * 3000)
     assert secret.seg == 1
+    if j._preparer is not None:  # the background spare thread is done before tests monkeypatch journal helpers
+        j._preparer.join(timeout=60)
     return j, secret
 
 
@@ -106,6 +108,8 @@ def test_a_writer_still_attached_to_the_segment_does_not_write_into_it_while_it_
     for i in range(40):
         j.append_entry(f"filler {i} " + "f" * 3000)  # fills segment 1, seals it, goes on in the next
     assert j.rotations >= 1
+    if j._preparer is not None:  # the background spare thread is done before we monkeypatch _zero_used
+        j._preparer.join(timeout=60)
     real, acked = J._zero_used, []
 
     def zero(path: Path) -> None:
