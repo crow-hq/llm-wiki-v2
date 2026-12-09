@@ -5,7 +5,7 @@
 
     wiki/
       index.md        root index (frontmatter: okf_version "0.2")
-      log.md          newest-first change log
+      log.md          oldest-first change log
       raw/            copies of every ingested source (type: Source): never edited, except that
                       `mark_origin_removed` adds a `removed` timestamp to the frontmatter
       <note>.md       type: Note, title, description (the one-line summary), tags, generated, sources
@@ -28,24 +28,30 @@ import contextlib
 import contextvars
 import hashlib
 import logging
+import operator
 import os
 import pickle
 import re
-import shutil
 import stat
+import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
+from array import array
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import yaml
 
-from llmw2.bundle.document import DELIMITER, OKFDocument, OKFDocumentError, read_bytes
+from llmw2.bundle import logfile, txn
+from llmw2.bundle.document import DELIMITER, OKFDocument, OKFDocumentError, read_bytes, read_frontmatter
+from llmw2.bundle.filelock import FileLock, WaitBudget
+from llmw2.bundle.files import SUFFIXES
 from llmw2.bundle.origin import Origin, OriginRecord, content_hash
+from llmw2.bundle.origin_index import RACY_NS as RACY_NS
 from llmw2.bundle.origin_index import OriginIndex
 from llmw2.bundle.tree import (
     CLOSED,
@@ -57,6 +63,8 @@ from llmw2.bundle.tree import (
     SOURCE_TYPE,
     Folder,
     Note,
+    arcs_remapped,
+    arcs_without,
     dead_links_to_text,
     drop_links,
     drop_see_also,
@@ -66,12 +74,18 @@ from llmw2.bundle.tree import (
     refresh_entries,
     rel_link,
     rewrite_links,
+    same_stamp,
     see_also_targets,
+    set_arcs,
     slugify,
     split_see_also,
+    stamp_of,
     subfolder_of,
 )
-from llmw2.errors import InputError, NoteChanged
+from llmw2.bundle.tree import (
+    Stamp as Stamp,
+)
+from llmw2.errors import InputError, NoteChanged, WikiError
 
 log = logging.getLogger(__name__)
 
@@ -84,9 +98,54 @@ REPLACE_ATTEMPTS = 6  # about 0.3 s in all: long enough for a reader to close th
 AUTHOR_MAX = 60  # characters of an author's name in a log line
 LINK_PREFILTER = 50  # notes deleted at once up to which only the notes naming their files are checked for links to them
 PURGED = "[purged]"  # what log.md says in place of a line's text when the line named something purged
+# the memory a process takes to read the whole wiki, per note: measured, +33 MB at 5,000 notes and +346 MB at 50,000 (about 7 KiB each)
+READ_BYTES_PER_NOTE = 7 << 10
+READ_SHARE = 2  # the reads outside the lock take at most 1/READ_SHARE of the free memory: the rest stays to the rest of the machine
+READ_PLACE = ".llmw2/read-{}.lock"  # a place to read the whole wiki outside its lock (`WikiStore.reading`)
 
 
+# the stores (by key) whose sections open with no undo log in this context (`WikiStore.undo_suspended`)
+_undo_off: contextvars.ContextVar[frozenset[object]] = contextvars.ContextVar("llmw2_undo_off", default=frozenset())
+# the stores (by key) whose sections do not tell `on_written` in this context (`WikiStore.written_later`)
+_told_later: contextvars.ContextVar[frozenset[object]] = contextvars.ContextVar("llmw2_told_later", default=frozenset())
 _author: contextvars.ContextVar[str | None] = contextvars.ContextVar("llmw2_author", default=None)
+# the store (by key) whose sections wait for the lock only what a budget has left, in this context (`WikiStore.waiting`)
+_bounded: contextvars.ContextVar[tuple[object, WaitBudget] | None] = contextvars.ContextVar("llmw2_bounded", default=None)
+
+
+class LockBusy(WikiError):
+    """Another writer held the wiki for all the wait that the call allows itself (`WikiStore.waiting`): nothing of the section was done."""
+
+
+def free_memory() -> int | None:
+    """The physical memory free now, in bytes; None where the system does not say."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+                    (name, ctypes.c_ulonglong) for name in ("total", "free", "page", "page_free", "virtual", "virtual_free", "extended")
+                ]
+
+            status = Status()
+            status.length = ctypes.sizeof(Status)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):  # type: ignore[attr-defined,unused-ignore]
+                return None
+            return int(status.free)
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def read_places(notes: int) -> int:
+    """How many processes of the machine may read the whole wiki outside its lock at once: as many reads of `notes` notes
+    (`READ_BYTES_PER_NOTE`) as half the memory free now holds (`READ_SHARE`), at least one; one when the notes or the memory are not
+    known. Together they never take more than that half (besides the one reading under the lock, as a section always did)."""
+    free = free_memory()
+    if notes <= 0 or free is None:
+        return 1
+    return max(1, free // READ_SHARE // (notes * READ_BYTES_PER_NOTE))
 
 
 def clean_author(author: str | None) -> str | None:
@@ -125,8 +184,13 @@ def body_hash(body: str) -> str:
     return "sha256:" + hashlib.sha256("\n".join(body.strip().splitlines()).encode("utf-8")).hexdigest()
 
 
+def utc_now() -> datetime:
+    """The clock, for the heading of a log day and the time of a note."""
+    return datetime.now(UTC)
+
+
 def now_iso() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+    return utc_now().isoformat(timespec="seconds")
 
 
 def _entry(title: str, link: str, text: str) -> str:
@@ -136,26 +200,38 @@ def _entry(title: str, link: str, text: str) -> str:
     return f"* [{title}]({link})" + (f" - {text}" if text else "")
 
 
-RACY_NS = 2_000_000_000  # a file this recent is read again: two writes in one clock tick can leave the same time and size
-
-Stamp = tuple[int, int, int]  # st_mtime_ns, st_size, st_ino
+Stamps = tuple["array[int]", "array[int]"]  # the stamps of a folder's notes (`_kept_stamps`)
 STALE = -2  # the time of a kept folder that no folder has: the next load lists it again
+_U64 = (1 << 64) - 1
+_STAMP = operator.attrgetter("st_mtime_ns", "st_size", "st_ino")
+_TIME, _SIZE, _INO = (operator.attrgetter(a) for a in ("st_mtime_ns", "st_size", "st_ino"))
 
 
-def stamp_of(st: os.stat_result) -> Stamp:
-    return (st.st_mtime_ns, st.st_size, st.st_ino)
+def _kept_stamps(stats: list[os.stat_result]) -> Stamps:
+    """The stamps of a folder's notes as `scan_notes` keeps them, with no object per note: the times then the sizes in one array,
+    the inodes in another (unsigned; an inode wider than 64 bits, ReFS, by its low 64)."""
+    kept = array("q", map(_TIME, stats))
+    kept.extend(map(_SIZE, stats))
+    try:
+        return kept, array("Q", map(_INO, stats))
+    except OverflowError:
+        return kept, array("Q", [n & _U64 for n in map(_INO, stats)])
 
 
-def same_stamp(a: Stamp, b: Stamp) -> bool:
-    """Whether two stamps are of the same file content. A listing gives no inode on Windows (0): it then says nothing."""
-    return a[:2] == b[:2] and (a[2] == b[2] or 0 in (a[2], b[2]))
+def tree_key(rel: str) -> tuple[tuple[int, str], ...]:
+    """Where a note's bundle path comes in the order of the tree, the order `scan_notes` lists the notes in: in each folder its notes by
+    name, then its folders by name, names as the system compares them (`os.path.normcase`, which also turns `/` into the system's
+    separator)."""
+    *folders, name = os.path.normcase(rel).split(os.sep)
+    return (*((1, folder) for folder in folders), (0, name))
 
 
-@dataclass(frozen=True)
-class _Parsed:
-    """A note file as `load` last read it, valid while its modification time, size and inode are the same."""
+class _Parsed(NamedTuple):  # a tuple, not a dataclass: one is made for every note of the tree at the first load
+    """A note file as `load` last read it (inside a session too, and between sessions), valid while its modification time, size, inode
+    and change time (where the system has one, see `changed`) are the same."""
 
     stamp: tuple[int, int, int]
+    changed: int  # st_ctime_ns: a time restored by hand (`cp -p`, `rsync -t`) leaves the stamp, not this one (where there is one)
     frontmatter: bytes  # pickled: each load hands out its own copy, which callers edit in place
     body: str
 
@@ -169,6 +245,9 @@ class Deleted:
     sources: list[str] = field(default_factory=list)  # raw copies that no remaining note cites ("/raw/…")
     archived: list[str] = field(default_factory=list)  # archived versions of the notes deleted ("/.archive/…")
     unlinked: list[str] = field(default_factory=list)  # remaining notes that lost a link to what went
+    # what is not done yet: "journal", the text of entries `remember` kept is still in the journal's segments (the filer of the process
+    # that holds its lease seals and reuses them at its next look)
+    pending: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -193,17 +272,34 @@ class WikiStore:
         self.actor = actor
         self._origins = OriginIndex(self.root)
         self._parsed: dict[str, _Parsed] = {}  # note path -> what its file held, as of the last load
+        self._parsed_epoch = 0  # bumped on `_delete` so a concurrent unlocked `load`/`note_at`/`folder_at` never restores evicted entries
         # a batch (`session`): the folders as the last load built them, by path, with the modification time of the folder
         # then, and the notes read while still recent (read again at the next load)
         self._depth = 0
         self._dirs: dict[str, tuple[int, bool, Folder]] = {}  # folder path -> (its time, whether it was old enough, the folder)
         self._recent: set[str] = set()
+        self._relisted = False  # whether the last session `load` listed a folder again
+        self._sessions = 0  # the sessions this store has had: the first fills no cache (a process of one session, the CLI, never reads it)
+        self._keeps = False  # the session going on was opened by a caller that will open more (`session(keep=True)`): it fills the cache
+        # told the paths a section wrote, once it committed and before its `after_commit` (None: a section with no undo log, which does not
+        # know them, after the lock is let go). The search index of the `Wiki` takes them, so that a reader never has to write them.
+        # It must not raise: what it fails to do is done by the next look of the index at the files.
+        self.on_written: Callable[[list[str] | None], None] | None = None
+        # what `scan_notes` keeps of a folder while its names stay the same: (its names as listed, the names of its notes, its
+        # subfolders, the bundle paths of its notes, the stamps of its notes when none was to be read again (`_kept_stamps`), the caller
+        # that had them). Nothing per note but its two strings and three numbers: every process that searches holds it for the wiki whole.
+        self._listed: dict[str, tuple[tuple[str, ...], list[str], list[tuple[str, str]], list[str], Stamps | None, object]] = {}
         self._held: dict[str, Note] = {}  # note path -> the note a kept folder holds
         self._loose: dict[str, list[Note | Folder]] = {}  # folder path -> what a write added at the end of its kept lists
         self._session_guard = threading.RLock()
+        self._undo_key = object()  # what `undo_suspended` puts in `_undo_off` for this store
+        self._log = logfile.LogTail()  # what this store knows of log.md since it last read or wrote it
+        self.log_rewrites = 0  # purges of log lines that had to write the file whole (a line too short to be overwritten in place)
+        self._log_checked = False  # whether log.md is known to be in the order of arrival
         # whether two notes may stay linked: set by a wiki that limits its links (`link_scope`), so that a note which changes
         # area loses the See-also entries that no longer fit; None: every link stays
         self.link_reach: Callable[[Note, Note], bool] | None = None
+        self._formats: dict[str, tuple[int, str]] = {}  # raw copy name -> (its modification time, the kind of file it was made from)
 
     # -- reading --------------------------------------------------------------
 
@@ -213,66 +309,238 @@ class WikiStore:
         if not (self.root / INDEX).exists():
             self.write_index(Folder(self.root, ""))
         if not (self.root / LOG).exists():
-            write_atomic(self.root / LOG, "# Wiki log\n")
+            write_atomic(self.root / LOG, logfile.TITLE + "\n")
+        with contextlib.suppress(OSError):  # a wiki that is only read (a read-only folder) needs none of these
+            txn.ensure_journal_dir(self.root)
+            self._recover(blocking=False)
+            self._migrate_log()
+
+    def _migrate_log(self) -> None:
+        """A log of 1.0.5 or earlier (newest first) is turned around, once, under the lock (see `llmw2.bundle.logfile`)."""
+        path = self.root / LOG
+        if self._log_checked or txn.current() is not None:
+            return
+        if not self._log_is_current(path):
+            with self.lock():
+                self._turn_log(path)
+        self._log_checked = True
+
+    @staticmethod
+    def _log_is_current(path: Path) -> bool:
+        try:
+            with open(path, "rb") as f:
+                return logfile.is_current(f.read(logfile.HEAD_BYTES))
+        except OSError:
+            return True  # no log: `append_log` makes one
+
+    def _turn_log(self, path: Path) -> None:
+        """The lock is held: put the log in the order of arrival, if it is not (it may have been done meanwhile)."""
+        if self._log_is_current(path):
+            return
+        write_atomic(path, logfile.newest_first_to_oldest_first(read_utf8_or_latin1(path)))
+        self._log = logfile.LogTail()
+
+    def recover(self) -> txn.Restored:
+        """Undo a filing that a process died in the middle of, if one did (the undo log is not empty and nobody holds the lock)."""
+        return self._recover(blocking=True)
+
+    def _recover(self, *, blocking: bool) -> txn.Restored:
+        """`blocking` false: only if the bundle is free right now (a process that holds it is in the middle of a section of its
+        own, whose log is not an orphan)."""
+        done = txn.Restored()
+        if not txn.pending(self.root):
+            if txn.trash_left(self.root):  # a section that died before its first record: nobody owes its images (a section running now, in
+                with self._exclusive(blocking=False) as got:  # another process, holds the lock: it is left alone)
+                    if got:
+                        self._restore()
+            return done
+        with self._exclusive(blocking=blocking) as got:
+            if got:
+                done = self._restore()
+        return done
+
+    def _restore(self) -> txn.Restored:
+        """The lock is held: undo what an interrupted section left, and forget the folders this store had listed (a file put
+        back has a new time, so the notes parsed before are read again)."""
+        if not txn.pending(self.root):
+            txn.sweep_trash(self.root)
+            return txn.Restored()
+        done = txn.recover(self.root)
+        if done.rolled_back:
+            log.warning("restored the wiki to before an interrupted filing (%d paths, %d left alone)", done.paths, len(done.conflicts))
+        self.forget()
+        return done
 
     @contextlib.contextmanager
-    def lock(self) -> Iterator[None]:
+    def lock(self, *, undo: bool = True, id: str | None = None, after_commit: Callable[[], None] | None = None) -> Iterator[None]:
         """Hold the bundle for writing: one writer at a time across threads and processes (the CLI and a server).
 
         A lock per bundle folder within the process, shared by every store on it (the server rebuilds its wiki when
         the settings change), then an advisory flock on the folder itself, so no lock file lands in the wiki. Where
         there is no flock (Windows) it is a byte lock on `.llmw2/lock`, retried until free; the file is hidden like the
         rest of `.llmw2/`. The lock is not reentrant: do not nest it.
+
+        The section is a transaction (`llmw2.bundle.txn`): every file it changes is saved first in an undo log, so a section that
+        raises, or a process that dies in it, leaves the bundle as it was. A section that moves or deletes whole folders
+        opens with `undo=False` and writes as it always did. A log left by a dead process is undone as the lock is taken.
+        `id` is stored in the commit record; `after_commit` runs once the section is durable and before the log is emptied.
         """
-        with _thread_lock(self.root):
-            try:
-                import fcntl
-            except ImportError:
-                with self._windows_lock():
-                    yield
-                return
-            fd = os.open(self.root, os.O_RDONLY)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)  # type: ignore[attr-defined,unused-ignore]  # stubs hide it on Windows
+        unlogged = False
+        with self._exclusive(blocking=True):
+            self._restore()
+            if not undo or self._undo_key in _undo_off.get():
                 yield
-            finally:
-                os.close(fd)  # closing the descriptor releases the lock
+                unlogged = True
+            else:
+                yield from self._section(id, after_commit)
+        if unlogged:  # the paths are not known: the index looks at the files, with the lock let go
+            self.tell_written(None)
 
-    @contextlib.contextmanager
-    def _windows_lock(self) -> Iterator[None]:
-        """The lock across processes where there is no flock: an exclusive lock on the first byte of `.llmw2/lock`."""
+    def _section(self, id: str | None, after_commit: Callable[[], None] | None) -> Iterator[None]:
+        """The transaction of a `lock` (held)."""
+        section = txn.Txn(self.root, id=id)
         try:
-            import msvcrt
-        except ImportError:  # neither flock nor msvcrt: only the lock within the process holds
-            yield
+            with txn.active(section):
+                yield
+            section.commit()
+        except BaseException:
+            try:
+                section.rollback()
+            finally:
+                self.forget()  # what a session kept of the tree is not what is on disk now
+            raise
+        self.tell_written(section.touched())  # before `after_commit`: what the journal is told is filed is in the index already
+        if after_commit is not None:
+            try:
+                after_commit()
+                section.told = True
+            except BaseException:
+                section.abandon()  # done and durable: not rolled back; the log keeps its commit, and the next recovery says it
+                self.forget()
+                raise
+        section.finish()
+
+    def tell_written(self, written: list[str] | None) -> None:
+        """Tell `on_written` (if set, and not held back by `written_later`) what was written; its errors are logged, never raised."""
+        if self.on_written is None or self._undo_key in _told_later.get():
             return
-        path = self.root / LOCK_FILE
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_RDWR | os.O_CREAT)
         try:
-            while True:
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined,unused-ignore]
-                    break
-                except OSError:  # held by another process
-                    time.sleep(0.01)
-            try:
-                yield
-            finally:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined,unused-ignore]
-        finally:
-            os.close(fd)
+            self.on_written(written)
+        except Exception as e:  # the section is durable all the same; the index takes the files at its next look
+            log.warning("the search index did not take what a write changed: %s", e)
 
     @contextlib.contextmanager
-    def session(self) -> Iterator[None]:
+    def written_later(self) -> Iterator[None]:
+        """The sections this thread opens on this store (and the threads that run in a copy of its context) do not tell `on_written`:
+        a batch tells it once, at its end (see `Wiki.ingest_many`)."""
+        token = _told_later.set(_told_later.get() | {self._undo_key})
+        try:
+            yield
+        finally:
+            _told_later.reset(token)
+
+    def is_note_path(self, rel: str) -> bool:
+        """Whether a bundle path (posix) is where `scan_notes` would find a note."""
+        parts = rel.split("/")
+        if not parts[-1].endswith(".md") or parts[-1] in (INDEX, LOG) or parts[0] == RAW:
+            return False
+        return not any(p == CLOSED or p.startswith(".") for p in parts)
+
+    @contextlib.contextmanager
+    def reading(self, notes: int) -> Iterator[bool]:
+        """One of the places of the machine to read the whole wiki outside its lock (`read_places`: as many as the free memory holds), for
+        as long as the block lasts; yields whether it got one. Without one the caller reads under the lock, one process at a time, as
+        a section always did: what reads at once is bounded by the memory, never more than the places plus the one holding the lock. A
+        place is a `FileLock`: tried each, then, in a call that bounds its waits (`waiting`), waited for in the kernel's queue within what
+        is left; the kernel lets it go when the process dies."""
+        n = read_places(notes)
+        # tried in order up to the first free one: as many tries as readers there are, files made only as far as they go
+        got = next((place for i in range(n) if (place := FileLock(self.root / READ_PLACE.format(i))).try_acquire()), None)
+        bounded = _bounded.get()
+        if got is None and bounded is not None and bounded[0] is self._undo_key:
+            place = FileLock(self.root / READ_PLACE.format(os.getpid() % n))
+            with bounded[1].wait() as left:
+                if place.acquire(left):
+                    got = place
+        try:
+            yield got is not None
+        finally:
+            if got is not None:
+                got.release()
+
+    @contextlib.contextmanager
+    def waiting(self, budget: WaitBudget) -> Iterator[None]:
+        """The sections this thread opens on this store (and the threads that run in a copy of its context: the workers of an
+        `ingest_many`) wait for the lock at most what `budget` has left, and raise LockBusy, having done nothing, when it does not come:
+        a call that bounds all its waits (`Wiki.purge`)."""
+        token = _bounded.set((self._undo_key, budget))
+        try:
+            yield
+        finally:
+            _bounded.reset(token)
+
+    @contextlib.contextmanager
+    def undo_suspended(self) -> Iterator[None]:
+        """The sections this thread opens on this store (and the threads that run in a copy of its context: the workers of an
+        `ingest_many`) have no undo log while this is held; those of other threads keep theirs. For a rebuild, which starts from
+        nothing and is done again from the start if it is interrupted (see `txn.mark_rebuild`): an undo log for each of its
+        documents would be written, flushed and thrown away. Not for anything that must leave the wiki as it was."""
+        token = _undo_off.set(_undo_off.get() | {self._undo_key})
+        try:
+            yield
+        finally:
+            _undo_off.reset(token)
+
+    def lock_is_free(self) -> bool:
+        """Whether nobody holds the bundle's lock right now (one try that does not wait)."""
+        with self._exclusive(blocking=False) as got:
+            return bool(got)
+
+    @contextlib.contextmanager
+    def _exclusive(self, *, blocking: bool) -> Iterator[bool]:
+        """The lock of `lock`, without the transaction; with `blocking` false it is taken only if free (yields whether it was).
+
+        A `FileLock` (`llmw2.bundle.filelock`): the kernel waits for it, on every system, and frees it when the process dies. On
+        POSIX it is an advisory `flock` on the bundle's folder itself; on Windows a lock on the first byte of `.llmw2/lock`,
+        the same byte an older version locks, so versions of llmw2 that meet on a bundle still exclude each other."""
+        if sys.platform == "win32":
+            path = self.root / LOCK_FILE
+            lock = FileLock(path)
+        else:
+            lock = FileLock(self.root, directory=True)
+        bounded = _bounded.get() if blocking else None
+        if bounded is None or bounded[0] is not self._undo_key:
+            with lock.attempt(None if blocking else 0) as got:
+                yield got
+            return
+        with bounded[1].wait() as left:
+            got = lock.acquire(left)
+        if not got:
+            raise LockBusy(f"another writer held the wiki at {self.root} for longer than this call waits")
+        try:
+            yield True
+        finally:
+            lock.release()
+
+    @contextlib.contextmanager
+    def session(self, *, keep: bool = False) -> Iterator[None]:
         """A batch of writes by this store (see `Wiki.ingest_many`): `load` and the origin index only look again at what
-        changed. The first `load` reads everything, as ever; after it, a folder whose modification time is the same (and
-        not recent) keeps the notes it had, and so does `raw/`: every write of the store replaces a file, which changes its
-        folder's time. A note edited in place by another program, which leaves the folder's time as it was, is seen by
-        the next batch, and never overwritten meanwhile (see `_save`). Outside a session nothing is kept."""
+        changed. The first `load` of a session lists the whole tree and parses only the notes whose file is not the one it
+        parsed before (`_parsed`, by modification time, size, inode and change time, kept between sessions and outside them, for
+        notes older than RACY_NS, filled from the second session of the store on: the first, all a CLI call has, parses and keeps
+        nothing; `keep`, for a caller that will open more sessions (the filer), fills it from the first, and keeps the origin index
+        from one session to the next, checked file by file at the first look of each); after it, a folder whose modification time
+        is the same (and not recent) keeps the notes it had, and so does `raw/`: every write of the store replaces a file, which
+        changes its folder's time. A note edited in place by another program, which leaves the folder's time as it was, is seen by
+        the next batch, and never overwritten meanwhile (see `_save`). The folders are kept only while the session lasts. Limit, as
+        in `scan_notes`: a note edited in place with the same size and the same modification time put back by hand is not seen (on
+        Windows; elsewhere the change time shows it) until its size or time changes."""
         with self._session_guard:
             self._depth += 1
+            if self._depth == 1:
+                self._sessions += 1
+                self._keeps = keep
+                self._origins.distrust()  # what an earlier session trusted by the times of the folders is looked at again
             self._origins.session = True
         try:
             yield
@@ -281,27 +549,69 @@ class WikiStore:
                 self._depth -= 1
                 if not self._depth:
                     self._origins.session = False
-                    self.forget()
+                    self.forget(origins=not self._keeps)
 
-    def forget(self) -> None:
-        """Drop what a session kept, so the next `load` reads the wiki whole (after a failure that left it unknown)."""
+    def forget(self, *, origins: bool = True) -> None:
+        """Drop what a session kept of the folders, so the next `load` lists the wiki whole (after a failure that left it unknown).
+        The notes already parsed (`_parsed`) are checked against their files at that listing, not dropped. `origins` false (the end
+        of a `keep` session): the origin index keeps what it parsed, which the next session checks file by file."""
         with self._session_guard:
             self._dirs.clear()
             self._recent.clear()
             self._held.clear()
             self._loose.clear()
-            self._origins.forget()
+            if origins:
+                self._origins.forget()
+        self._log = logfile.LogTail()
 
     def load(self) -> Folder:
         if not self.root.is_dir():
             raise FileNotFoundError(f"wiki not found: {self.root} (run `llmwiki2 init`)")
         if self._depth:
             with self._session_guard:
-                return self._load_folder(self.root, "", "", None, {})
+                self._relisted = False
+                root = self._load_folder(self.root, "", "", None, self._parsed)  # `_parsed` outlives the session
+                if self._relisted and self._parsed:  # a folder listed again: what no note of the tree is any more goes
+                    live = {str(n.path) for n in root.all_notes()}
+                    self._parsed = {w: p for w, p in list(self._parsed.items()) if w in live}
+                return root
+        with self._session_guard:
+            epoch = self._parsed_epoch
         seen: dict[str, _Parsed] = {}  # what this load met, so the cache never outgrows the wiki
         folder = self._load_folder(self.root, "", "", None, seen)
-        self._parsed = seen
+        with self._session_guard:
+            if self._parsed_epoch == epoch:
+                self._parsed = seen
         return folder
+
+    @property
+    def _fills(self) -> bool:
+        return not self._depth or self._sessions > 1 or self._keeps
+
+    def _note_of(
+        self, where: str, rel: str, folder: Folder | None, st: os.stat_result, stamp: Stamp, seen: dict[str, _Parsed]
+    ) -> Note | None:
+        """The note of a file: from `_parsed` (the stamp is the same) or read; `seen` (what this load keeps, `_parsed` itself in a
+        session) holds it once the file is older than RACY_NS, else not (a file written this very moment may change again unseen).
+        None when the file cannot be read, or is gone since the listing (another process deleted or moved the note: the load
+        goes on as if it had not been listed). The first session of a store does not keep what it parses (`_fills`): the copy of the front
+        matter of every note costs about 3% of that session, and nothing in a process that has only one session will ever use it."""
+        # `same_stamp`: on Windows a listing gives no inode and `note_at` (a stat of the file) does
+        if (hit := self._parsed.get(where)) and same_stamp(hit.stamp, stamp) and hit.changed == st.st_ctime_ns:
+            seen[where] = hit
+            return Note(Path(where), rel, pickle.loads(hit.frontmatter), hit.body, folder, stamp)
+        try:
+            doc = OKFDocument.read(Path(where))
+        except (FileNotFoundError, PermissionError):  # gone since the listing; or deleted while another process had it open, where the
+            return None  # deletion is the old kind (FAT/exFAT, SMB, Windows before 1903): the name stays listed and refuses to open
+        except OKFDocumentError as e:
+            log.warning("skipping %s: %s", rel, e)
+            return None
+        if self._fills and time.time_ns() - st.st_mtime_ns > RACY_NS:
+            seen[where] = _Parsed(stamp, st.st_ctime_ns, pickle.dumps(doc.frontmatter), doc.body)
+        else:
+            seen.pop(where, None)
+        return Note(Path(where), rel, doc.frontmatter, doc.body, folder, stamp)
 
     def _load_folder(
         self, path: Path, rel: str, description: str, parent: Folder | None, seen: dict[str, _Parsed]
@@ -324,6 +634,7 @@ class WikiStore:
                     return folder
                 prior = {str(n.path): n for n in kept[2].notes}
         folder = Folder(path, rel, description, parent=parent)
+        self._relisted = True  # a folder listed again: the notes it no longer holds leave `_parsed`
         descriptions: dict[str, str] | None = None  # read from index.md when there is a subfolder to describe
         with os.scandir(path) as listing:  # the entries carry their stat, a call each saved on some systems
             entries = sorted(listing, key=lambda e: os.path.normcase(e.name))
@@ -341,12 +652,9 @@ class WikiStore:
                 continue
             if stat.S_ISDIR(st.st_mode):
                 if descriptions is None:
-                    descriptions = {}
-                    if (path / INDEX).exists():
-                        for _, link, text in parse_index(read_utf8_or_latin1(path / INDEX)):
-                            if listed := subfolder_of(link):
-                                descriptions[listed] = text
-                folder.subfolders.append(self._load_folder(Path(entry.path), child_rel, descriptions.get(name, ""), folder, seen))
+                    descriptions = _descriptions(path)
+                with contextlib.suppress(FileNotFoundError):  # gone since the listing
+                    folder.subfolders.append(self._load_folder(Path(entry.path), child_rel, descriptions.get(name, ""), folder, seen))
             elif name.endswith(".md") and name not in (INDEX, LOG):
                 stamp = stamp_of(st)
                 where = entry.path
@@ -357,35 +665,188 @@ class WikiStore:
                         folder.notes.append(known)
                         self._held[where] = known
                         continue
-                    try:
-                        doc = OKFDocument.read(Path(where))
-                    except OKFDocumentError as e:
-                        log.warning("skipping %s: %s", child_rel, e)
+                    if (fresh := self._note_of(where, child_rel, folder, st, stamp, seen)) is None:
                         continue
                     if time.time_ns() - st.st_mtime_ns > RACY_NS:
                         self._recent.discard(where)
                     else:
                         self._recent.add(where)
-                    fresh = self._held[where] = Note(Path(where), child_rel, doc.frontmatter, doc.body, folder, stamp)
+                    self._held[where] = fresh
                     folder.notes.append(fresh)
                     continue
-                if (hit := self._parsed.get(where)) and hit.stamp == stamp:
-                    seen[where] = hit
-                    folder.notes.append(Note(Path(where), child_rel, pickle.loads(hit.frontmatter), hit.body, folder, stamp))
-                    continue
-                try:
-                    doc = OKFDocument.read(Path(where))
-                except OKFDocumentError as e:
-                    log.warning("skipping %s: %s", child_rel, e)
-                    continue
-                if time.time_ns() - st.st_mtime_ns > RACY_NS:  # a file written this very moment may change again unseen
-                    seen[where] = _Parsed(stamp, pickle.dumps(doc.frontmatter), doc.body)
-                folder.notes.append(Note(Path(where), child_rel, doc.frontmatter, doc.body, folder, stamp))
+                if (fresh := self._note_of(where, child_rel, folder, st, stamp, seen)) is not None:
+                    folder.notes.append(fresh)
         if self._depth:
             # a folder changed within RACY_NS of this listing may change again in the same tick, leaving the time as it is:
             # it is listed again at the next load (its notes, which are not recent, are not read again)
             self._dirs[key] = (mtime, scanned - mtime > RACY_NS, folder)
         return folder
+
+    def folder_at(self, rel: str) -> Folder | None:
+        """The folder at `rel` ("" the root) as `load` gives it, alone: its notes (`_note_of`: what this process parsed of a file that did
+        not change since is not read again), its subfolders by name with their descriptions and nothing in them, no parent. For writing
+        its own index and its notes, not a tree to walk. None for a folder a load does not list."""
+        parts = rel.strip("/").split("/") if rel.strip("/") else []
+        if any(not p or p == CLOSED or p.startswith(".") or ":" in p or "\\" in p for p in parts) or parts[:1] == [RAW]:
+            return None
+        path = Path(os.path.join(self.root, *parts)) if parts else self.root
+        try:
+            with os.scandir(path) as listing:
+                entries = sorted(listing, key=lambda e: os.path.normcase(e.name))
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        folder = Folder(path, "/".join(parts))
+        with self._session_guard:
+            epoch = self._parsed_epoch
+        seen: dict[str, _Parsed] = {}
+        descriptions: dict[str, str] | None = None
+        for entry in entries:  # as `_load_folder` lists a folder
+            name = entry.name
+            if name == CLOSED:
+                folder.routable = False
+                continue
+            if name.startswith(".") or (not parts and name == RAW):
+                continue
+            child_rel = f"{folder.rel}/{name}" if parts else name
+            try:
+                st = entry.stat()
+            except OSError:  # gone since the listing
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if descriptions is None:
+                    descriptions = _descriptions(path)
+                folder.subfolders.append(Folder(Path(entry.path), child_rel, descriptions.get(name, ""), parent=folder))
+            elif name.endswith(".md") and name not in (INDEX, LOG):
+                if (note := self._note_of(entry.path, child_rel, folder, st, stamp_of(st), seen)) is not None:
+                    folder.notes.append(note)
+        if seen:
+            with self._session_guard:
+                if self._parsed_epoch == epoch:
+                    self._parsed.update(seen)
+        return folder
+
+    def notes_at(self, rels: Iterable[str], folders: dict[str, Folder | None]) -> list[Note]:
+        """The notes at `rels` as `load` gives them, each in its folder (`folder_at`, kept in `folders` by path: the caller deletes them
+        and writes the folders' indexes); a path with no note is left out."""
+        found = []
+        for rel in rels:
+            if not self.is_note_path(rel):
+                continue
+            where = note_dir(rel)
+            if where not in folders:
+                folders[where] = self.folder_at(where)
+            folder = folders[where]
+            if folder is not None and (note := next((n for n in folder.notes if n.rel == rel), None)) is not None:
+                found.append(note)
+        return found
+
+    def near(self, rels: Iterable[str], gone: Collection[str], folders: dict[str, Folder | None]) -> list[Note]:
+        """The notes at `rels` but those in `gone`, for `_delete(kept=)`: from a folder of `folders` that holds one, else read alone
+        (`note_at`); a path with no note is left out."""
+        kept = []
+        for rel in rels:
+            if rel in gone:
+                continue
+            where = note_dir(rel)
+            if where in folders:
+                folder = folders[where]
+                note = next((n for n in folder.notes if n.rel == rel), None) if folder is not None else None
+            else:
+                note = self.note_at(rel)
+            if note is not None:
+                kept.append(note)
+        return kept
+
+    def note_files(self, rel: str) -> int:
+        """How many files of the folder at `rel` (`""` the root) a `load` would take for its notes, read from its listing alone: at least
+        as many as the notes it would find there (a file that is not a note counts too). 0 for a folder that is not there."""
+        try:
+            with os.scandir(self.root / rel) as listing:
+                names = [e.name for e in listing if e.is_file()]
+            return sum(1 for n in names if n.endswith(".md") and n not in (INDEX, LOG) and not n.startswith("."))
+        except (FileNotFoundError, NotADirectoryError):
+            return 0
+
+    def scan_notes(
+        self, known: Mapping[str, Stamp | None], racy_before: int, owner: object = None
+    ) -> tuple[list[str], list[tuple[str, str, Stamp]]]:
+        """Every note of the wiki as `load` would list it, with nothing read: (the bundle paths in the order of the tree, `tree_key`,
+        the notes to read again). A note is to read again when it is not in `known` (bundle path -> the stamp it had when it was
+        read), or has another time or size, or was written after `racy_before` (nanoseconds: a file that recent may change
+        again with the same time, see `RACY_NS`); each comes as (bundle path, file path, stamp).
+
+        Limit, the same as in v1.0.2 (`_parsed`): a file edited in place by another program that leaves both its size and its
+        modification time as they were (`rsync -t`, `cp -p`, a restore) is not seen, until its size or time changes. The
+        file's inode is no help on Windows, where the listing gives none. The same limit holds for `load` in a session, which keeps
+        what it parsed between sessions (`_parsed`); on a system with a change time (not Windows) it is closed.
+
+        A folder is listed in one call that carries every file's time and size. What a folder holds by name (its notes and its
+        subfolders, in order) is kept while the names are the same, so a wiki that did not change costs one call per folder and
+        a look at each note's time and size, and builds no object per note. `owner`: an object the caller keeps for as long as `known`
+        holds what it held after its last call, and replaces when it does not; a folder whose notes are as that call left them is
+        not looked at again for the same owner."""
+        if not self.root.is_dir():
+            raise FileNotFoundError(f"wiki not found: {self.root} (run `llmwiki2 init`)")
+        order: list[str] = []
+        todo: list[tuple[str, str, Stamp]] = []
+        kept_dirs = self._listed
+
+        def walk(path: str, rel: str) -> None:
+            try:
+                with os.scandir(path) as listing:
+                    entries = {e.name: e for e in listing}
+            except FileNotFoundError:  # a folder another process took away since its parent was listed: its notes are gone too
+                if not rel:
+                    raise
+                kept_dirs.pop(path, None)
+                return
+            kept = kept_dirs.get(path)
+            listed = tuple(entries)  # in the order of the listing: the same names in another order only build the folder again
+            if kept is None or kept[0] != listed:
+                notes: list[str] = []
+                subs: list[tuple[str, str]] = []
+                rels: list[str] = []
+                for name in sorted(entries, key=os.path.normcase):
+                    if name == CLOSED or name.startswith(".") or (not rel and name == RAW):
+                        continue
+                    try:
+                        mode = entries[name].stat().st_mode
+                    except OSError:  # gone since the listing
+                        continue
+                    child = f"{rel}/{name}" if rel else name
+                    if stat.S_ISDIR(mode):
+                        subs.append((entries[name].path, child))
+                    elif name.endswith(".md") and name not in (INDEX, LOG):
+                        notes.append(name)
+                        rels.append(child)
+                kept = kept_dirs[path] = (listed, notes, subs, rels, None, None)
+            _, notes, subs, rels, clean, had = kept
+            try:
+                stats = [entries[name].stat() for name in notes]
+            except OSError:  # a note gone since the listing: the folder is looked at again by name next time
+                kept_dirs.pop(path, None)
+                there = [i for i, name in enumerate(notes) if os.path.exists(entries[name].path)]
+                notes, rels = [notes[i] for i in there], [rels[i] for i in there]
+                stats = [entries[name].stat() for name in notes]
+            stamps = _kept_stamps(stats)
+            if clean is not None and owner is not None and had is owner and clean == stamps:  # the same as when the caller last had it all
+                order.extend(rels)
+            else:
+                read = False
+                for name, child, stamp in zip(notes, rels, map(_STAMP, stats), strict=True):
+                    order.append(child)
+                    held = known.get(child)
+                    if held is None or stamp[0] >= racy_before or held[:2] != stamp[:2] or (held[2] != stamp[2] and held[2] and stamp[2]):
+                        todo.append((child, entries[name].path, stamp))
+                        read = True
+                if path in kept_dirs:
+                    old = kept_dirs[path]
+                    kept_dirs[path] = (*old[:4], None if read or any(st.st_mtime_ns >= racy_before for st in stats) else stamps, owner)
+            for sub_path, sub_rel in subs:
+                walk(sub_path, sub_rel)
+
+        walk(str(self.root), "")
+        return order, todo
 
     def _holds(self, folder: Folder | None) -> bool:
         """Whether a session keeps this very folder as the last load built it."""
@@ -435,6 +896,34 @@ class WikiStore:
         doc = OKFDocument.read(path)
         return Note(path, path.relative_to(root).as_posix(), doc.frontmatter, doc.body, stamp=stamp)
 
+    def note_at(self, rel: str) -> Note | None:
+        """The note at a bundle path as `load` would give it, with no folder: from what this process parsed of its file if the file did
+        not change since (it is kept for the next time, as a load keeps it, and dropped once the file is gone). None where a load finds
+        no note, or for a file gone."""
+        parts = rel.split("/")
+        if not self.is_note_path(rel) or any(not p or ":" in p or "\\" in p for p in parts):
+            return None
+        where = os.path.join(self.root, *parts)
+        try:
+            st = os.stat(where)
+        except OSError:  # gone: what was parsed of it is of no use any more
+            with self._session_guard:
+                self._parsed.pop(where, None)
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with self._session_guard:
+            epoch = self._parsed_epoch
+        seen: dict[str, _Parsed] = {}
+        note = self._note_of(where, rel, None, st, stamp_of(st), seen)
+        with self._session_guard:
+            if self._parsed_epoch == epoch:
+                if where in seen:
+                    self._parsed[where] = seen[where]
+                else:
+                    self._parsed.pop(where, None)
+        return note
+
     # -- writing --------------------------------------------------------------
 
     def create_folder(
@@ -455,7 +944,7 @@ class WikiStore:
         folder = Folder(parent.path / name, rel, " ".join(description.split()), parent=parent)
         held = self._holds(parent)
         with self._writing(parent.path, tracked=held):
-            folder.path.mkdir(parents=True, exist_ok=True)
+            txn.mkdir(folder.path, parents=True, exist_ok=True)
             parent.subfolders.append(folder)
             if held:
                 self._loose.setdefault(str(parent.path), []).append(folder)
@@ -485,9 +974,9 @@ class WikiStore:
         marker = folder.path / CLOSED
         with self._writing(folder.path, tracked=self._holds(folder)):
             if closed:
-                marker.touch()
+                txn.touch(marker)
             else:
-                marker.unlink(missing_ok=True)
+                txn.unlink(marker, missing_ok=True)
         folder.routable = not closed
 
     def write_note(
@@ -502,10 +991,12 @@ class WikiStore:
         fields: dict[str, Any] | None = None,
         overflow: dict[str, float] | None = None,
         omitted: list[str] | None = None,
+        slug: str | None = None,
     ) -> Note:
         """Write a new note in `folder`. `overflow`, when given, marks a note the limit on top-level folders deviated (filed in the
-        likeliest existing root instead of a new one). `omitted`: the headings of its source that the body leaves out."""
-        slug = self.unique_slug(folder, slugify(title))
+        likeliest existing root instead of a new one). `omitted`: the headings of its source that the body leaves out. `slug`: the
+        file name `declare_filing` chose."""
+        slug = slug or self.unique_slug(folder, slugify(title))
         path = folder.path / f"{slug}.md"
         rel = f"{folder.rel}/{slug}.md" if folder.rel else f"{slug}.md"
         body = self._without_dead_links(body, rel)
@@ -615,9 +1106,14 @@ class WikiStore:
         fm = {**note.frontmatter, "status": "archived", "archived_from": f"/{note.rel}", "archived_at": now_iso()}
         path = self.root / rel
         with self._writing(self.root, tracked=True):  # the first copy makes the folder, the only change of the root
-            path.parent.mkdir(parents=True, exist_ok=True)
+            txn.mkdir(path.parent, parents=True, exist_ok=True)
             write_atomic(path, OKFDocument(fm, note.body).serialize())
         return f"/{rel}"
+
+    def change_frontmatter(self, note: Note, change: Callable[[dict[str, Any]], bool]) -> bool:
+        """Apply `change` (True if it changed it) to the frontmatter of the note as its file holds it now, and save it if it did; the
+        body stays as it is (see `_edit`). The update arcs are written this way (`agents.arcs.write`)."""
+        return self._edit(note, lambda one: change(one.frontmatter))
 
     def link(self, a: Note, b: Note) -> bool:
         """Add a See-also entry in both notes; False if they were already linked."""
@@ -640,13 +1136,44 @@ class WikiStore:
             return False
         return self._edit(note, add)
 
-    def save_raw(self, text: str, *, title: str, resource: str | None, origin: Origin | None = None) -> str:
+    def raw_slug(self, title: str) -> str:
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        return self.unique_slug(Folder(self.root / RAW, RAW), f"{stamp}-{slugify(title, max_len=40)}")
+
+    def declare_filing(self, folder: Folder | None, *, raw_title: str, note_title: str | None) -> tuple[str, str | None]:
+        """Choose the file names of the raw copy (and the new note in `folder`, if there is one) a filing is about to write, and tell the
+        section's undo log of them and of the index and log it is about to append to in ONE record, so that the filing pays one
+        flush for what it would pay four for. Returns the names, for `save_raw` and `write_note` to use. Nothing is written."""
+        raw = self.raw_slug(raw_title)
+        note = self.unique_slug(folder, slugify(note_title)) if folder is not None and note_title is not None else None
+        section = txn.current()
+        if section is not None:
+            new = [self.root / RAW / f"{raw}.md"]
+            extend = [self.root / LOG]
+            if folder is not None and note is not None:
+                new.append(folder.path / f"{note}.md")
+                extend.append(folder.path / INDEX)
+            section.declare(new=new, extend=extend)
+        return raw, note
+
+    def save_raw(
+        self,
+        text: str,
+        *,
+        title: str,
+        resource: str | None,
+        origin: Origin | None = None,
+        slug: str | None = None,
+        event_at: str | None = None,
+        event_day: str | None = None,
+    ) -> str:
         """Keep a copy of an ingested source; returns its bundle-absolute path ("/raw/…").
 
-        The frontmatter records the text's hash and, when given, where the original lives.
+        The frontmatter records the text's hash and, when given, where the original lives and `event_at`, the time of the event it tells
+        of, and `event_day`, its day where it happened (top-level keys, written only when given: a copy without them is as it has always
+        been). `slug`: the file name `declare_filing` chose.
         """
-        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-        slug = self.unique_slug(Folder(self.root / RAW, RAW), f"{stamp}-{slugify(title, max_len=40)}")
+        slug = slug or self.raw_slug(title)
         fm: dict[str, Any] = {"type": SOURCE_TYPE, "title": title}
         if resource:
             fm["resource"] = resource
@@ -654,8 +1181,12 @@ class WikiStore:
         if origin is not None:
             fm["origin"] = origin.to_dict()
             fm["seq"] = 1 + max((c.seq for c in self._origins.copies(origin.key)), default=0)  # save order per key
+        if event_at:
+            fm["event_at"] = event_at
+        if event_day:
+            fm["event_day"] = event_day
         fm["generated"] = {"by": self.actor, "at": now_iso()}
-        (self.root / RAW).mkdir(exist_ok=True)
+        txn.mkdir(self.root / RAW, exist_ok=True)
         before = self._origins.raw_time()
         write_atomic(self.root / RAW / f"{slug}.md", OKFDocument(fm, text).serialize())
         self._origins.raw_written(f"{slug}.md", before)
@@ -683,6 +1214,22 @@ class WikiStore:
             with contextlib.suppress(OSError, OKFDocumentError):
                 doc = OKFDocument.read(path)
                 found.append((doc.frontmatter, doc.body))
+        return found
+
+    def source_formats(self) -> dict[str, str]:
+        """The kind of file each raw copy was made from, by its resource ("/raw/x.md" -> "pdf"): the suffix of the file name it was
+        filed under, when the wiki reads that kind of file. A copy whose name has none (pasted text, a URL) is left out. Each copy's
+        frontmatter is read again only when its file changed."""
+        found: dict[str, str] = {}
+        for path in (self.root / RAW).glob("*.md"):
+            with contextlib.suppress(OSError, OKFDocumentError):
+                mtime = path.stat().st_mtime_ns
+                held = self._formats.get(path.name)
+                if held is None or held[0] != mtime:
+                    suffix = os.path.splitext(str(read_frontmatter(path).get("resource") or ""))[1].lower()
+                    held = self._formats[path.name] = (mtime, suffix[1:] if suffix in SUFFIXES and "/" not in suffix else "")
+                if held[1]:
+                    found[f"/{RAW}/{path.name}"] = held[1]
         return found
 
     def find_origin(self, key: str) -> OriginRecord | None:
@@ -728,6 +1275,57 @@ class WikiStore:
         self._origins.touch(path.name)
         return True
 
+    def seen_text(self, text: str) -> tuple[str, str] | None:
+        """The note that cites a raw copy of exactly this text saved without an origin, and that copy ("/raw/…"); None if there is none.
+        What `adopt_raw` looks for, without writing: a text kept before (an `ingest`, or a `remember` without a key) is not filed again."""
+        copies = self._origins.unclaimed(content_hash(text))
+        newest = self._origins.citing([f"/{RAW}/{c.name}" for c in copies])
+        if not newest:
+            return None
+        rel = max(newest, key=lambda r: (newest[r], r))
+        return rel, f"/{RAW}/{copies[max(newest.values())].name}"
+
+    def raw_event_at(self, raw: str) -> str | None:
+        """The `event_at` a raw copy ("/raw/…") was saved with, if it has one."""
+        with contextlib.suppress(OSError, OKFDocumentError):
+            value = OKFDocument.read(self.root / raw.lstrip("/")).frontmatter.get("event_at")
+            return str(value) if value else None
+        return None
+
+    def raw_day(self, raw: str) -> str | None:
+        """The day of the event a raw copy ("/raw/…") tells of, where it happened: its `event_day`; None without one (a copy saved with
+        `event_at` only, in UTC, whose evening may be the next day there), or when it cannot be read. Reads its frontmatter only."""
+        if not raw.startswith(f"/{RAW}/") or ".." in raw:
+            return None
+        with contextlib.suppress(OSError, OKFDocumentError):
+            value = read_frontmatter(self.root / raw.lstrip("/")).get("event_day")
+            return str(value)[:10] if value else None
+        return None
+
+    def raw_version_at(self, raw: str) -> str | None:
+        """When the version of the text a raw copy ("/raw/…") holds was made, as far as the wiki knows, in UTC to the second
+        ("2026-05-04T10:20:30"): the time its original was last changed (`origin.modified`: a file of a synced folder, an item of a
+        connector); for a copy with no original (`remember`, a text ingested with no resource), the time it was filed, from its name
+        (`raw_slug`). None when neither is known (a file ingested with no time of its own, as `remember_file` keeps it), for a name
+        not as `raw_slug` gives it, or when the copy cannot be read. Reads its frontmatter only."""
+        name = _RAW_FILED.match(raw)
+        if name is None or ".." in raw:
+            return None
+        with contextlib.suppress(OSError, OKFDocumentError):
+            fm = read_frontmatter(self.root / raw.lstrip("/"))
+            origin = fm.get("origin")
+            if isinstance(origin, dict) and origin.get("modified"):
+                with contextlib.suppress(TypeError, ValueError):
+                    moment = datetime.fromisoformat(str(origin["modified"]).replace("Z", "+00:00"))
+                    moment = moment.astimezone(UTC) if moment.tzinfo else moment.replace(tzinfo=UTC)
+                    return moment.strftime("%Y-%m-%dT%H:%M:%S")
+                return None
+            if origin or fm.get("resource"):
+                return None
+            day, time_ = name.groups()
+            return f"{day[:4]}-{day[4:6]}-{day[6:]}T{time_[:2]}:{time_[2:4]}:{time_[4:]}"
+        return None
+
     def origin_keys(self, prefix: str) -> set[str]:
         """The origin keys of raw copies starting with `prefix`."""
         return self._origins.keys(prefix)
@@ -754,6 +1352,14 @@ class WikiStore:
             self.append_log("Source removed", "deleted at its source", record.raw.lstrip("/"), key)
         return record
 
+    def unclaimed_raws(self, hash: str) -> list[str]:
+        """The raw copies ("/raw/…") of a text saved with no origin, by the hash of the text ("sha256:…"), oldest first."""
+        return [f"/{RAW}/{c.name}" for c in self._origins.unclaimed(hash)]
+
+    def unclaimed_hashes(self) -> set[str]:
+        """The hashes of the texts saved with no origin."""
+        return self._origins.hashes()
+
     def origin_raws(self, key: str) -> list[str]:
         """Every raw copy with this origin key, cited by a note or not, oldest first ("/raw/…")."""
         return [f"/{RAW}/{c.name}" for c in self._origins.copies(key)]
@@ -767,10 +1373,13 @@ class WikiStore:
         doc = OKFDocument.read(self.root / resource.lstrip("/"))
         return doc.frontmatter, doc.body
 
-    def purge_notes(self, root: Folder, notes: list[Note], raws: list[str], keep: Collection[str] = ()) -> Deleted:
+    def purge_notes(
+        self, root: Folder | None, notes: list[Note], raws: list[str], keep: Collection[str] = (), *, kept: list[Note] | None = None
+    ) -> Deleted:
         """Delete `notes` and every raw copy in `raws` (cited or not), with the archived versions of the notes and the ones
-        citing a raw copy of `raws`. The raw copies in `keep` stay even if no note cites them. Nothing is written to the log."""
-        deleted = self._delete(root, notes, [], keep=keep, drop=raws)
+        citing a raw copy of `raws`. The raw copies in `keep` stay even if no note cites them. Nothing is written to the log. `kept`: as
+        for `_delete`, the notes that may link to the notes or cite their raw copies, in place of the tree."""
+        deleted = self._delete(root, notes, [], keep=keep, drop=raws, kept=kept)
         self.remove_raws(raws, deleted)
         return deleted
 
@@ -779,65 +1388,188 @@ class WikiStore:
         for resource in raws:
             path = self.root / resource.lstrip("/")
             if path.is_file():
-                path.unlink()
+                txn.unlink(path)
                 deleted.sources.append(resource)
         deleted.sources = list(dict.fromkeys(deleted.sources))
 
-    def scrub_log(self, names: Iterable[str]) -> int:
+    def scrub_log(self, names: Iterable[str], spare: Collection[str] = ()) -> int:
         """Say `[purged]` in place of the text of every line of log.md that names one of `names`; how many lines changed.
 
         A line keeps its verb and its author (` · by <author>`), loses the rest: the title, the path, the link. The line is
-        found by a name as it is written in it: a path, a raw copy's file name, "[title](" for a link.
+        found by a name as it is written in it: a path, a raw copy's file name, "[title](" for a link. A link "[title](path)" whose
+        path is one of `spare` (a note that stays, with the same title as one that goes) is not taken by its title.
+
+        Each line is overwritten where it stands, by a line of the same length (spaces after `[purged]` make up the difference):
+        the file is not rewritten, so the cost of a purge does not grow with the log, and the undo keeps the bytes of the lines, not
+        the file, which `txn` erases when the section ends. A line too short to hold the marker is the exception: the file is then
+        written whole, as it was, for all the lines of the call.
         """
         path = self.root / LOG
         wanted = [n for n in dict.fromkeys(names) if n]
         if not wanted or not path.exists():
             return 0
+        data = read_bytes(path)
+        try:
+            data.decode("utf-8")
+            enc = "utf-8"
+        except UnicodeDecodeError:
+            enc = "latin-1"
+        needles = [n.encode(enc) for n in wanted if n.encode(enc, errors="ignore") == n.encode(enc, errors="replace")]
+        if not needles:
+            return 0
+        edits: list[tuple[int, bytes, bytes]] = []
+        done = -1
+        kept_paths = {p.lstrip("/") for p in spare}
+        for m in re.finditer(b"|".join(re.escape(n) for n in needles), data):
+            if m.start() < done:  # another name of the line that was just taken
+                continue
+            if kept_paths and m.group(0).startswith(b"[") and m.group(0).endswith(b"]("):
+                line_end = data.find(b"\n", m.end())
+                close = data.find(b")", m.end(), len(data) if line_end < 0 else line_end)
+                target = data[m.end():close].decode(enc, errors="replace").split("#")[0] if close >= 0 else ""
+                if target.lstrip("/") in kept_paths:  # a note that stays and has the title of one that goes: its line is its own
+                    continue
+            start = data.rfind(b"\n", 0, m.start()) + 1
+            end = data.find(b"\n", m.end())
+            end = len(data) if end < 0 else end
+            done = end
+            was = data[start:end]
+            kept = was[:-1] if was.endswith(b"\r") else was
+            head = _LOG_LINE.match(kept.decode(enc))
+            if head is None:
+                continue
+            by = _LOG_BY.search(head["text"])
+            tail = (by[0] if by else "").encode(enc)
+            core = f"{head['verb']}{PURGED}".encode(enc)
+            room = len(kept) - len(core) - len(tail)
+            if room < 0:
+                return self._scrub_log_whole(path, wanted, kept_paths)
+            new = core + b" " * room + tail
+            if new != kept:
+                edits.append((start, kept, new))
+        if edits:
+            with self._writing(self.root, tracked=True):
+                txn.patch(path, edits)
+            self._log = logfile.LogTail()  # the tail of the file may be a line that changed
+        return len(edits)
+
+    def _scrub_log_whole(self, path: Path, wanted: list[str], kept_paths: Collection[str] = ()) -> int:
+        """`scrub_log` for a log with a line too short to be overwritten in place: the file is written whole, lines of their own length.
+        Counted in `log_rewrites` and said in the log of the library: it costs the whole file, as before the lines were written in place."""
+        self.log_rewrites += 1
+        log.warning("log.md has a line too short to be purged in place: the file is written whole")
         found = re.compile("|".join(re.escape(n) for n in wanted))
+        spared = {p.lstrip("/") for p in kept_paths}
         lines = read_utf8_or_latin1(path).splitlines()
         changed = 0
         for i, line in enumerate(lines):
             head = _LOG_LINE.match(line)
-            if head is not None and found.search(line) is not None:
+            if head is None:
+                continue
+            matched = False
+            for m in found.finditer(line):
+                if spared and m.group(0).startswith("[") and m.group(0).endswith("]("):
+                    close = line.find(")", m.end())
+                    target = line[m.end() : close].split("#")[0] if close >= 0 else ""
+                    if target.lstrip("/") in spared:
+                        continue
+                matched = True
+                break
+            if matched:
                 by = _LOG_BY.search(head["text"])
                 lines[i] = f"{head['verb']}{PURGED}{by[0] if by else ''}"
                 changed += lines[i] != line
         if changed:
             with self._writing(self.root, tracked=True):
                 write_atomic(path, "\n".join(lines).rstrip() + "\n")
+            self._log = logfile.LogTail()  # the file is another one now
         return changed
 
     def write_index(self, folder: Folder) -> None:
-        parts: list[str] = []
+        """Write the folder's `index.md`. When the file holds exactly the entries it should, apart from notes it lacks, and ends with
+        the `# Notes` section, the lacking entries are appended (a note's entry costs its own bytes, whatever the folder holds); the
+        entries of a folder are a set, and the new ones stand last until the next full write. Any other difference (an entry that
+        changed, a note that left, a subfolder made or gone, a line somebody added) writes the file whole, the notes in order, as
+        ever; no difference writes nothing."""
+        lead: list[str] = []
         if folder.is_root:
-            parts.append(f'---\nokf_version: "{OKF_VERSION}"\n---\n')
+            lead.append(f'---\nokf_version: "{OKF_VERSION}"\n---\n')
         if folder.subfolders:
             lines = [_entry(f.name, f"{f.name}/{INDEX}", f.description) for f in folder.subfolders]
-            parts.append("# Subdirectories\n\n" + "\n".join(lines) + "\n")
-        if folder.notes or not folder.subfolders:
-            lines = [_entry(n.title, f"{n.slug}.md", n.summary) for n in folder.notes]
-            parts.append("# Notes\n\n" + "\n".join(lines) + ("\n" if lines else ""))
+            lead.append("# Subdirectories\n\n" + "\n".join(lines) + "\n")
+        show_notes = bool(folder.notes or not folder.subfolders)
+        entries = [_entry(n.title, f"{n.slug}.md", n.summary) for n in folder.notes] if show_notes else []
+        prefix = "\n".join(lead) + "\n" if lead else ""
+        text = "\n".join([*lead, "# Notes\n\n" + "\n".join(entries) + ("\n" if entries else "")]) if show_notes else "\n".join(lead)
+        path = folder.path / INDEX
         with self._writing(folder.path, tracked=self._holds(folder)):
-            write_atomic(folder.path / INDEX, "\n".join(parts))
+            current = read_utf8_or_latin1(path) if path.exists() else None
+            if current == text:
+                return
+            if show_notes and current is not None and (add := self._missing_entries(current, prefix + "# Notes\n\n", entries)) is not None:
+                if add:
+                    txn.append(path, add)
+                return
+            write_atomic(path, text)
+
+    @staticmethod
+    def _missing_entries(current: str, head: str, entries: list[str]) -> str | None:
+        """What to append to an index file `current` to have all of `entries` in it: None if the file is not a prefix `head` followed
+        by some of the entries (once each, as they are), so that it has to be written whole; "" if it lacks none."""
+        if not current.startswith(head):
+            return None
+        present = current[len(head) :].splitlines()
+        wanted = set(entries)
+        if len(set(present)) != len(present) or any(line not in wanted for line in present):
+            return None
+        have = set(present)
+        missing = [e for e in entries if e not in have]
+        if not missing:
+            return ""
+        return ("\n" if present and not current.endswith("\n") else "") + "\n".join(missing) + "\n"
 
     def append_log(self, verb: str, text: str, link: str | None = None, link_title: str | None = None) -> None:
-        """Newest first under a `## YYYY-MM-DD` heading (OKF §9); inside `authored`, the line ends with ` · by <author>`."""
+        """One line at the end of `log.md`, in the order of arrival (see `llmw2.bundle.logfile`), under a `## YYYY-MM-DD` heading
+        that is added when the day (UTC) is not the day of the last heading; inside `authored`, the line ends with ` · by <author>`.
+        A log of 1.0.5 or earlier is first turned around. Nothing of the log is read or rewritten: a line costs its own bytes."""
         path = self.root / LOG
-        lines = read_utf8_or_latin1(path).splitlines() if path.exists() else ["# Wiki log"]
         entry = f"* **{verb}**: " + " - ".join(p for p in (f"[{link_title or link}]({link})" if link else "", text) if p)
         if (author := _author.get()) is not None:
             entry += f" · by {author}"
-        today = f"## {datetime.now(UTC).date().isoformat()}"
-        first = next((i for i, line in enumerate(lines) if line.startswith("## ")), None)
-        if first is not None and lines[first] == today:
-            lines.insert(first + 2 if lines[first + 1 : first + 2] == [""] else first + 1, entry)
-        else:
-            at = first if first is not None else len(lines)
-            lines[at:at] = [today, "", entry, ""]
-            if at > 0 and lines[at - 1] != "":
-                lines.insert(at, "")
+        if not path.exists():
+            write_atomic(path, logfile.TITLE + "\n")
+        tail = self._log
+        if not tail.sync(path):  # the file is not as this store left it (or this store never looked): is it in the right order?
+            if not self._log_is_current(path):
+                self._turn_log(path)
+            tail.sync(path)
+        heading = f"## {utc_now().date().isoformat()}"
+        new_day = tail.heading != heading
+        chunk = ("\n" if tail.last and not tail.last.endswith(b"\n") else "") + (f"\n{heading}\n\n" if new_day else "") + entry + "\n"
+        data = chunk.encode("utf-8")
         with self._writing(self.root, tracked=True):
-            write_atomic(path, "\n".join(lines).rstrip() + "\n")
+            txn.append(path, chunk)
+        tail.appended(path, data, heading if new_day else None, entry)
+
+    def recent_log(self, limit: int) -> list[str]:
+        """The last `limit` lines of `log.md`, newest first, read from the end. A log of 1.0.5 or earlier that has not been turned
+        around yet (a read-only use) lists its lines as they are: newest first already."""
+        path = self.root / LOG
+        if limit <= 0 or not path.exists():
+            return []
+        if self._log_is_current(path):
+            return logfile.newest_lines(path, limit)
+        return [line for line in read_utf8_or_latin1(path).splitlines() if line.startswith("* ")][:limit]
+
+    def last_split_at(self, folder_rel: str) -> int:
+        """The most notes the folder held when a split was last tried on it, by the "Split" lines of `log.md` (0 if none): the log
+        is read once by a store, then kept up to date by its own appends; a log changed by someone else is read again."""
+        path = self.root / LOG
+        tail = self._log
+        tail.sync(path)
+        if tail.splits is None:
+            tail.splits = logfile.split_marks(read_utf8_or_latin1(path)) if path.exists() else {}
+        return tail.splits.get(folder_rel, 0)
 
     # -- moving and describing ------------------------------------------------
 
@@ -864,8 +1596,12 @@ class WikiStore:
         notes = {n.rel: n for n in root.all_notes()}
         plan: list[tuple[Note, Folder, str]] = []
         reserved: dict[str, set[str]] = {}
+        seen_sources: set[str] = set()
         for rel, folder_rel in moves:
             old = rel.strip().lstrip("/")
+            if old in seen_sources:
+                raise InputError(f"duplicate note /{old} in move_notes")
+            seen_sources.add(old)
             note = notes.get(old)
             if note is None or note.folder is None:
                 raise InputError(f"no note at /{old}: only notes of the tree can be moved, not the index, log, sources or archive")
@@ -900,7 +1636,7 @@ class WikiStore:
                 write_atomic(path, doc.serialize())
         touched: dict[str, Folder] = {}
         for (note, target, _), copy in zip(plan, moved, strict=True):
-            note.path.unlink()
+            txn.unlink(note.path)
             self._stale(note.path.parent)
             if note.folder is not None:
                 note.folder.notes.remove(note)
@@ -933,7 +1669,7 @@ class WikiStore:
         description, old_parent = folder.description, folder.parent
         came_from = {n.rel: n.folder.label for n in folder.all_notes() if n.folder is not None}  # the folder each note leaves
         self._stale()
-        os.replace(folder.path, parent.path / name)
+        txn.replace_dir(folder.path, parent.path / name)
         root = self.load()
         moved = root.find(new)
         assert moved is not None
@@ -987,7 +1723,7 @@ class WikiStore:
         if left:  # something that is not a note: the folder stays
             raise InputError(f"/{src} still holds a file that is not a note ({left[0].name}): move or delete it by hand")
         self._stale()
-        shutil.rmtree(self.root / src)
+        txn.rmtree(self.root / src)
         parent = self.load().find(src.rpartition("/")[0])
         if parent is not None:
             self.write_index(parent)
@@ -1024,18 +1760,21 @@ class WikiStore:
             self._edit(notes[rel], drop)
 
     def _relink(self, note: Note, from_rel: str, to_rel: str, remap: Callable[[str], str]) -> None:
-        """Point the links in a note's body through `remap` (it is written at `to_rel`); saved if they changed."""
-        if rewrite_links(note.body, from_rel, to_rel, remap) == note.body:
+        """Point the links in a note's body, and the notes its update arcs name, through `remap` (it is written at `to_rel`); saved if
+        they changed."""
+        if rewrite_links(note.body, from_rel, to_rel, remap) == note.body and not arcs_remapped(note.frontmatter, remap):
             return
 
         def relink(one: Note) -> bool:
             body = rewrite_links(one.body, from_rel, to_rel, remap)
-            if body == one.body:
+            arcs = arcs_remapped(one.frontmatter, remap)
+            if body == one.body and not arcs:
                 return False
             gen = one.frontmatter.get("generated")
             if isinstance(gen, dict) and gen.get("body_hash") == body_hash(split_see_also(one.body)[0]):
                 gen["body_hash"] = body_hash(split_see_also(body)[0])  # still written by code alone: keep it provable
             one.body = body
+            set_arcs(one.frontmatter, arcs)
             return True
 
         if note.path.exists():
@@ -1085,19 +1824,38 @@ class WikiStore:
 
     # -- deleting -------------------------------------------------------------
 
-    def delete_note(self, rel: str) -> Deleted:
-        """Delete one note; FileNotFoundError when no note of the tree is at `rel`."""
-        root = self.load()
-        note = next((n for n in root.all_notes() if n.rel == rel.strip().lstrip("/")), None)
-        if note is None:
+    def delete_note(
+        self, rel: str, *, root: Folder | None = None, linking: Callable[[list[str]], list[str] | None] | None = None
+    ) -> Deleted:
+        """Delete one note; FileNotFoundError when no note of the tree is at `rel`. `root`: the tree as this section just loaded it (the
+        lock held since), not loaded again. `linking`, with no `root`: given the paths of the note and of the raw copies it cites, every
+        note that may link to the one or cite one of the others, more if it likes (`SearchIndex.linking`), or None when it cannot say;
+        the store then reads the note's folder and those notes alone, and looks at each as at every note of the tree, so the same
+        notes change, the same way. None from it: the tree is loaded."""
+        wanted = rel.strip().lstrip("/")
+        if root is None and linking is not None:
+            folders: dict[str, Folder | None] = {}
+            found = self.notes_at([wanted], folders)
+            if not found:
+                raise FileNotFoundError(rel)
+            note = found[0]
+            may = linking([note.rel, *_raw_sources(note)])
+            if may is not None:
+                deleted = self._delete(None, [note], [], kept=self.near(may, {note.rel}, folders))
+                self.append_log("Deleted note", f"{note.title} ({note.rel})")
+                return deleted
+        root = root if root is not None else self.load()
+        target_note = next((n for n in root.all_notes() if n.rel == wanted), None)
+        if target_note is None:
             raise FileNotFoundError(rel)
-        deleted = self._delete(root, [note], [])
-        self.append_log("Deleted note", f"{note.title} ({note.rel})")
+        deleted = self._delete(root, [target_note], [])
+        self.append_log("Deleted note", f"{target_note.title} ({target_note.rel})")
         return deleted
 
-    def delete_folder(self, rel: str) -> Deleted:
-        """Delete a folder with its notes and subfolders; the root is the wiki itself (see `clear`)."""
-        root = self.load()
+    def delete_folder(self, rel: str, *, root: Folder | None = None) -> Deleted:
+        """Delete a folder with its notes and subfolders; the root is the wiki itself (see `clear`). `root`: the tree as this section
+        just loaded it (the lock held since), not loaded again."""
+        root = root if root is not None else self.load()
         folder = root.find(rel)
         if folder is None:
             raise FileNotFoundError(rel)
@@ -1130,75 +1888,110 @@ class WikiStore:
         self._stale()
         deleted = self._delete(root, root.all_notes(), [] if keep_folders else list(root.subfolders))
         for raw in sorted((self.root / RAW).glob("*.md")):
-            raw.unlink()
+            txn.unlink(raw)
             deleted.sources.append(f"/{RAW}/{raw.name}")
         deleted.sources = list(dict.fromkeys(deleted.sources))
         archive = self.root / ARCHIVE_DIR
         deleted.archived += [f"/{p.relative_to(self.root).as_posix()}" for p in sorted(archive.rglob("*.md"))]
         deleted.archived = list(dict.fromkeys(deleted.archived))
-        shutil.rmtree(archive, ignore_errors=True)
-        shutil.rmtree(self.root / SYNC_DIR, ignore_errors=True)
+        txn.rmtree(archive, ignore_errors=True)
+        txn.rmtree(self.root / SYNC_DIR, ignore_errors=True)
         if not keep_folders:
-            shutil.rmtree((self.root / CACHE_FILE).parent, ignore_errors=True)
-        (self.root / PROPOSALS_FILE).unlink(missing_ok=True)  # the notes it names are gone
-        write_atomic(self.root / LOG, "# Wiki log\n")
+            txn.rmtree((self.root / CACHE_FILE).parent, ignore_errors=True)
+        txn.unlink(self.root / PROPOSALS_FILE, missing_ok=True)  # the notes it names are gone
+        write_atomic(self.root / LOG, logfile.TITLE + "\n")
+        self._log = logfile.LogTail()
         self.append_log("Emptied the wiki", f"{len(deleted.notes)} notes and {len(deleted.folders)} folders deleted")
         return deleted
 
     def _delete(
-        self, root: Folder, notes: list[Note], folders: list[Folder], keep: Collection[str] = (), drop: Collection[str] = ()
+        self,
+        root: Folder | None,
+        notes: list[Note],
+        folders: list[Folder],
+        keep: Collection[str] = (),
+        drop: Collection[str] = (),
+        *,
+        kept: list[Note] | None = None,
     ) -> Deleted:
         """Remove `notes` and `folders` (with all they hold), and every link to them from the notes that stay.
 
         `keep`: raw copies that stay even if no note cites them any more. `drop`: raw copies being purged, whose archived
-        versions go too, whichever note they were archived from."""
+        versions go too, whichever note they were archived from. `kept`: the notes that stay and may link to what goes or cite its raw
+        copies, in the order of the tree, in place of every note of `root` but those that go (`delete_note` with `linking`)."""
         gone_notes = {n.rel for n in notes}
         gone_dirs = [f.rel for f in folders]
+        with self._session_guard:  # a `load` in another thread fills the cache under it too
+            self._parsed_epoch += 1
+            for gone_note in [*notes, *(n for top in folders for n in top.all_notes())]:
+                self._parsed.pop(str(gone_note.path), None)  # what was deleted is kept in no cache (a purge leaves no text behind)
 
         def gone(target: str) -> bool:
             return target in gone_notes or any(target == d or target.startswith(f"{d}/") for d in gone_dirs)
 
-        kept = [n for n in root.all_notes() if n.rel not in gone_notes]
+        if kept is None:
+            assert root is not None
+            kept = [n for n in root.all_notes() if n.rel not in gone_notes]
         deleted = Deleted(notes=[n.rel for n in notes], folders=[f.label for top in folders for f in top.walk()])
 
         def unlink(one: Note) -> bool:
             body = drop_links(one.body, one.rel, gone)
-            if body == one.body:
+            arcs = arcs_without(one.frontmatter, gone)  # the update arcs that name a note gone go too
+            if body == one.body and not arcs:
                 return False
             one.body = body
+            set_arcs(one.frontmatter, arcs)
             return True
 
-        # a few notes gone: only the notes that name one of their files can link to them
+        # a few notes gone: only the notes that name one of their files can link to them (in the body; an arc, in the frontmatter)
         names = [n.path.name for n in notes] if not folders and len(notes) <= LINK_PREFILTER else []
-        for note in kept:
-            if names and not any(name in note.body for name in names):
-                continue
-            if drop_links(note.body, note.rel, gone) != note.body and self._edit(note, unlink):
+        linked = [
+            n
+            for n in kept
+            if (not (names and not any(name in n.body for name in names)) and drop_links(n.body, n.rel, gone) != n.body)
+            or arcs_without(n.frontmatter, gone)
+        ]
+        cited = {r for n in kept for r in _raw_sources(n)} | set(keep)
+        raws = [
+            (resource, path)
+            for resource in dict.fromkeys(r for n in notes for r in _raw_sources(n))
+            if resource not in cited
+            and (path := (self.root / resource.lstrip("/")).resolve()).parent == (self.root / RAW).resolve()
+            and path.is_file()
+        ]
+        archived = self.archived_of(gone, drop)
+        if (section := txn.current()) is not None and not folders:
+            # what a delete rewrites or deletes is known before its first write: one record, one flush, for all the images (and for
+            # `log.md`, which `delete_note` appends to next), instead of a record and a flush for each
+            indexes = [n.folder.path / INDEX for n in notes if n.folder is not None]
+            section.declare(
+                extend=[self.root / LOG] if (self.root / LOG).exists() else [],
+                images=[*(n.path for n in linked), *(n.path for n in notes), *indexes, *archived, *(path for _, path in raws)],
+            )
+        for note in linked:
+            if self._edit(note, unlink):
                 deleted.unlinked.append(note.rel)
         touched: list[Folder] = []
         self._stale()  # whatever goes, the kept folders are listed again
         for folder in folders:
-            shutil.rmtree(folder.path)
+            txn.rmtree(folder.path)
             if folder.parent is not None:
                 folder.parent.subfolders.remove(folder)
                 touched.append(folder.parent)
         for note in notes:
-            note.path.unlink(missing_ok=True)  # a note inside a deleted folder is gone already
+            txn.unlink(note.path, missing_ok=True)  # a note inside a deleted folder is gone already
             if note.folder is not None:
                 note.folder.notes.remove(note)
                 touched.append(note.folder)
         for folder in dict.fromkeys(touched):
             if folder.path.is_dir():
                 self.write_index(folder)
-        for path in self.archived_of(gone, drop):  # the archived versions of what went
-            path.unlink()
+        for path in archived:  # the archived versions of what went
+            txn.unlink(path)
             deleted.archived.append(f"/{path.relative_to(self.root).as_posix()}")
-        cited = {r for n in kept for r in _raw_sources(n)} | set(keep)
-        for resource in dict.fromkeys(r for n in notes for r in _raw_sources(n)):
-            path = (self.root / resource.lstrip("/")).resolve()
-            if resource not in cited and path.parent == (self.root / RAW).resolve() and path.is_file():
-                path.unlink()
-                deleted.sources.append(resource)
+        for resource, path in raws:
+            txn.unlink(path)
+            deleted.sources.append(resource)
         return deleted
 
     def unique_slug(self, folder: Folder, slug: str, reserved: Iterable[str] = ()) -> str:
@@ -1272,6 +2065,7 @@ def _mtime(path: Path) -> int:
         return STALE
 
 
+_RAW_FILED = re.compile(rf"^/{RAW}/(\d{{8}})-(\d{{6}})-")  # the time a raw copy was filed, at the start of its name (`raw_slug`)
 _LOG_LINE = re.compile(r"(?P<verb>\* \*\*[^*]+\*\*: )(?P<text>.*)")
 _LOG_BY = re.compile(r" · by [^\[\]()*]+$")  # the author a line ends with (`clean_author` leaves none of these characters)
 
@@ -1294,6 +2088,16 @@ def _in_place(folder: Folder, added: list[Note | Folder]) -> bool:
         for one in new:
             bisect.insort(items, one, key=_by_name)
     return True
+
+
+def _descriptions(path: Path) -> dict[str, str]:
+    """The descriptions of a folder's subfolders, by name, from its index.md (none without one)."""
+    found: dict[str, str] = {}
+    if (path / INDEX).exists():
+        for _, link, text in parse_index(read_utf8_or_latin1(path / INDEX)):
+            if listed := subfolder_of(link):
+                found[listed] = text
+    return found
 
 
 def _raw_sources(note: Note) -> list[str]:
@@ -1327,6 +2131,8 @@ def read_utf8_or_latin1(path: Path) -> str:
 def write_atomic(path: Path, text: str) -> None:
     """Write atomically, so a concurrent reader never sees half a file."""
     # One temporary name per process and thread: two writers never share, and so never clobber, a temp file.
+    if (section := txn.current()) is not None:
+        section.before_write(path, text.encode("utf-8"))  # the undo log has the image before; no flush here, the commit flushes
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8", newline="\n")  # "\n" on every system: a bundle moves between them

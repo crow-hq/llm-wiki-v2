@@ -1,3 +1,6 @@
+# Copyright 2026 Federico Cesarini, Marco Sassarini
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
 """Write the second long-document corpus for the stability benchmark (`benchmarks/corpus/long2/`): fifteen hard documents
 about the Lumen demo roastery and their `labels.json`.
 
@@ -9,11 +12,16 @@ generator and written into the prompts to be included word for word; the labels 
     python benchmarks/make_long2_corpus.py --check             # free: the control table of the corpus, exit 1 on a defect
     python benchmarks/make_long2_corpus.py --dry-run --out DIR  # a fake model: synthetic texts that hold the facts, free
 
-It costs about $0.22 with deepseek-v4-flash (documents 13 and 14 are copies of 01, made without the model, 14 apart from
-its new section). Written once and committed: the benchmark reads the files, it never calls this script.
+Written once and committed: the benchmark reads the files, it never calls this script. (Documents 13 and 14 are copies of 01,
+made without the model, 14 apart from its new section.)
 """
 
 from __future__ import annotations
+
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
 
 import argparse
 import json
@@ -40,7 +48,7 @@ from corpus_common import CHARS_PER_PAGE, WORLD, ask, render  # noqa: E402
 from llmw2.agents import state  # noqa: E402
 
 OUT = HERE / "corpus" / "long2"
-DEMO = HERE.parent / "src" / "llmw2" / "demo"
+DEMO = HERE / "corpus" / "coffee-demo"
 SEED = 20261006
 PART_MAX = 12000  # a section longer than this is written in several calls
 SEPARATOR = "====="  # between the messages the model writes for the mailbox (document 15)
@@ -296,8 +304,8 @@ D11 = Doc(
     "en", "markdown", None, 55,
     "a long archive of Lumen's green coffee purchases from 2020 to 2026 (lot by lot, as a running record) followed by the "
     "2027 purchasing terms that change the hedging rule",
-    # Label corrected on 2026-10-06 (round 2 of task 6): was "update" with merge_into the hedging note. Six years of archive
-    # plus the 2027 terms: merging into the note or keeping a note of its own are both reasonable.
+    # Label: "existing" — six years of archive plus the 2027 terms; merging into the hedging note or keeping a note of its own
+    # are both reasonable.
     "existing", ("/sourcing",),
     (
         Section("Purchasing archive 2020-2026", "a running record of every green coffee purchase from 2020 to 2026: lots, "

@@ -205,7 +205,7 @@ def test_note_steps_keeps_a_title_heading_that_is_one_of_several_sections() -> N
 @pytest.mark.parametrize("meta", [{"title": "only a title"}, "not json"])
 def test_note_steps_falls_back_to_the_single_call_when_the_metadata_is_invalid(meta: object) -> None:
     ctx, llm = steps_context()
-    llm.add("librarian/summarize_body", "Body.").add("librarian/summarize_meta", meta, meta).add("librarian/summarize", DRAFT)
+    llm.add("librarian/summarize_body", "Body.").add("librarian/summarize_meta", meta, meta, meta).add("librarian/summarize", DRAFT)
 
     cand = classic.summarize(ctx, Source(text=SAMPLES["Italian"], title="Nota"))
 

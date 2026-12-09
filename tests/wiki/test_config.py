@@ -30,6 +30,7 @@ def env_for(bundle: Path, **variables: str) -> dict[str, str]:
         ("OKF_TAU_ROUTE", "0.8", "crow.tau_route", 0.8),
         ("OKF_BEAM", "3", "crow.beam", 3),
         ("OKF_RERANK", "false", "crow.rerank", False),
+        ("OKF_JOINT_MATCH_RELATE", "false", "crow.joint_match_relate", False),
         ("OKF_CLASSIFIER_ATTEMPTS", "3", "classifier.attempts", 3),
         ("OKF_UPLOAD_MB", "5", "upload_mb", 5),
         ("OKF_CONCURRENCY", "4", "concurrency", 4),
@@ -281,8 +282,8 @@ def test_config_when_max_depth_and_max_links_are_zero_then_accepted(tmp_path: Pa
     assert (config.max_depth, config.max_links) == (0, 0)
 
 
-def test_concurrency_defaults_to_four_and_accepts_one_to_sixteen(tmp_path: Path) -> None:
-    assert WikiConfig(bundle=tmp_path).concurrency == 4
+def test_concurrency_defaults_to_eight_and_accepts_one_to_sixteen(tmp_path: Path) -> None:
+    assert WikiConfig(bundle=tmp_path).concurrency == 8
     assert [WikiConfig(bundle=tmp_path, concurrency=k).concurrency for k in (1, 8, 16)] == [1, 8, 16]
 
 

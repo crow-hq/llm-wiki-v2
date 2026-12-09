@@ -19,10 +19,11 @@ __copyright__ = (
 import logging
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any, Literal
 
-from llmw2.agents import echo, linking, note_checks, revisions, steps_classic, steps_crow
+from llmw2.agents import arcs, echo, linking, note_checks, revisions, steps_classic, steps_crow
+from llmw2.agents.ahead import AheadClassifier, AheadLLM, Answers
 from llmw2.agents.base import Decision, clean_tags, fields_conflict, omitted_headings, unique_objects
 from llmw2.agents.data import Candidate, NoteDraft, Route, Source
 from llmw2.agents.prompts import Prompts
@@ -40,7 +41,7 @@ from llmw2.agents.steps import (
 )
 from llmw2.bundle.origin import content_hash
 from llmw2.bundle.sheets import brief
-from llmw2.bundle.store import WikiStore
+from llmw2.bundle.store import WikiStore, utc_now
 from llmw2.bundle.tree import Folder, Note, slugify, within_area, within_folder
 from llmw2.config import WikiConfig
 from llmw2.errors import ModelError, ReplyInvalid, StepError
@@ -142,6 +143,16 @@ class Librarian:
         self.cfg = cfg
         self.steps = steps
         self.ctx = StepContext(llm, classifier, prompts, cfg, system_prompt="librarian/system", fixed=fixed)
+        # told the tree a section reads, once it has loaded it (the filer: `Filer.rehearse_next`); None: nobody
+        self.on_tree: Callable[[Folder], None] | None = None
+
+    def through(self, answers: Answers, *, ahead: bool) -> Librarian:
+        """The models of this librarian's steps go through `answers` (see `agents.ahead`): `ahead`, they ask and keep each answer (a
+        rehearsal); else they take the answer kept for the very request they make, and ask what was not kept (a section)."""
+        self.ctx.llm = AheadLLM(self.ctx.llm, answers, ahead=ahead)  # type: ignore[assignment]
+        if self.ctx.classifier is not None:
+            self.ctx.classifier = AheadClassifier(self.ctx.classifier, answers, ahead=ahead)  # type: ignore[assignment]
+        return self
 
     @property
     def local_writer(self) -> bool:
@@ -226,31 +237,32 @@ class Librarian:
         ctx.source = read
         ctx.candidate = cand
         ctx.decisions = list(prepared.decisions)
+        ctx.flat_answers = {}  # the flat Choice is asked once per document
         with ctx.llm.usage.span() as used:
             root = self.store.load()
-            placed = root.find(planned.strip("/")) if planned else None
-            if placed is not None:
-                ctx.decide("route", "code", placed.label)
-                route = Route(placed, False, [placed])
-            else:
-                route = check_route(steps.route(ctx, root, cand), root, self.cfg)
-                if self.cfg.mode == "crow":  # at most `cfg.max_top_folders` top-level folders, whoever opened one
-                    route = steps_crow.keep_folders(ctx, root, cand, route)  # a rebuild opens none at all
-                    route = steps_crow.cap_roots(ctx, root, cand, route)
-            ctx.home = route.folder.rel
-            pool = unique_objects(n for f in [*route.candidates, route.folder] for n in f.notes)
-            pool = [n for n in pool if n.folder is None or n.folder.is_routable]  # nothing is merged into a closed folder
-            theirs = {**read.fields, **cand.fields}  # the document's fields: its own, and what the summary made of them
-            mergeable = [n for n in pool if not fields_conflict(n.frontmatter.get("fields"), theirs)]
-            if len(mergeable) < len(pool):  # a note whose fields differ from the document's on a shared key is not merged into
-                ctx.decide("match", "code", f"{len(pool) - len(mergeable)} excluded by fields")
-            match = check_match(steps.match(ctx, mergeable, cand), mergeable)
+            if self.on_tree is not None:
+                self.on_tree(root)
+            route, pool, theirs, match, same = self._route_and_match(root, cand, read, planned)
             created: list[str] = []
-            merging = match is not None and check_consolidate(steps.consolidate(ctx, match, cand))
+            draft: NoteDraft | None = None
+            if same and match is not None:  # the note citing the origin: revised, or merged if consolidate agrees
+                draft = revisions.revise(ctx, match, read) if self.cfg.revisions == "replace" else None
+                merging = draft is not None or check_consolidate(steps.consolidate(ctx, match, cand))
+                if merging:
+                    ctx.decide("route", "code", f"/{match.folder.rel}" if match.folder else "/")
+                    ctx.decide("match", "code", f"{match.rel}, the note that cites the origin")
+                else:  # refused twice: the usual way, with no second question about that note
+                    route, pool, theirs, match, _ = self._route_and_match(root, cand, read, planned, refused=match)
+                    same = False
+            if not same:
+                merging = match is not None and check_consolidate(steps.consolidate(ctx, match, cand))
+            if merging:
+                ctx.relate_ahead = None  # the merged note reads otherwise: its relate asks its own questions
             revised, archived = False, ""
             deviated: dict[str, float] | None = None
             if match is not None and merging:
-                draft = revisions.revise(ctx, match, read) if self.cfg.revisions == "replace" else None
+                if not same:
+                    draft = revisions.revise(ctx, match, read) if self.cfg.revisions == "replace" else None
                 if draft is not None:
                     self.store.check_unchanged(match)  # the revision was made from the note as read: not over a hand edit
                     archived = self.store.archive_note(match)
@@ -265,7 +277,8 @@ class Librarian:
                         ctx.decide("merge", "code", "appended")
                         draft = steps_classic._appended(match, match.main_body(), cand, read)
                 self.store.check_unchanged(match)  # the draft merges what was read: a note edited since is left as it is
-                raw, ref = self.save_source(source, cand)
+                raw_slug, _ = self.store.declare_filing(None, raw_title=self.raw_title(source, cand), note_title=None)
+                raw, ref = self.save_source(source, cand, slug=raw_slug)
                 note = self.store.update_note(
                     match,
                     title=self.shown(draft.title).strip() or "Untitled",
@@ -309,10 +322,13 @@ class Librarian:
                         description = cand.summary
                     folder, is_new = self.store.create_folder(folder, self._open_name(folder, self.shown(own)), self.shown(description))
                     created += [folder.label] if is_new else []
-                raw, ref = self.save_source(source, cand)
+                note_title = self.shown(cand.title).strip() or "Untitled"
+                raw_slug, note_slug = self.store.declare_filing(folder, raw_title=self.raw_title(source, cand), note_title=note_title)
+                raw, ref = self.save_source(source, cand, slug=raw_slug)
                 note = self.store.write_note(
                     folder,
-                    title=self.shown(cand.title).strip() or "Untitled",
+                    slug=note_slug,
+                    title=note_title,
                     summary=self.shown(cand.summary),
                     body=cand.body,
                     tags=clean_tags(cand.tags),
@@ -344,9 +360,14 @@ class Librarian:
                 log.warning("relate failed for %s, no See-also links added: %s", note.rel, e)
                 ctx.decide("relate", "llm", "error")
                 related = []
+            ctx.relate_ahead = None  # the answers were for this note only
             related = related[: self.cfg.max_links]
             for other in related:
                 self.store.link(note, other)
+            updates, ctx.update_ahead = ctx.update_ahead, None
+            # the arcs of the notes the document changes (`agents.arcs`)
+            if updates is not None and updates.answers and (written := arcs.write(self.store, root, updates, note, ref["title"])):
+                ctx.decide("arcs", "code", f"{written} update arcs written")
             verb = ("Revised" if revised else "Merged") if action == "merged" else "Created"
             via = f", via {','.join(self.cfg.llm.pin_provider)}" if self.cfg.llm.pin_provider else ""
             kept = f", previous version archived at {archived}" if revised else ""
@@ -372,13 +393,124 @@ class Librarian:
             overflow=deviated,
         )
 
-    def save_source(self, source: Source, cand: Candidate) -> tuple[str, dict[str, Any]]:
+    def _route_and_match(
+        self, root: Folder, cand: Candidate, read: Source, planned: str | None, refused: Note | None = None
+    ) -> tuple[Route, list[Note], dict[str, Any], Note | None, bool]:
+        """The first steps of `file`, which read the tree and write nothing: the route, the notes the match looks at, the document's
+        fields, the note it matches (None: a new note), and whether that note is the one that cites the document's origin: then it is
+        revised, or merged if `file` asks consolidate and it agrees, whatever the folder the route would give.
+        `refused`: the note of the origin that the revision and consolidate both turned down; it is not looked for again, and the match
+        does not see it."""
+        steps, ctx = self.steps, self.ctx
+        ctx.update_ahead = None  # a new version of a document the wiki holds is no other document: no question about what it changes
+        if refused is None and (known := self._of_origin(root, read)) is not None:  # `file` records the decisions, once it is taken
+            ctx.home = known.folder.rel if known.folder else ""
+            route = Route(known.folder or root, False, [known.folder or root])
+            return route, [known], {**read.fields, **cand.fields}, known, True
+        placed = root.find(planned.strip("/")) if planned else None
+        if placed is not None:
+            ctx.decide("route", "code", placed.label)
+            route = Route(placed, False, [placed])
+        else:
+            route = check_route(steps.route(ctx, root, cand), root, self.cfg)
+            if self.cfg.mode == "crow":  # at most `cfg.max_top_folders` top-level folders, whoever opened one
+                route = steps_crow.keep_folders(ctx, root, cand, route)  # a rebuild opens none at all
+                route = steps_crow.cap_roots(ctx, root, cand, route)
+        ctx.home = route.folder.rel
+        pool = unique_objects(n for f in [*route.candidates, route.folder] for n in f.notes)
+        pool = [n for n in pool if n is not refused and (n.folder is None or n.folder.is_routable)]  # nor into a closed folder
+        theirs = {**read.fields, **cand.fields}  # the document's fields: its own, and what the summary made of them
+        mergeable = [n for n in pool if not fields_conflict(n.frontmatter.get("fields"), theirs)]
+        if len(mergeable) < len(pool):  # a note whose fields differ from the document's on a shared key is not merged into
+            ctx.decide("match", "code", f"{len(pool) - len(mergeable)} excluded by fields")
+        ctx.relate_ahead = self._relate_ahead(root, route, pool, cand)
+        ctx.update_ahead = self._update_ahead(root, route, read, cand)
+        return route, pool, theirs, check_match(steps.match(ctx, mergeable, cand), mergeable), False
+
+    def _of_origin(self, root: Folder, read: Source) -> Note | None:
+        """The note that already cites the document's origin key, in whatever folder it is: a new version of a document belongs to the
+        note the earlier one made, and the route, which reads only the new text, may well choose another folder. The note that cites
+        the latest copy; None for a document with no origin, one no note cites, a note that is not in the tree or is in a closed folder,
+        or one whose `fields` conflict with the document's own (`Source.fields`, not what the summary made of them)."""
+        record = self.store.find_origin(read.origin.key) if read.origin is not None else None
+        if record is None or not record.notes:
+            return None
+        folder, _, name = record.notes[-1].lstrip("/").rpartition("/")  # the note that cites the newest copy
+        where = root.find(folder)
+        note = where.note(name.removesuffix(".md")) if where is not None else None
+        if note is None or where is None or not where.is_routable or fields_conflict(note.frontmatter.get("fields"), read.fields):
+            return None
+        return note
+
+    def _relate_ahead(self, root: Folder, route: Route, pool: list[Note], cand: Candidate) -> steps_crow.RelateAhead | None:
+        """The notes `file` gives `relate` for the note the document becomes if nothing is merged, found as `file` finds them
+        but before the note is written: CROW's `match` asks their relate questions in its own request. None unless both steps
+        are CROW's own and `crow.joint_match_relate` is on."""
+        steps, ctx, cfg = self.steps, self.ctx, self.cfg
+        if not cfg.crow.joint_match_relate or steps.match is not steps_crow.match or steps.relate is not steps_crow.relate:
+            return None
+        folder = route.folder
+        opened = bool(route.create) or (route.new and ctx.can_create(folder))  # a folder opened for the note, with no note in it yet
+        rel = f"{folder.rel}/.to-be/.to-be.md" if opened else f"{folder.rel}/.to-be.md"  # a path no note has, in the note's folder
+        front = {"title": self.shown(cand.title).strip() or "Untitled", "description": self.shown(cand.summary)}
+        to_be = Note(folder.path / ".to-be.md", rel.lstrip("/"), front, cand.body, folder)
+        alone = opened and (cfg.link_scope == "folder" or folder.parent is None)  # in a folder, or an area, opened for it
+        test = within_area if cfg.link_scope == "root" else within_folder
+
+        def near(other: Note) -> bool:  # what `file` tests on the note once written
+            return not alone and test(to_be, other)
+
+        others = pool if opened else unique_objects([*pool, *folder.notes])
+        rare: list[Note] = []
+        if cfg.relate_rare_values:
+            allow = None if cfg.link_scope == "wiki" else near
+            rare = [n for n, _ in linking.rare_scores(root, to_be, {n.rel for n in others}, allow, ahead=True)]
+        if cfg.link_scope != "wiki":
+            others = [n for n in others if near(n)]
+        return steps_crow.RelateAhead(list(others), None if opened else folder.rel, rare=rare)
+
+    def _update_ahead(self, root: Folder, route: Route, read: Source, cand: Candidate) -> arcs.UpdateAhead | None:
+        """The notes the document may change (`agents.arcs`), found on the tree as it is before the document is filed, in the reach of
+        `link_scope` from the folder it is routed to: CROW's `match` asks about them. None unless the match is CROW's own and there is a
+        classifier, or when no note shares a rare value with the document."""
+        if self.steps.match is not steps_crow.match or self.ctx.classifier is None:
+            return None
+        allow: Callable[[Note], bool] | None = None
+        if self.cfg.link_scope != "wiki":
+            folder = route.folder
+            here = Note(folder.path / ".to-be.md", f"{folder.rel}/.to-be.md".lstrip("/"), {}, "", folder)
+            allow = partial(within_area if self.cfg.link_scope == "root" else within_folder, here)
+        found, naming = arcs.candidates(root, read.title or cand.title, read.text, allow)
+        return arcs.ahead_of(found, read.event_day or utc_now().date().isoformat(), naming)
+
+    def rehearse(self, prepared: Prepared, root: Folder) -> None:
+        """What `file` would ask the models first for `prepared` on `root` (the route, its LLM fallback, the match, the consolidation),
+        with nothing written and nothing decided: the models of this librarian go through the answers kept ahead (`through`, `ahead`),
+        which the entry's section takes for the requests it makes the same (see `agents.ahead`). Raises what a step raises, and `Late`
+        once the section has started."""
+        source, cand = prepared.source, prepared.candidate
+        read = _read(source)
+        ctx = self.ctx
+        ctx.source, ctx.candidate, ctx.decisions = read, cand, list(prepared.decisions)
+        ctx.flat_answers = {}  # once per document here too: the section then asks, and takes, the same requests
+        _, _, _, match, same = self._route_and_match(root, cand, read, None)
+        if match is not None and not same:
+            check_consolidate(self.steps.consolidate(ctx, match, cand))
+
+    def raw_title(self, source: Source, cand: Candidate) -> str:
+        """The title of the raw copy: the document's own; the note's, when it has none, as it is written."""
+        return source.title or self.shown(cand.title)
+
+    def save_source(self, source: Source, cand: Candidate, *, slug: str | None = None) -> tuple[str, dict[str, Any]]:
         """Keep the raw copy and build the note's source entry; called right before the note is written.
 
-        Saved this late so an interrupted ingest leaves no raw copy that no note cites.
+        Saved this late so an interrupted ingest leaves no raw copy that no note cites. `slug`: the file name `declare_filing` chose.
         """
-        title = source.title or self.shown(cand.title)  # the document's own title; the note's, when it has none, as it is written
-        raw = self.store.save_raw(source.text, title=title, resource=source.resource, origin=source.origin)
+        title = self.raw_title(source, cand)
+        raw = self.store.save_raw(
+            source.text, title=title, resource=source.resource, origin=source.origin, slug=slug, event_at=source.event_at,
+            event_day=source.event_day,
+        )
         ref: dict[str, Any] = {"resource": raw, "title": title, "hash": content_hash(source.text)}
         if source.origin is not None:
             ref["origin"] = source.origin.to_dict()

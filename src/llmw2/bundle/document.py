@@ -21,10 +21,13 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import codecs
+import os
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 import yaml
 
@@ -63,16 +66,78 @@ else:
     _FRONTMATTER_LOADER = _Loader
 
 
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _SHARED_READ = (0x80000000, 0x7, None, 3, 0x80, None)  # GENERIC_READ; share read, write and delete; OPEN_EXISTING; normal
+    _INVALID_HANDLE = wintypes.HANDLE(-1).value
+
+    def _open_shared(path: Path) -> IO[bytes]:
+        """`open_note` on Windows: the file open for reading, shared for reading, writing and deleting."""
+        handle = _kernel32.CreateFileW(str(path), *_SHARED_READ)
+        if handle in (None, _INVALID_HANDLE):
+            error = ctypes.get_last_error()
+            raise OSError(0, ctypes.FormatError(error), str(path), error)  # FileNotFoundError, PermissionError... from the Windows error
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)  # type: ignore[attr-defined,unused-ignore]
+        except BaseException:
+            _kernel32.CloseHandle(handle)
+            raise
+        try:
+            return os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+
+
+def open_note(path: Path) -> IO[bytes]:
+    """A file of the wiki open for reading. On Windows it is shared for deleting too (FILE_SHARE_DELETE), as any open file is on POSIX:
+    another process may delete or replace it while this one reads it (a purge, a filing), and is never refused because of it."""
+    if sys.platform == "win32":
+        return _open_shared(path)
+    return open(path, "rb")
+
+
 def read_bytes(path: Path) -> bytes:
-    """A file's bytes, waiting a moment for a file another process is replacing (Windows refuses to open it meanwhile)."""
+    """A file's bytes (`open_note`), waiting a moment for a file another process is replacing (Windows refuses to open it meanwhile)."""
     for attempt in range(READ_ATTEMPTS):
         try:
-            return path.read_bytes()
+            with open_note(path) as f:
+                return f.read()
         except PermissionError:
             if attempt == READ_ATTEMPTS - 1:
                 raise
             time.sleep(0.01 * 2**attempt)
     raise AssertionError("not reached")
+
+
+HEAD_BYTES = 65_536  # the most of a file `read_frontmatter` reads
+
+
+def read_frontmatter(path: Path) -> dict[str, Any]:
+    """The frontmatter of a file, from at most its first HEAD_BYTES: {} for a file with none. OKFDocumentError as `OKFDocument.read`,
+    and for a block that does not end within them."""
+    with open_note(path) as f:
+        data = f.read(HEAD_BYTES)
+    try:
+        text = codecs.getincrementaldecoder("utf-8")().decode(data)  # not final: a character cut at the end is left out
+    except UnicodeDecodeError as e:
+        raise OKFDocumentError(f"not UTF-8 text (byte {e.start}): save it as UTF-8") from e
+    return OKFDocument.parse(text.replace("\r\n", "\n").replace("\r", "\n")).frontmatter
 
 
 @dataclass

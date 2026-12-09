@@ -17,7 +17,7 @@ import os
 import posixpath
 import re
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -25,10 +25,22 @@ from typing import Any
 from llmw2.bundle.document import OKFDocument, OKFDocumentError
 
 INDEX, LOG, RAW = "index.md", "log.md", "raw"
+ARC_TYPES = ("amends", "replaces", "withdraws")  # the update arcs between two notes (`agents.arcs`), in `changes` and `changed_by`
 CLOSED = ".closed"  # the file that marks a folder closed to automatic filing (hidden, so the OKF layout stays as it is)
 NOTE_TYPE, SOURCE_TYPE = "Note", "Source"
 SEE_ALSO = "# See also"
 OKF_VERSION = "0.2"
+
+Stamp = tuple[int, int, int]  # st_mtime_ns, st_size, st_ino
+
+
+def stamp_of(st: os.stat_result) -> Stamp:
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def same_stamp(a: Stamp, b: Stamp) -> bool:
+    """Whether two stamps are of the same file content. A listing gives no inode on Windows (0): it then says nothing."""
+    return a[:2] == b[:2] and (a[2] == b[2] or 0 in (a[2], b[2]))
 
 _ENTRY = re.compile(r"^[*-]\s+\[(?P<title>[^\]]*)\]\((?P<link>[^)\s]+)\)\s*(?:-\s*(?P<text>.*))?$")
 _LINK = re.compile(r"\[(?P<text>[^\]]*)\]\((?P<link>[^)\s]+)\)")
@@ -75,6 +87,9 @@ class Note:
     # the file as the store last read or wrote it (modification time, size, inode): None for a note not on disk yet.
     # The store writes a note only if its file still has this stamp (see `WikiStore._save`)
     stamp: tuple[int, int, int] | None = field(default=None, repr=False)
+    # the lines its update arcs give a reader (`agents.arcs.status`), set only on the copies an answer reads: "" everywhere else, so
+    # the text the ingestion reads (ranking, consolidation, the writer's prompts) never holds them
+    status: str = field(default="", repr=False)
 
     @property
     def slug(self) -> str:
@@ -104,7 +119,7 @@ class Note:
         return split_see_also(self.body)[0]
 
     def full_text(self) -> str:
-        return f"Title: {self.title}\nSummary: {self.summary}\n\n{self.main_body()}".strip()
+        return f"Title: {self.title}\nSummary: {self.summary}\n{self.status}\n{self.main_body()}".strip()
 
     def compact(self, max_chars: int) -> str:
         return self.full_text()[:max_chars]
@@ -204,6 +219,11 @@ def _held(value: Any, wanted: Any) -> bool:
     return str(value) == str(wanted)
 
 
+def fields_match(fields: Any, where: dict[str, Any]) -> bool:
+    """Whether a note's `fields` (its frontmatter value, any type) hold every key of `where`, as `matching` reads them."""
+    return isinstance(fields, dict) and all(k in fields and _held(fields[k], v) for k, v in where.items())
+
+
 def matching(root: Folder, where: dict[str, Any]) -> Folder:
     """A copy of the tree with only the notes whose `fields` hold every key of `where` (compared as strings; a field that
     is a list holds a value when one of its items is equal to it).
@@ -213,8 +233,7 @@ def matching(root: Folder, where: dict[str, Any]) -> Folder:
     """
 
     def keep(note: Note) -> bool:
-        fields = note.frontmatter.get("fields")
-        return isinstance(fields, dict) and all(k in fields and _held(fields[k], v) for k, v in where.items())
+        return fields_match(note.frontmatter.get("fields"), where)
 
     def copy(folder: Folder, parent: Folder | None) -> Folder:
         out = Folder(folder.path, folder.rel, folder.description, parent=parent, routable=folder.routable)
@@ -223,6 +242,61 @@ def matching(root: Folder, where: dict[str, Any]) -> Folder:
         return out
 
     return copy(root, None)
+
+
+CHANGES, CHANGED_BY = "changes", "changed_by"  # the update arcs of a note's frontmatter, both ways (see `agents.arcs`)
+
+
+def _points(entry: Any) -> bool:
+    """Whether an entry of an arc list names a note (a mapping whose `note` is a bundle path), whatever else it holds."""
+    return isinstance(entry, dict) and isinstance(entry.get("note"), str) and bool(entry["note"])
+
+
+def arcs_of(frontmatter: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """The update arcs of a note under `key` (`changes` or `changed_by`) that can be read: a mapping with the `note` it points to and
+    a `type` of ARC_TYPES. Any other entry (damaged, or written another way) is left out; a note without the key has none."""
+    entries = frontmatter.get(key)
+    return [e for e in entries if _points(e) and e.get("type") in ARC_TYPES] if isinstance(entries, list) else []
+
+
+def arc_targets(frontmatter: dict[str, Any]) -> list[str]:
+    """The notes the arcs of a note name, sorted, once each (its own path for an arc between two of its sources)."""
+    return sorted({e["note"] for key in (CHANGES, CHANGED_BY) if isinstance(v := frontmatter.get(key), list) for e in v if _points(e)})
+
+
+def arcs_remapped(frontmatter: dict[str, Any], remap: Callable[[str], str]) -> dict[str, list[Any]]:
+    """The arc lists of a note whose entries name a note `remap` moves, with those entries pointed through it (copies, the
+    frontmatter untouched); {} when no entry moves."""
+    out: dict[str, list[Any]] = {}
+    for key in (CHANGES, CHANGED_BY):
+        entries = frontmatter.get(key)
+        if isinstance(entries, list):
+            moved = [{**e, "note": remap(e["note"])} if _points(e) else e for e in entries]
+            if moved != entries:
+                out[key] = moved
+    return out
+
+
+def arcs_without(frontmatter: dict[str, Any], gone: Callable[[str], bool]) -> dict[str, list[Any]]:
+    """The arc lists of a note with the entries that name a note `gone` says left out (copies; an empty list: the key goes);
+    {} when no entry names one."""
+    out: dict[str, list[Any]] = {}
+    for key in (CHANGES, CHANGED_BY):
+        entries = frontmatter.get(key)
+        if isinstance(entries, list):
+            kept = [e for e in entries if not (_points(e) and gone(e["note"]))]
+            if len(kept) < len(entries):
+                out[key] = kept
+    return out
+
+
+def set_arcs(frontmatter: dict[str, Any], lists: dict[str, list[Any]]) -> None:
+    """Put the arc lists `arcs_remapped` or `arcs_without` gave in a frontmatter: an empty one takes its key away."""
+    for key, entries in lists.items():
+        if entries:
+            frontmatter[key] = entries
+        else:
+            frontmatter.pop(key, None)
 
 
 def split_see_also(body: str) -> tuple[str, list[str]]:
@@ -289,8 +363,17 @@ def link_target(from_rel: str, link: str) -> str | None:
     return posixpath.normpath(link.lstrip("/") if link.startswith("/") else posixpath.join(note_dir(from_rel), link))
 
 
+def link_targets(body: str, from_rel: str) -> list[str]:
+    """The bundle paths the links of the document at `from_rel` point to, sorted, once each: its See-also entries and the inline links of
+    the rest, the links `drop_links` looks at, so that `drop_links` changes the body only when one of these is gone."""
+    main, entries = split_see_also(body)
+    links = [m["link"] for e in entries if (m := _ENTRY.match(e.strip()))] + [m["link"] for m in _LINK.finditer(main)]
+    return sorted({t for link in links if (t := link_target(from_rel, link)) is not None})
+
+
 def drop_links(body: str, from_rel: str, gone: Callable[[str], bool]) -> str:
-    """`body` without its links to deleted paths: their See-also entries go, inline links keep only their text."""
+    """`body` without its links to deleted paths: their See-also entries go, inline links keep only their text (`link_targets` lists
+    the paths it looks at)."""
 
     def dead(link: str) -> bool:
         target = link_target(from_rel, link)
@@ -355,8 +438,14 @@ def dead_links_to_text(body: str, from_rel: str, exists: Callable[[str], bool]) 
     return convert(body, _MD_LINK, md)
 
 
-def graph(root: Folder) -> dict[str, list[dict[str, Any]]]:
-    """The wiki as a graph: folders and notes as nodes; containment and See-also links as edges."""
+def graph(root: Folder, formats: Mapping[str, str] | None = None) -> dict[str, list[dict[str, Any]]]:
+    """The wiki as a graph: folders and notes as nodes; containment, See-also links and update arcs as edges.
+
+    An update arc goes from the note of the later document to the note it changes, its kind the arc's type (amends, replaces or
+    withdraws), as the `changes` of the later note record it; an arc inside one note is left out. `formats` gives a note the kind
+    of file its first source was made from ("pdf"), by the source's resource (`WikiStore.source_formats`), and `updated`, the day
+    it was last written.
+    """
     notes = {n.rel for n in root.all_notes()}
     nodes: list[dict[str, Any]] = []
     links: list[dict[str, Any]] = []
@@ -370,8 +459,23 @@ def graph(root: Folder) -> dict[str, list[dict[str, Any]]]:
         if folder.parent is not None:
             links.append({"source": folder.parent.label, "target": folder.label, "kind": "contains"})
         for note in folder.notes:
-            nodes.append({"id": note.rel, "kind": "note", "label": note.title, "summary": note.summary, "area": area})
+            node = {"id": note.rel, "kind": "note", "label": note.title, "summary": note.summary, "area": area}
+            sources = note.frontmatter.get("sources")
+            first = sources[0] if isinstance(sources, list) and sources and isinstance(sources[0], dict) else {}
+            if formats and (kind := formats.get(str(first.get("resource") or ""))):
+                node["format"] = kind
+            generated = note.frontmatter.get("generated")
+            if isinstance(generated, dict) and generated.get("at"):
+                node["updated"] = str(generated["at"])[:10]  # the day the note was last written, as its page shows it
+            nodes.append(node)
             links.append({"source": folder.label, "target": note.rel, "kind": "contains"})
+            changes = note.frontmatter.get("changes")
+            for e in changes if isinstance(changes, list) else []:
+                if not isinstance(e, dict) or e.get("type") not in ARC_TYPES or e.get("of"):
+                    continue
+                target = str(e.get("note") or "").lstrip("/")
+                if target in notes and target != note.rel:
+                    links.append({"source": note.rel, "target": target, "kind": e["type"]})
             for entry in split_see_also(note.body)[1]:
                 if not (m := _ENTRY.match(entry.strip())):
                     continue

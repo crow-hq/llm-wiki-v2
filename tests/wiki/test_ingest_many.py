@@ -38,10 +38,11 @@ from llmw2 import (
 )
 from llmw2.agents import steps_classic as classic
 from llmw2.agents.librarian import IngestResult
+from llmw2.bundle.txn import UNDO_FILE
 from llmw2.models.usage import UsageTracker
 from tests.wiki.fakes import LLM_TOKENS, ContentLLM
 
-TIMEOUT = 20  # seconds any test waits for another thread before calling it a bug
+TIMEOUT = 60  # seconds any test waits for another thread before calling it a bug (a busy machine stalls a thread for 20 s)
 
 
 # -- helpers ----------------------------------------------------------------------
@@ -78,11 +79,12 @@ NOTE_ID = re.compile(r"^id: '?[0-9a-f]{12}'?$", re.MULTILINE)  # a note's random
 
 
 def snapshot(bundle: Path) -> dict[str, str]:
-    """Every file of the bundle with its timestamps blanked: what two runs must agree on byte for byte."""
+    """Every file of the bundle with its timestamps blanked: what two runs must agree on byte for byte. Not the undo log: a segment
+    (POSIX) is binary, with a salt of its own."""
     return {
         TIMESTAMP.sub("<time>", str(p.relative_to(bundle))): NOTE_ID.sub("id: <id>", TIMESTAMP.sub("<time>", p.read_text(encoding="utf-8")))
         for p in sorted(bundle.rglob("*"))
-        if p.is_file()
+        if p.is_file() and p.relative_to(bundle).as_posix() != UNDO_FILE
     }
 
 

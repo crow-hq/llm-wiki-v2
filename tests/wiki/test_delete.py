@@ -14,6 +14,7 @@ from llmw2 import Wiki
 from llmw2.bundle.store import ARCHIVE_DIR, SYNC_DIR
 from llmw2.bundle.tree import INDEX, LOG, RAW, drop_links, parse_index
 from llmw2.errors import InputError
+from tests.wiki.problems import errors
 
 if TYPE_CHECKING:
     from fastapi.testclient import TestClient
@@ -83,10 +84,32 @@ def test_delete_note_when_other_notes_link_to_it_then_their_links_go_and_the_wik
     assert "budget.md" in body(classic_wiki, filed.plan)  # the other links stay
     assert deleted.to_dict() == {
         "notes": [filed.price_list], "folders": [], "sources": [filed.raw_prices], "archived": [],
-        "unlinked": [filed.plan, filed.budget],
+        "unlinked": [filed.plan, filed.budget], "pending": [],
     }
     assert exists(classic_wiki, filed.raw_plan)  # the plan still cites it
-    assert classic_wiki.check() == []
+    assert errors(classic_wiki.check()) == []
+
+
+def test_a_delete_reads_the_tree_once_and_the_store_deletes_on_that_copy(
+    classic_wiki: Wiki, filed: Filed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`delete_note` reads the tree before the wiki's lock and looks at that copy again under it for what changed (a load of the
+    session that lists only the folders changed), and the store deletes on it; `delete_folder` loads it once."""
+    from llmw2.bundle.store import WikiStore
+
+    loads: list[int] = []
+    real = WikiStore.load
+
+    def load(self: WikiStore) -> object:
+        loads.append(1)
+        return real(self)
+
+    monkeypatch.setattr(WikiStore, "load", load)
+    classic_wiki.delete_note(filed.budget)
+    assert len(loads) <= 2  # the read before the lock and its look again under it: the store does not load a third time
+    loads.clear()
+    classic_wiki.delete_folder("/finance")
+    assert len(loads) == 1
 
 
 def test_delete_folder_when_it_has_subfolders_then_everything_in_it_goes(classic_wiki: Wiki, filed: Filed) -> None:
@@ -100,7 +123,7 @@ def test_delete_folder_when_it_has_subfolders_then_everything_in_it_goes(classic
     assert sorted(deleted.sources) == sorted([filed.raw_budget, filed.raw_prices])
     assert "finance/" not in body(classic_wiki, filed.plan).replace("example.com/finance/", "")
     assert [n.rel for n in classic_wiki.tree().all_notes()] == [filed.plan]
-    assert classic_wiki.check() == []
+    assert errors(classic_wiki.check()) == []
     assert "**Deleted folder**: /finance, with 2 notes" in (classic_wiki.cfg.bundle / LOG).read_text(encoding="utf-8")
 
 
@@ -121,7 +144,7 @@ def test_clear_when_the_wiki_is_full_then_it_is_empty_valid_and_other_files_stay
     log = (classic_wiki.cfg.bundle / LOG).read_text(encoding="utf-8")
     assert "Emptied the wiki" in log and "Created" not in log
     assert photo.exists()
-    assert classic_wiki.check() == []
+    assert errors(classic_wiki.check()) == []
 
 
 def test_delete_note_when_it_was_revised_then_its_archived_versions_go_and_others_stay(classic_wiki: Wiki, filed: Filed) -> None:

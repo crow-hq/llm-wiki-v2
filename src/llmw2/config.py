@@ -17,7 +17,7 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from llmw2 import __version__
 from llmw2.errors import ConfigError
@@ -31,13 +31,19 @@ class Provider(NamedTuple):
     models: tuple[str, ...]  # suggestions; the first is the default
     reasoning_off: Mapping[str, Any] | None = None  # request fields that turn thinking off; None: no one switch
     reasoning_least: Mapping[str, Any] | None = None  # for models that must think and refuse the off switch with a 400
-    read_chars: int = 16_000  # characters one prompt may hold, when the user does not say (a context window of ~4k tokens, safe anywhere)
+    read_chars: int = 16_000  # characters one prompt may hold, when the user does not say and the model's window is not known
     max_tokens_field: str = "max_tokens"  # the request field that caps the output; OpenAI's reasoning models reject "max_tokens"
+    # True for a hosted API, which runs many calls at once: the calls of one document that could go together (the parts of a long
+    # source) are made at once. False for a server that may run one at a time and queue the rest without a byte: they go in turn
+    # there, so none waits in its queue behind its siblings past `timeout`
+    parallel: bool = True
 
+
+# seconds a search or passage index waits for a build before answering from what is built so far
+BUILD_WINDOW = 4.75
 
 PROVIDERS: dict[str, Provider] = {
-    # Checked against each provider's model list on 2026-09-25. The settings page also
-    # asks the provider for its live list (GET {base_url}/models).
+    # The settings page also asks the provider for its live model list (GET {base_url}/models).
     "openrouter": Provider(
         "https://openrouter.ai/api/v1", "OPENROUTER_API_KEY",
         # the first is the default: the writer CROW's thresholds and benchmarks are calibrated with
@@ -59,8 +65,10 @@ PROVIDERS: dict[str, Provider] = {
         "http://localhost:11434/v1", "", ("gemma4", "qwen3.8"),
         {"reasoning_effort": "none"},  # without it every capped reply gets the reasoning room, and a runaway small model writes it all
         {"reasoning_effort": "low"},
+        parallel=False,  # one call at a time per model on most machines (OLLAMA_NUM_PARALLEL), the rest queued without a byte
     ),
-    "custom": Provider("", "", ()),  # vLLM, LM Studio, llama.cpp, a gateway: set base_url (and api_key if it wants one)
+    # vLLM, LM Studio, llama.cpp, a gateway: set base_url (and api_key if it wants one); how many calls it runs at once is not known
+    "custom": Provider("", "", (), parallel=False),
 }
 
 # Characters a prompt takes beyond the text it carries (rules, instructions, titles), and the usual longest note body.
@@ -178,15 +186,28 @@ class ClassifierConfig(BaseModel):
 EMBEDDER_URLS = {"openai": "https://api.openai.com/v1", "ollama": "http://localhost:11434"}
 
 
+DEFAULT_FUSION: Literal["slots", "rrf"] = "rrf"  # `EmbedderConfig.fusion`, and the fusion of a `NoteSearch` that is not told
+
+
 class EmbedderConfig(BaseModel):
     """The embedder of `Wiki.search` and `ask`: none by default. `openai` is any server with `POST {base_url}/embeddings`
-    (a gateway, vLLM, LM Studio, llama.cpp too: set base_url); `ollama` is `POST {base_url}/api/embed`."""
+    (a gateway, vLLM, LM Studio, llama.cpp too: set base_url); `ollama` is `POST {base_url}/api/embed`. The prefixes serve an
+    embedder passed as a callable too."""
 
     provider: Literal["", "openai", "ollama"] = ""  # empty: no embedder, search is BM25 alone
     base_url: str = ""  # empty: the provider's (openai: https://api.openai.com/v1, ollama: http://localhost:11434)
     model: str = ""
     api_key: str = ""  # optional
     timeout: float = Field(60.0, gt=0)
+    # put as is before each query and before each note's text: the instruction some models want (Qwen3-Embedding, EmbeddingGemma,
+    # nomic, bge's for short queries): a setting of the embedder, chosen with its model, not a lever of the answer. Empty by default.
+    # A note's vector is kept under its document prefix too: changing it embeds every note again, the query prefix costs nothing
+    query_prefix: str = ""
+    document_prefix: str = ""
+    # how the notes by words and by meaning make one list: "slots" (k - 1 by meaning, then the best by words), or "rrf"
+    # (Reciprocal Rank Fusion of the two lists, the first note of each list always among the ones returned: the default;
+    # OKF_EMBEDDER_FUSION=slots gives the earlier search back). With no embedder the two give the same list
+    fusion: Literal["slots", "rrf"] = DEFAULT_FUSION
 
     @model_validator(mode="after")
     def _fill_from_provider(self) -> EmbedderConfig:
@@ -245,6 +266,13 @@ class CrowConfig(BaseModel):
     beam: int = Field(2, gt=0)  # b at ingestion: paths kept per uncertain routing step
     k: int = Field(8, gt=0)  # CROW retrieval: notes passed to the answer (paper default 5)
     rerank: bool = True  # CROW retrieval: the classifier reorders the search's notes after the first (False: the search's order)
+    # ingestion: for a note the document may become, match asks relate's questions in its own request (False: two requests)
+    joint_match_relate: bool = True
+    # ingestion: the output cap, in tokens, of the routing fallback's reply, free of the floor of the other calls (None: the cap of
+    # a decision). The reply is a short JSON, but a small local writer may ramble in its `reasoning` up to the cap, which only
+    # costs time. A reply cut at it is asked once more, shorter; cut again, on Ollama the classifier's best path decides, while
+    # with any other provider the ingest stops. So it is for small local writers: some hosted models reason at length there.
+    fallback_reply_tokens: int | None = Field(None, gt=0)
 
     @model_validator(mode="before")
     @classmethod
@@ -254,15 +282,12 @@ class CrowConfig(BaseModel):
         return data
 
 
-# CROW thresholds per classifier: Jev's (OpenRouter, TypeSafe) are CrowConfig's defaults, the paper's; a custom
-# classifier starts from Laya's, and one that is not a Laya checkpoint (a small model on Ollama, such as tev1 or kev)
-# merges at tau_cons 0.7 (SMALL_CLASSIFIER), the value it was measured with: Laya's merge confidence stays under it.
-# Laya's typed-decisions checkpoint answers with flatter probabilities; measured on 25 sample notes (2026-09-28):
-# a routing choice it gets wrong scores at most 0.61 and it never picks "New subfolder", so below 0.65 the LLM routes;
-# its merge confidence is 0.23-0.40 for a real follow-up and at most 0.25 for a related but distinct note (measured as
-# 0.04-0.12 and 0.044 on Laya's own scale, 1 - normalised entropy; the client now computes Jev's, see
-# classifier.confidence, and 0.26 is the old 0.05 on it: the same merges for two options); linked
-# notes score 0.5 or more, unrelated ones at most 0.49.
+# CROW thresholds per classifier: Jev's (OpenRouter, TypeSafe) are CrowConfig's defaults; a custom
+# classifier starts from Laya's, and one that is not a Laya checkpoint (a small local model)
+# merges at tau_cons 0.7 (SMALL_CLASSIFIER), where Laya's merge confidence stays below it.
+# Laya's typed-decisions checkpoint answers with flatter probabilities: below 0.65 the LLM routes,
+# merge confidence is thresholded at 0.26 on Jev's scale (`classifier.confidence`), and linked
+# notes threshold at 0.5.
 CROW_PRESETS: dict[str, dict[str, float | int]] = {
     "jev": {},
     "laya": {"tau_path": 0.65, "tau_ing": 0.45, "tau_cons": 0.26, "tau_link": 0.5, "k": 5},
@@ -280,14 +305,21 @@ _TOP_LEVEL_ENV = (
     "bundle", "mode", "summarize", "max_depth", "max_top_folders", "max_steps", "max_links", "max_notes", "upload_mb", "concurrency",
     "usage_log",
     "prompts_dir", "note_chars", "note_length", "revisions", "plan", "relate_rare_values", "answer_conflicts",
-    "strict_new_folders", "link_scope", "overflow_folder",
-    "mcp", "mcp_models",
+    "answer_sources", "search_passages", "answer_reasoning", "strict_new_folders", "link_scope", "overflow_folder", "mcp", "mcp_models",
 )
-_BOOL_FIELDS = ("relate_rare_values", "answer_conflicts", "strict_new_folders", "mcp")  # OKF_<NAME> read as on or off
+# OKF_<NAME> read as on or off
+_BOOL_FIELDS = (
+    "relate_rare_values", "answer_conflicts", "answer_sources", "search_passages", "answer_reasoning", "strict_new_folders", "mcp",
+)
 _BOOL_ENV = {"1": True, "true": True, "yes": True, "on": True, "0": False, "false": False, "no": False, "off": False}
 
 
 class WikiConfig(BaseModel):
+    # read_chars from the model's window, when the wiki read it and `llm.read_chars` is not set (`Wiki`, Ollama's num_ctx):
+    # (provider, model, characters), for that model only
+    _window_chars: tuple[str, str, int] | None = PrivateAttr(None)
+    # the window of the model in tokens, when the wiki read it (Ollama's `num_ctx`): (provider, model, tokens), for that model only
+    _window_tokens: tuple[str, str, int] | None = PrivateAttr(None)
     bundle: Path
     mode: Literal["classic", "crow"] = "crow"
     summarize: bool = True  # CROW step 0; False files the source verbatim
@@ -310,6 +342,16 @@ class WikiConfig(BaseModel):
     relate_rare_values: bool = True
     # CROW: `ask` asks the typed `ask/conflict` question and hints at disagreeing notes (OKF_ANSWER_CONFLICTS; false: 0.3.0's answer input).
     answer_conflicts: bool = True
+    # `ask` reads passages of the sources of the wiki's notes (their raw copies, best by BM25 on the question), in the room of the notes
+    # and in no more characters than the notes alone, laid out after the notes (OKF_ANSWER_SOURCES; false: the notes alone)
+    answer_sources: bool = True
+    # `search` gives with each hit the passages of the sources its note cites that match the query best, word for word, none its note
+    # says word for word, in at most 3,000 characters (`wiki.SEARCH_PASSAGES`): no model call, the hits in the same order
+    # (OKF_SEARCH_PASSAGES; false: the hits alone)
+    search_passages: bool = True
+    # `ask` has the model reason first between <reasoning> and </reasoning> (`researcher/answer_reason`), and gives only the answer
+    # after it (OKF_ANSWER_REASONING; false: the answer alone is asked). More output, and slower
+    answer_reasoning: bool = False
     # CROW: routing opens a new subfolder only when the classifier is sure of it, and asks whether a folder's description
     # covers the note (OKF_STRICT_NEW_FOLDERS; false: 0.3.0's routing). See `steps_crow._expand`.
     strict_new_folders: bool = True
@@ -328,7 +370,7 @@ class WikiConfig(BaseModel):
     # Who does the memory's model work: this wiki's own models, or the MCP client's, on its own plan (models.relay), or
     # "hybrid": the client's model writes and this wiki's classifier decides.
     mcp_models: Literal["wiki", "client", "hybrid"] = "wiki"
-    concurrency: int = Field(4, ge=1, le=16)  # documents prepared (extracted, summarized) at once by a batch or the server
+    concurrency: int = Field(8, ge=1, le=16)  # documents prepared (extracted, summarized) at once by a batch, the server, the filer
     actor: str = f"llmw2/{__version__}"  # OKF `generated.by`
     usage_log: Path | None = None  # optional JSONL audit of every model call
     prompts_dir: Path | None = None  # optional folder overriding packaged prompts
@@ -372,10 +414,21 @@ class WikiConfig(BaseModel):
         return self
 
     @property
+    def window_tokens(self) -> int | None:
+        """The model's context window in tokens when the wiki read it (Ollama's `num_ctx`, see `Wiki`), else None: a hosted
+        provider, or a model whose window is not known, has none, and nothing here guards its prompts."""
+        if (window := self._window_tokens) is not None and window[:2] == (self.llm.provider, self.llm.model):
+            return window[2]
+        return None
+
+    @property
     def effective_read_chars(self) -> int:
-        """Characters one prompt may hold: `llm.read_chars`, else the provider's."""
+        """Characters one prompt may hold: `llm.read_chars`, else what the model's window holds when the wiki read it (Ollama's
+        `num_ctx`, see `Wiki`), else the provider's."""
         if self.llm.read_chars is not None:
             return self.llm.read_chars
+        if (window := self._window_chars) is not None and window[:2] == (self.llm.provider, self.llm.model):
+            return window[2]
         return PROVIDERS[self.llm.provider].read_chars
 
     @property

@@ -20,7 +20,7 @@ under `src/llmw2/agents/prompts/`.
 | Step | Classic decider | CROW decider | Primitive | Threshold | Fallback |
 |---|---|---|---|---|---|
 | 0 summarize | LLM `librarian/summarize`. A source longer than one call (`OKF_LLM_READ_CHARS` less 6000 characters for the prompt) is read in parts: `librarian/summarize_part` takes notes on each block of it, in turn, and `librarian/summarize_combine` writes the note from them. A quotation of the note (and of its summary) the source does not have loses its quotation marks, in code (`quote_unquoted` in the decisions); so does one of a merged note the existing note and the source do not have. | same LLM step. `OKF_SUMMARIZE=false` files the source verbatim. | - | - | - |
-| 1 route | LLM `librarian/route`, one level at a time | `classifier/route_direct`: one Choice among every folder of the tree (the option is the folder's path, its text the folder's description) and `None of these`. The folder with the highest probability is the route. If that probability is under `tau_route` and another folder ranks second, that folder's branch joins the folders step 2 looks in. When one request cannot hold every folder (255 options for Jev, or the `request_chars` of a classifier with a smaller context), the options are the folders a BM25 ranking against the note puts first, as many as fit (decision `route_cut`); `None of these` is always offered. In an empty wiki, on `None of these` or on a classifier error the per-level routing decides (`route_direct` in the decisions). The per-level routing is `classifier/route` at each level. Options are the subfolders, `Here` (not at the root, which holds no notes: in an empty wiki `New subfolder` is the one way and nothing is asked), `New subfolder` (below `OKF_MAX_DEPTH`) and `None of these` (not at the root). A path's score is the geometric mean of its edge probabilities. With `votes` above 1, a level whose confidence is within `vote_band` of `tau_route`, or whose top two options are closer than that, is asked `votes` times and the averaged answer decides; if the best path then scores within `vote_band` of `tau_path`, the beam runs once more with every level averaged. With `strict_new_folders` (the default) a `New subfolder` under `tau_route` cannot end a path: its probability goes to `Here` (at the root the other options are renormalised) and the adjusted probabilities rank the options, score the edge and, with the answer's confidence, decide how many are kept; `Here` and `New subfolder` are asked as "the folder's description covers the note" and "neither the description nor a subfolder covers it". `strict_new_folders = false` (`OKF_STRICT_NEW_FOLDERS`) keeps 0.3.0's routing and its prompt, `classifier/route_open`. A document of a group (`plan_groups`, with `plan` set to `groups`) is not routed: it goes to its group's folder (decision `route` by `code`). | Choice | `tau_route` (second branch of the pool; per-level routing); `beam`, `tau_path`, `votes`, `vote_band` (per-level routing only) | On a classifier error, the per-level routing. In it, LLM `librarian/route_fallback`, when no path finishes or the best score is below `tau_path`. Its menu is the folders the classifier visited; with `fallback_menu` set to `tree` (an extension of the paper, as `relate` is) it also lists the other folders of the wiki, up to 8000 characters, the visited ones first. On error, LLM `librarian/route`; with a writer on Ollama, a `route_fallback` reply that stays invalid sends the note where the classifier's best path ended, or to a new top-level folder (decision `route` by `code`). An LLM that picks the root opens a new folder there instead. It may name a folder the classifier did not visit; a path that does not exist yet (`/finance/pricing` with no `pricing`) opens a new subfolder in the deepest folder of it that does. |
+| 1 route | LLM `librarian/route`, one level at a time | `classifier/route_direct`: one Choice among every folder of the tree (the option is the folder's path, its text the folder's description) and `None of these`. The folder with the highest probability is the route. If that probability is under `tau_route` and another folder ranks second, that folder's branch joins the folders step 2 looks in. When one request cannot hold every folder (255 options for Jev, or the `request_chars` of a classifier with a smaller context), the options are the folders a BM25 ranking against the note puts first, as many as fit (decision `route_cut`); `None of these` is always offered. In an empty wiki, on `None of these` or on a classifier error the per-level routing decides (`route_direct` in the decisions). The per-level routing is `classifier/route` at each level. Options are the subfolders, `Here` (not at the root, which holds no notes: in an empty wiki `New subfolder` is the one way and nothing is asked), `New subfolder` (below `OKF_MAX_DEPTH`) and `None of these` (not at the root). A path's score is the geometric mean of its edge probabilities. With `votes` above 1, a level whose confidence is within `vote_band` of `tau_route`, or whose top two options are closer than that, is asked `votes` times and the averaged answer decides; if the best path then scores within `vote_band` of `tau_path`, the beam runs once more with every level averaged. With `strict_new_folders` (the default) a `New subfolder` under `tau_route` cannot end a path: its probability goes to `Here` (at the root the other options are renormalised) and the adjusted probabilities rank the options, score the edge and, with the answer's confidence, decide how many are kept; `Here` and `New subfolder` are asked as "the folder's description covers the note" and "neither the description nor a subfolder covers it". `strict_new_folders = false` (`OKF_STRICT_NEW_FOLDERS`) keeps open per-level routing and its prompt, `classifier/route_open`. A document of a group (`plan_groups`, with `plan` set to `groups`) is not routed: it goes to its group's folder (decision `route` by `code`). | Choice | `tau_route` (second branch of the pool; per-level routing); `beam`, `tau_path`, `votes`, `vote_band` (per-level routing only) | On a classifier error, the per-level routing. In it, LLM `librarian/route_fallback`, when no path finishes or the best score is below `tau_path`. Its menu is the folders the classifier visited; with `fallback_menu` set to `tree` (an extension of the paper, as `relate` is) it also lists the other folders of the wiki, up to 8000 characters, the visited ones first. On error, LLM `librarian/route`; with a writer on Ollama, a `route_fallback` reply that stays invalid sends the note where the classifier's best path ended, or to a new top-level folder (decision `route` by `code`). An LLM that picks the root opens a new folder there instead. It may name a folder the classifier did not visit; a path that does not exist yet (`/finance/pricing` with no `pricing`) opens a new subfolder in the deepest folder of it that does. |
 | 2 relevance | LLM `librarian/find_match` | `classifier/note_relevance`: one Noul per note in the candidate folders, batched. At most 24 notes are asked about: those of the folder the document was routed to first, then the others ranked by BM25 on their text against the document's (decision `match_cut`), so the request stops growing with the wiki. The best note wins if its probability is above `tau_ing`. | Noul | `tau_ing` | Below `tau_ing`: no match. On error, LLM `librarian/find_match`. |
 | 3 consolidation | LLM `librarian/consolidate` | `classifier/consolidate`: a Choice between `Modify` and `New note`. It reads the source state (as routing does) when the source is at most twice `note_chars` long, else the candidate's compact form. The note is merged only if the choice is `Modify` with confidence at least `tau_cons`. | Choice | `tau_cons` | When unsure, a new note is written. On error, LLM `librarian/consolidate`. |
 | write | LLM `librarian/merge` or `librarian/name_folder`. A merge reads the existing note and the incoming note (the candidate that step 0 wrote, with the source's title and location), not the whole source; what does not fit in the call is cut and logged. If the draft is unchanged, or drops more than half of the new codes, numbers and names of the incoming text, the merge is asked once more from the source with `librarian/merge_source`. | same LLM step | - | - | - |
@@ -84,7 +84,7 @@ The **retrieval** steps (`Researcher.ask` = `select` then `answer`):
 |---|---|---|---|---|---|
 | note finding | LLM `researcher/navigate`. It opens folders from a frontier, at most `OKF_MAX_STEPS` (12), and stops once it has `OKF_MAX_NOTES` (8) notes, or says it is done after selecting at least one (a "done" with nothing selected only closes that folder). | `Wiki.search` (BM25, and the embedder if there is one) finds 16 notes, with no model call. The tree is walked only when the search finds nothing (see Fallback). | none (code) | - | when the search finds no note (no embedder, and no word in common with any note), the LLM navigates the folders as the classic step does (`select` with `fallback: true`) |
 | note reordering | same `navigate` call, which also selects notes | `classifier/retrieval_note`: the search's first note stays first; one batched Noul for each of the other 15 (the note's title, summary and the 600-character passage of its body that best matches the question by BM25) reorders them. The first `k` are read. Off with `rerank`: the search's order. | Noul | `rerank`, `k` | the search's order, on error |
-| answer | LLM `researcher/answer`, citing `[path.md]`; a quotation the notes read do not have loses its quotation marks, in code (`quote_unquoted`) | same LLM step | - | - | - |
+| answer | LLM `researcher/answer`, citing `[path.md]`, from the notes read within `read_chars` (in code, `answer_room`: whole in their order while they fit, the rest in part, by their title, summary, opening and the passages nearest to the question); a quotation the notes read do not have loses its quotation marks, in code (`quote_unquoted`) | same LLM step | - | - | - |
 
 ## Thresholds
 
@@ -101,7 +101,9 @@ The **retrieval** steps (`Researcher.ask` = `select` then `answer`):
 | `beam` | `OKF_BEAM` | 2 | 2 | Ingestion: paths kept per uncertain routing step |
 | `k` | `OKF_K` | 8 | 5 | CROW retrieval: notes passed to the answer |
 | `rerank` | `OKF_RERANK` | true | true | CROW retrieval: the classifier reorders the search's notes after the first; `false` keeps the search's order, with no classifier call. For a small local classifier, on a wiki where the reordering does not help |
-| `max_notes` | `OKF_MAX_NOTES` | 8 | Classic retrieval: notes read per question (CROW reads `k`) |
+| `joint_match_relate` | `OKF_JOINT_MATCH_RELATE` | true | true | Ingestion: for a new note, `match` asks the See-also questions of `relate` in its own request (one classifier call less per new note, the same decisions); `false` asks them apart, two requests. With a local classifier it saves calls but not time |
+| `fallback_reply_tokens` | `OKF_FALLBACK_REPLY_TOKENS` | none | none | Routing fallback: the output cap, in tokens, of the writer's reply (none: the cap of a decision). For a small local writer, such as 400; a reply cut twice lets the classifier's best path decide on Ollama and stops the ingest with any other provider |
+| `max_notes` | `OKF_MAX_NOTES` | 8 | 8 | Classic retrieval: notes read per question (CROW reads `k`) |
 
 The batch window (`PLAN_BATCH`, 50), the split limit (`SPLIT_AT`, 12) and the plan's
 limits (`PLAN_*`: three levels, a 220-character opening per document) are constants
@@ -190,6 +192,9 @@ choice, confidence, fallback)`. You can read it from
 | `consolidate` | `modify` or `new` | Choice confidence | `tau_cons` |
 | `select` | `"the search found no note: the LLM navigates the folders"`, `fallback: true` (followed by the classic `navigate` decisions) | | |
 | `relate`, `retrieve_note` | the paths chosen (`retrieve_note`: every note after the first, reordered) | per-item probabilities in `scores` | `tau_link` |
+| `answer_room` | `"L of N notes left out, C read in part: R of S characters"`: the notes found did not all fit in what the answer's prompt holds (`read_chars` less the instructions and the question); none when they fit | | `read_chars` |
+| `answer_room`, as a fallback | `"prompt over the window by about N tokens: C characters less"` or `"no prompt fits the window of W tokens: no answer"`: the model's window is known (Ollama's `num_ctx`) and the bound of the prompt's tokens did not fit in it, so its notes were composed again in a smaller room (up to eight times), or, with the question and the template alone over the window, no model was called | | |
+| `answer_room`, as a fallback | `"the prompt took N tokens of the window of W: the model may have cut its start"`, fallback: the answer's prompt came to within 64 tokens of the window by the tokens the model reported (Ollama cuts a prompt over its window in silence; with a prompt cache the count may be lower, so it may stay quiet) | | |
 
 A `route` decision is the Choice among every folder's when its choice is a plain path, and the per-level
 routing's when it ends in `(Here)` or `(New subfolder)`. `plan` and `plan_more` are not per document: they
@@ -220,19 +225,29 @@ and check on held-out questions, and again when the classifier version changes o
   failure or a `ModelError` means the usual merge. If the guard passes, the note is not merged: its body goes to
   `.archive/` (hidden from the tree), the frontmatter gets `previous_version`, and the new body is the summary of the
   source, a "Changes from the previous version" section (each changed value with "previously ...") and a "From the
-  previous version" section with the sentences that still hold (CROW asks `revise/still_holds` for each). The
+  previous version" section with the sentences that still hold (CROW asks `revise/still_holds` for each). A new version of a
+  document the wiki already holds (the same origin key, read from the note's `sources`) does not wait for the match: the
+  note that cites the earlier copy is taken before the route, in whatever folder it is, and the check above is made on it; if it
+  refuses, `consolidate` decides on that note (merge, or the usual route and match). A note in a closed folder, or one whose
+  `fields` conflict with the fields the caller gave, is left to the usual way. The
   researcher, when a selected note has `previous_version` and the question asks about the past (`ask/historical`),
   reads the archived copy after the note, may cite it, and is told to answer with the earlier value
   (`HISTORY_HINT`, added to the question). Whenever the researcher passes two or more notes to the answer, one typed
   question (`ask/conflict`) reads the passage of each note closest to the question and asks whether the notes
   disagree; above 0.4 the question gets `CONFLICT_HINT` (after the history hint), asking the answer to report every
   value and say which note gives which and which source is more recent. `answer_conflicts = false`
-  (`OKF_ANSWER_CONFLICTS`) skips the question and the hint (0.3.0's answer input). In classic the `jev` checks are absent: code decides alone.
+  (`OKF_ANSWER_CONFLICTS`) skips the question and the hint (leaving the answer prompt unchanged). In classic the `jev` checks are absent: code decides alone.
+- **Update arcs (an extension).** When a document is filed, `match` also asks, in the same request, whether it amends, replaces or
+  withdraws the notes whose sources it names or that share rare values with it (`classifier/update`, a Noul and a Choice each, at
+  most 10 notes). Above 0.6 the code writes `changes` and `changed_by` in the frontmatter of both notes (`checked_on` on the
+  others whose sources it names, only once the wiki has an arc and when it names those of at most 3 notes). At answer time the researcher reads, in code, the notes of the
+  later documents after the notes they changed, inside the room of the notes, and a status line for each note with arcs; no LLM
+  call is added. See the library guide, "Update arcs".
 - **`relate` extends the preprint.** See-also links were outside the preprint;
   the paper describes them. The candidates also include up to 10 notes anywhere in the wiki
   that share rare values (codes, amounts, dates, names held by few notes) with the note, skipping notes that
   already have 12 See-also links; that is an extension of the paper. `relate_rare_values = false`
-  (`OKF_RELATE_RARE_VALUES`) leaves them out (0.3.0's `relate`).
+  (`OKF_RELATE_RARE_VALUES`) leaves them out (using only folder candidates).
 - **Routing audit and taxonomy health (extensions, never automatic).** `wiki.audit_routes(min_confidence=0.7, apply=False)`
   (`llmwiki2 audit`, `POST /audit`) asks every note of the tree the same Choice among every folder as `route`, on the same
   state (`route_state`), never the LLM and never the per-level routing, and lists the notes whose top folder is not their
@@ -263,7 +278,7 @@ and check on held-out questions, and again when the classifier version changes o
   See-also entries and the rewriting of links read the file again and apply to what is there. A document that must merge
   into a note changed in the meantime is not filed (no raw copy, no note): it is a `NoteChanged` result, counted as
   `conflicts` in the batch report and listed in the errors of a sync, and the next run files it. Rare values for `relate`
-  are an inverted index kept between documents. `log.md` is rewritten whole at each line (newest first), so it grows linearly per line.
+  are an inverted index kept between documents. `log.md` gets each line appended at the end (oldest first), a store keeps the last "Split" of each folder after reading the log once, so the log costs a line per change however long it is.
   The session follows the files' modification times, so do not put the bundle in a folder a client synchronizes
   (OneDrive, Dropbox, Google Drive) or on a network disk while a batch writes: those can change or round the times.
   The source can be there; the bundle should not (see "Keeping a wiki in step with a source" in the [library guide](../library/index.md)).
@@ -311,55 +326,6 @@ Known classifier weaknesses:
 - **Long, irrelevant state.** Extra text lowers accuracy. That is why decisions
   read the compact state instead of the whole source.
 
-## Measured against 0.3.0
+## Benchmarks
 
-Preliminary results of 2026-10-10 and 2026-10-11 (CROW 0.4.0 against CROW and classic 0.3.0, the same documents through OpenRouter,
-two to four writing models; `benchmarks/` holds the corpora and scripts):
-
-- **Filing.** On 150 short documents, with the same writing model on every flow, 26.5 documents out of place against
-  34.5 for CROW 0.3.0 and 41 for classic. Out of place is a document in the wrong part of the wiki, in a folder too
-  general when a better one existed, a new topic pushed into an unrelated folder, a folder holding a single stray
-  document, a document sharing a folder with documents of other subjects, or a wrong merge; every placement the labels
-  disputed was judged blind by two reviewers, who kept each one a reader would accept.
-- **Folders.** `strict_new_folders` alone, on three writing models: 17% to 32% fewer documents out of place, no folder
-  holding a single stray document (11.5 with CROW 0.3.0), fewer documents sharing a folder with unrelated ones (3.2
-  against 8.5) and fewer LLM fallbacks; a note on a new subject more often stays in the parent folder.
-- **Cost of filing.** About 1.15 times CROW 0.3.0 per document; classic costs about 1.6 times the new CROW.
-  `strict_new_folders` changes the cost by -5% to +5%.
-- **Revisions.** After a document is revised twice, answers give the current value 24 times out of 24 (18 with 0.3.0).
-- **Long documents.** Facts past the first 100k characters of a source reach the note 0.60 to 0.73 of the time
-  (0.3.0 does not read that far).
-- **Duplicates and contradictions.** 11 of 15 restatements in distant folders are linked (4 with 0.3.0); answers report
-  both values for 7 of 10 contradictions (3 with 0.3.0).
-- **Updates.** 0.88 to 0.92 of the updates are merged into the note they update (0.77 to 0.81 with 0.3.0).
-- **Cost as the wiki grows.** The same documents filed into a wiki of 150 notes instead of 23 cost about 1.2 times
-  as much each, with the same number of model calls, as in 0.3.0.
-
-## Measured with the flat routing
-
-The flow above (one Choice among every folder, a plan per batch window, a split after single
-documents) against the per-level routing it replaced, on four corpora: the repo's synthetic coffee
-corpus and three public ones, the [Enron email corpus](https://www.cs.cmu.edu/~enron/), the
-[GitLab handbook](https://gitlab.com/gitlab-com/content-sites/handbook) and the
-[PostHog handbook](https://github.com/PostHog/posthog.com), with two writing models (Enron with one), on an empty
-and on a full wiki, in batches and with single documents. The public corpora are not copied here.
-Costs are proportions of the per-level routing's.
-
-- **Cost per document.** 0.74 to 0.94 times.
-- **Agreement with the real folders.** Where the corpus has them (Enron, GitLab, PostHog), the adjusted
-  mutual information between the folder of each note and its real folder is 1.2 to 2.5 times as high.
-- **Retrieval.** On a par: the right note is among the 8 read for about 96% of the questions with both
-  (questions written blind from each document, 45 to 60 per corpus).
-- **Depth.** 14% to 53% of the notes sit below the first level, against 0% to 13%; in the real folder
-  trees of GitLab and PostHog 30% to 35% of the pages sit in a folder that has subfolders.
-- **Single documents.** Filed one by one, with no batch to plan, the flat routing alone leaves 0% of the
-  notes below the first level. The split brings that to 30% to 44%, with agreement and retrieval within
-  a few points of what they were without it.
-
-Limits: one run per configuration; retrieval is near its ceiling (93% to 100%), so it tells the flows
-apart little; agreement is measured only where real folders exist. With 500 to 1,000 folders, far
-more than one request holds, the BM25 cut still offers the right folder for 79% to 97% of the
-documents, measured with distractor folders of the same domain added to the final trees.
-
-The three arms side by side (classic, CROW 0.5.0, CROW 0.6.0) on the PostHog handbook, with the metrics explained and
-the command to run them again: [benchmarks/README.md](../../benchmarks/README.md#results-of-060-crow-against-crow-050-and-classic).
+For corpus definitions, evaluation scripts, and reproducible benchmark results comparing CROW and classic mode as well as MultiHop-RAG, see [benchmarks/README.md](../../benchmarks/README.md).

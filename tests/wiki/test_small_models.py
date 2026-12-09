@@ -236,7 +236,7 @@ def test_a_failing_route_fallback_of_an_ollama_writer_takes_the_classifiers_best
     wiki.store.create_folder(root, "alpha", "Alpha things.")
     wiki.store.create_folder(root, "beta", "Beta things.")
     llm.add("librarian/summarize", {"title": "Q3 revenue", "summary": "Revenue.", "tags": [], "body": "# Overview\n\nFacts."})
-    llm.add("librarian/route_fallback", {"action": "create"}, {"action": "create"})  # no folder, twice
+    llm.add("librarian/route_fallback", {"action": "create"}, {"action": "create"}, {"action": "create"})  # no folder, three times
     classifier.add_choice("route", "alpha", {"alpha": 0.2, "beta": 0.1, "New subfolder": 0.1}, 0.9)  # under tau_path
     for _ in range(3):
         classifier.add_choice("route", "Here", {"Here": 0.9, "New subfolder": 0.05, "None of these": 0.05}, 0.9)

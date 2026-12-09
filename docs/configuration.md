@@ -1,0 +1,45 @@
+# Configuration
+
+The settings page and `llmwiki2 setup` cover provider, key, model, mode and
+wiki folder. Everything else, and every setting in Docker (`.env`) or in the
+library, comes from the environment; it wins over the settings file. A commented starter file is
+[.env.example](https://github.com/crow-hq/llm-wiki-v2/blob/main/.env.example); the decision thresholds are in
+[docs/wiki/crow.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/crow.md#thresholds).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OKF_BUNDLE` | `~/llm-wiki` for the CLI (`/data/wiki` in Docker) | wiki folder |
+| `OKF_MODE` | `crow` | `crow` (a typed classifier decides, needs its key or a local server) or `classic` (the LLM decides) |
+| `OKF_LLM_PROVIDER` | `openrouter` | `openrouter`, `openai`, `gemini`, `ollama` or `custom` |
+| `OKF_LLM_MODEL` | the provider's default | e.g. `deepseek/deepseek-v4.1-flash` on OpenRouter |
+| `OKF_LLM_BASE_URL` | the provider's | any OpenAI-compatible API (required for `custom`) |
+| `OPENROUTER_API_KEY` · `OPENAI_API_KEY` · `GEMINI_API_KEY` | — | the provider's key (`OKF_LLM_API_KEY` wins); OpenRouter's also serves the classifier |
+| `OKF_CLASSIFIER_PROVIDER` | `openrouter` | where the CROW classifier runs, apart from the LLM: `openrouter`, `typesafe` (both Jev) or `custom` (any System One server, such as Laya on this computer; starts from the Laya thresholds preset) |
+| `TYPESAFE_API_KEY` | — | the classifier's key on `typesafe` (`OKF_CLASSIFIER_API_KEY` wins) |
+| `OKF_CLASSIFIER_MODEL` | `typesafe/jev-1.13` | CROW classifier, pinned |
+| `OKF_LLM_REASONING` | `false` | `true` lets the model think before it answers: several times slower and costlier; off is sent to OpenRouter (the least effort for models that must think), other providers keep their model's default |
+| `OKF_CLASSIFIER_TIMEOUT` | `8` | seconds per classifier call; a slow or failed call goes to the LLM (the paper ran 60) |
+| `OKF_CLASSIFIER_ATTEMPTS` | `1` | tries per classifier call before the LLM decides (the paper ran 3) |
+| `OKF_CLASSIFIER_BASE_URL` | the classifier provider's | System One endpoint (required for `custom`) |
+| `OKF_CONFIG` | `~/.config/llm-wiki/config.json` | the settings file |
+| `OKF_PROMPTS_DIR` | — | folder whose prompt files replace the packaged ones |
+| `OKF_UPLOAD_MB` | `25` | largest file or text the server accepts (413 above it) |
+| `OKF_MCP` | `false` | `true` serves the wiki as an MCP memory at `/mcp`, as **Memory** → **Start** does on the page |
+| `OKF_MCP_MODELS` | `wiki` | whose models do the memory's work: `wiki` (the ones above), `client` (the MCP client's, on its own plan) or `hybrid` (the client writes, this wiki's classifier decides) |
+| `OKF_CONCURRENCY` | `8` | documents read and summarized at once by `sync`, the web page, `Wiki.ingest_many` and the filer of `remember` (1 to 16); filing stays one at a time |
+| `OKF_LLM_SEED` | — | a seed sent with every LLM request; providers that support it answer the same prompt the same way |
+| `OKF_LLM_READ_CHARS` | by provider: `100000` on OpenRouter, OpenAI and Gemini; `16000` on Ollama (lowered when the model's `num_ctx` is smaller, about `11200` for 4096 tokens) and custom | characters one request to the LLM may hold, text and rules together (at least 8000). A source that does not fit is summarized in parts, and an incoming note that does not fit what is left of a merge call after the existing note is added to it as a section, with no model call |
+| `OKF_NOTE_LENGTH` | `proportional` | how long a note grows: `proportional` about a quarter of its source (at least `OKF_NOTE_CHARS`, at most 45000), `fixed` about `OKF_NOTE_CHARS` |
+| `OKF_NOTE_CHARS` | `10000`, and at most half of what one request holds | the note length for `fixed`, the least for `proportional` (at least 1000): asked of the model, not enforced; a body over 1.2 times that is logged |
+| `OKF_RELATE_RARE_VALUES` | `true` | CROW: `relate` also weighs notes anywhere that share rare values with the new one; `false` disables rare-value linking (accepts `1/0`, `true/false`, `yes/no`, `on/off`) |
+| `OKF_ANSWER_CONFLICTS` | `true` | CROW: the answer asks `ask/conflict` and hints to report every value when the notes read disagree; `false` disables conflict hints (same values as above) |
+| `OKF_ANSWER_SOURCES` | `true` | the answer also reads the passages of the wiki's sources that best match the question, after the notes, in no more characters than the notes alone; `false` gives the notes alone (same values as above) |
+| `OKF_SEARCH_PASSAGES` | `true` | each hit of a search also carries the passages of its note's sources that best match the query, word for word, with no model call; `false` gives the hits alone (same values as above) |
+| `OKF_STRICT_NEW_FOLDERS` | `true` | CROW: routing opens a new subfolder only when the classifier is sure of it, else the note stays in the folder it reached; `false` allows opening a subfolder whenever routing picks `New subfolder` (same values as above) |
+| `OKF_MAX_TOP_FOLDERS` | `10` | CROW: top-level folders a wiki may have (at least 1): the plan makes no more, and a note whose route would open one is filed in the likeliest existing one |
+| `OKF_PLAN` | `writer` | CROW: how a batch on an empty wiki lays out its folders: `writer` is the writer's plan; `groups` makes them in code with no model call, for a small local writer (about 1B parameters or less), which plans poorly. A capable writer plans better than the groups |
+| `OKF_LLM_PIN_PROVIDER` | — | OpenRouter only: comma-separated providers that may answer, in order, with no fallback (e.g. `DeepInfra,Novita`); a call fails when none is up. Ignored, with a warning, elsewhere |
+| `OKF_LLM_EXTRA_BODY` | — | JSON added to every LLM request, e.g. `'{"provider":{"order":["together"]}}'` to pin fast OpenRouter providers |
+
+Providers, the settings file and the classifier route: [docs/wiki/providers.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/providers.md).
+Prompts, one Markdown file each: [docs/wiki/prompts.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/prompts.md).

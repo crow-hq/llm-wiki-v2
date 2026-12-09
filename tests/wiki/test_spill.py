@@ -16,6 +16,7 @@ import pytest
 
 from llmw2 import Item, ModelError, Origin, Wiki
 from llmw2.agents.data import Source
+from llmw2.bundle.txn import UNDO_FILE
 from llmw2.models.usage import UsageTracker
 from llmw2.wiki import COUNT_CHARS, PLAN_OPENING, Planned, Read
 from tests.wiki.test_crow_plan import filed_all
@@ -41,7 +42,7 @@ def digest(wiki: Wiki) -> dict[str, str]:
     """Every file of the bundle by path, with the hash of its content, both less what each run makes its own."""
     out = {}
     for path in sorted(wiki.cfg.bundle.rglob("*")):
-        if path.is_file():
+        if path.is_file() and path.relative_to(wiki.cfg.bundle).as_posix() != UNDO_FILE:  # a segment (POSIX) has a salt of its own
             text = scrub(path.read_bytes().decode("utf-8", errors="replace"))
             out[scrub(path.relative_to(wiki.cfg.bundle).as_posix())] = hashlib.sha256(text.encode()).hexdigest()
     return out

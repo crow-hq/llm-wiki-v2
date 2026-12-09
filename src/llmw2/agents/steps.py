@@ -22,37 +22,47 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import contextvars
 import functools
 import hashlib
 import inspect
 import json
 import logging
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, TypeVar
 
 import yaml
 from pydantic import BaseModel
 
-from llmw2.agents import lexical, linking
+from llmw2.agents import arcs, lexical, linking
 from llmw2.agents import steps_classic as classic
 from llmw2.agents import steps_crow as crow
 from llmw2.agents.base import Decision
 from llmw2.agents.data import Candidate, NoteDraft, Route, Source
-from llmw2.agents.prompts import Prompts
+from llmw2.agents.prompts import ANSWER_REASON, UPDATE, Prompts
 from llmw2.agents.state import STATE_VERSION, source_state
+from llmw2.agents.tokens import token_bound
 from llmw2.bundle.tree import Folder, Note, slugify
-from llmw2.config import WikiConfig
-from llmw2.errors import StepError
-from llmw2.models.classifier import Classifier
+from llmw2.config import PROVIDERS, WikiConfig
+from llmw2.errors import PromptOverWindow, StepError
+from llmw2.models.classifier import ChoiceAnswer, Classifier
 from llmw2.models.llm import LLM, reply_tokens
 
 __all__ = ["CLASSIC", "CROW", "StepContext", "StepError", "Steps", "decision_hash"]
 
 T = TypeVar("T", bound=BaseModel)
+R = TypeVar("R")
 
 log = logging.getLogger(__name__)
 
+
+# The prompts of the answer (`researcher/answer`, and the ones it is written as): the ones kept within the model's window.
+ANSWER_PROMPTS = "researcher/answer"
+WINDOW_MARGIN = 64  # tokens kept for the chat template around the messages (`token_bound` counts the text alone)
 
 # The Length bullet of `shared/note_rules`, with its "- " and its newline: `{{length_rule}}` stands at the start of a line,
 # with no newline after it, so an empty value leaves no bullet and no blank line.
@@ -61,6 +71,21 @@ LENGTH_RULE = (
     "compactly (tables, lists, no repetition), then drop marginal details; never drop a fact that changed or one "
     "marked as previously.\n"
 )
+
+# The slots of the preparation running in this context (`holding`): None outside one, where `StepContext.parallel` asks in turn.
+_slots: contextvars.ContextVar[threading.Semaphore | None] = contextvars.ContextVar("llmw2_slots", default=None)
+
+
+@contextmanager
+def holding(slots: threading.Semaphore) -> Iterator[None]:
+    """The block prepares one document and holds one of `slots` (the wiki's `concurrency`) while it runs, waiting for one if
+    none is free; the steps it runs may borrow the free ones for calls of their own (`StepContext.parallel`)."""
+    with slots:
+        token = _slots.set(slots)
+        try:
+            yield
+        finally:
+            _slots.reset(token)
 
 
 @dataclass
@@ -82,18 +107,45 @@ class StepContext:
     fixed: bool = False  # a rebuild: the folders are the ones there are, so no step opens one or asks the LLM where to file
     home: str | None = None  # the folder (its rel) the document was routed to: `match` looks at its notes first (None while asking)
     search: Callable[[str, int], list[Note]] | None = None  # while asking: the best k notes for a query, as `Wiki.search` finds them
+    partial: bool = False  # while asking: a `search` ran while the index was being built, so a note it did not find may be there
+    # the classifier's answers to the flat routing Choice of the document being filed, by request (state, instructions, options):
+    # `cap_roots` and `keep_folders` take the one `route` got for the same request instead of asking it again
+    flat_answers: dict[tuple[str, str, tuple[tuple[str, str], ...]], ChoiceAnswer] = field(default_factory=dict, repr=False)
+    # the notes `relate` will be given if the document becomes a new note: CROW's `match` asks about them in its own request,
+    # and `relate` takes those answers for the same state and question (None: each step asks its own)
+    relate_ahead: crow.RelateAhead | None = field(default=None, repr=False)
+    # the notes the document may change (`agents.arcs`): CROW's `match` asks about them in its own request (None: no question)
+    update_ahead: arcs.UpdateAhead | None = field(default=None, repr=False)
+    # while asking, on a model whose window is known (Ollama's `num_ctx`): the window in tokens. The prompt of the answer that
+    # `token_bound` says does not fit in it is not sent: `PromptOverWindow`, and the researcher makes it shorter. None: no guard
+    window: int | None = None
+    # while asking: called by CROW's `select` (`steps_crow._found`) with the notes the search found and how many it reads
+    # (`crow.k`), before they are reordered, so that the researcher may start the classifier's conflict question then, beside the reordering
+    # (`Researcher._conflict_ahead`); None: no call
+    found_hook: Callable[[list[Note], int], None] | None = field(default=None, repr=False)
 
     def ask_json(
-        self, prompt: str, schema: type[T], *, reply_chars: int | None = None, language_of: str | None = None, **values: object
+        self,
+        prompt: str,
+        schema: type[T],
+        *,
+        reply_chars: int | None = None,
+        max_tokens: int | None = None,
+        language_of: str | None = None,
+        **values: object,
     ) -> T:
         """Render `prompt` with `values` and ask for a JSON reply.
 
         `reply_chars` is about how long the reply should be (default: a note, `effective_note_chars`); it sets the
-        output cap, and a reply cut by it is asked once more, shorter. `language_of`: the text whose language the note
-        is written in (see `_language_line`). Neither is a prompt value: a prompt cannot have a variable of that name.
+        output cap, and a reply cut by it is asked once more, shorter. `max_tokens`: the output cap itself, in tokens,
+        in place of the one `reply_chars` gives and free of its floor; give one of the two, not both. `language_of`: the
+        text whose language the note is written in (see `_language_line`). These three are not prompt values: a prompt
+        cannot have a variable with one of their names.
         """
+        if reply_chars is not None and max_tokens is not None:
+            raise ValueError("ask_json takes reply_chars or max_tokens, not both")
         system = self.prompts.render(self.system_prompt)
-        cap = reply_tokens(self.cfg.effective_note_chars if reply_chars is None else reply_chars)
+        cap = max_tokens if max_tokens is not None else reply_tokens(self.cfg.effective_note_chars if reply_chars is None else reply_chars)
         user = self.prompts.render(prompt, **self._values(values)) + self._language_line(prompt, language_of)
         return self.llm.json(system, user, schema, op=prompt, max_tokens=cap)
 
@@ -129,12 +181,90 @@ class StepContext:
         `seed`: replaces the configured seed for this request, so that a repeat of the request differs.
         """
         system = self.prompts.render(system_prompt or self.system_prompt)
+        answering = prompt.startswith(ANSWER_PROMPTS)
         cap = reply_tokens(self.cfg.effective_note_chars if reply_chars is None else reply_chars)
         user = self.prompts.render(prompt, **self._values(values)) + self._language_line(prompt, language_of)
+        if answering and self.window is not None:
+            tokens = token_bound(system) + token_bound(user)
+            need = tokens + WINDOW_MARGIN
+            if need > self.window:
+                raise PromptOverWindow(need - self.window, need=need, window=self.window, chars=len(system) + len(user), tokens=tokens)
         extra: dict[str, Any] = {} if cut is None else {"cut": cut}
         if seed is not None:
             extra["seed"] = seed
         return self.llm.complete(system, user, op=prompt, max_tokens=cap, keep_cut=keep_cut, **extra)
+
+    def parallel(self, ask: Callable[[int], R], n: int) -> list[R]:
+        """`[ask(0), ..., ask(n - 1)]`, for calls that do not depend on each other (the parts of a long source).
+
+        Inside a preparation (`holding`) the calls beside the one this thread makes each take a free slot of it, without waiting
+        for one, and give it back when no call is left: the model calls in flight of all the documents being prepared stay within
+        the wiki's `concurrency`. With no slot free, outside a preparation, or unless the writer is a hosted API at its own address
+        (`Provider.parallel`, and `base_url` the provider's: a server behind its name may run one call at a time), the calls run
+        here in turn, as one loop would. The writer is the one the configuration names (`cfg.llm`), not an `LLM` passed with
+        `Wiki(llm=...)`.
+        A call that fails stops the ones not started; the error of the first one (by index) that failed is raised once the
+        calls already started end, the one a loop would have raised.
+        """
+        slots = _slots.get()
+        preset = PROVIDERS[self.cfg.llm.provider]
+        hosted = preset.parallel and self.cfg.llm.base_url == preset.base_url  # as `on_openrouter` in config: its own address
+        if slots is None or n < 2 or not hosted:
+            return [ask(k) for k in range(n)]
+        results: list[Any] = [None] * n
+        errors: dict[int, BaseException] = {}
+        lock = threading.Lock()
+        state = {"taken": 0, "idle": 0}  # calls started; threads with a borrowed slot not in a call (just started, or between two)
+
+        def take(helper: bool = False) -> int | None:
+            with lock:
+                if helper:
+                    state["idle"] -= 1
+                if errors or state["taken"] == n:
+                    return None
+                state["taken"] += 1
+                return state["taken"] - 1
+
+        def helper() -> None:
+            try:
+                while (k := take(helper=True)) is not None:
+                    try:
+                        results[k] = ask(k)
+                    except BaseException as e:  # raised below, the first by index
+                        with lock:
+                            errors[k] = e
+                    with lock:
+                        state["idle"] += 1
+            finally:
+                slots.release()
+
+        def wanted() -> bool:  # calls not started beyond the one this thread takes next, with no idle thread for them
+            with lock:
+                return not errors and n - state["taken"] - 1 > state["idle"]
+
+        with ThreadPoolExecutor(n - 1, thread_name_prefix="llmw2-part") as pool:
+            while True:
+                while wanted() and slots.acquire(blocking=False):
+                    with lock:
+                        state["idle"] += 1
+                    try:
+                        pool.submit(contextvars.copy_context().run, helper)  # usage spans and spending caps follow
+                    except BaseException:  # no thread for it: the slot goes back
+                        with lock:
+                            state["idle"] -= 1
+                        slots.release()
+                        raise
+                k = take()
+                if k is None:
+                    break
+                try:
+                    results[k] = ask(k)
+                except BaseException as e:  # raised below, the first by index
+                    with lock:
+                        errors[k] = e
+        if errors:
+            raise errors[min(errors)]
+        return results
 
     def _values(self, values: dict[str, object]) -> dict[str, object]:
         """The values of a prompt, with the note length and the length rule that `shared/note_rules` asks for."""
@@ -244,9 +374,11 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
     model (CROW only), temperature, seed, pinned providers, the CROW thresholds, `max_depth`, `max_links`, `mode`,
     `summarize`, the size of the state routing reads (`state_chars`, `STATE_VERSION`), how much one
     call reads and how long a note may be (`effective_read_chars`, `effective_note_chars`, and `note_length` unless fixed),
-    `SUMMARY_VERSION`, and `relate_rare_values`, `answer_conflicts` and `strict_new_folders` when switched off, `link_scope` and
-    `overflow_folder` when set. Keys, addresses, timeouts,
-    attempts, other sizes, concurrency and logs do not change the decisions: not in it.
+    `SUMMARY_VERSION`, and `relate_rare_values`, `answer_conflicts`, `strict_new_folders` and `answer_sources` when switched off,
+    the template `answer_reasoning` reads when on, in CROW the questions about update arcs with their threshold (`agents.arcs`),
+    `link_scope` and `overflow_folder` when set. Keys, addresses, timeouts,
+    `crow.joint_match_relate`, output caps (`crow.fallback_reply_tokens`), attempts, other sizes, concurrency and logs do not change the
+    decisions: not in it.
     """
     decisive = {
         "steps": steps.hash,
@@ -256,7 +388,8 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
         "temperature": cfg.llm.temperature,
         "seed": cfg.llm.seed,
         "pin_provider": cfg.llm.pin_provider,
-        "crow": cfg.crow.model_dump(),
+        # how many requests ask the questions decides nothing; an output cap neither, as for every call (see `models.llm`)
+        "crow": cfg.crow.model_dump(exclude={"joint_match_relate", "fallback_reply_tokens"}),
         "fallback_menu_chars": crow.FALLBACK_MENU_CHARS,  # the menu limit is a constant outside the hashed step functions
         "match_top": crow.MATCH_TOP,  # so are the caps on the candidates of match and relate
         "relate_top": crow.RELATE_TOP,
@@ -279,6 +412,12 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
         decisive["answer_conflicts"] = False
     if not cfg.strict_new_folders:
         decisive["strict_new_folders"] = False
+    if not cfg.answer_sources:
+        decisive["answer_sources"] = False
+    if cfg.answer_reasoning:
+        decisive["answer_reasoning"] = prompts.load(ANSWER_REASON)
+    if cfg.mode == "crow":  # the update arcs CROW's match asks about: the questions, the threshold and the start of the document read
+        decisive["updates"] = {"prompt": prompts.load(UPDATE), "tau": arcs.TAU, "source_chars": arcs.SOURCE_CHARS}
     if cfg.link_scope != "wiki":
         decisive["link_scope"] = cfg.link_scope
     if cfg.overflow_folder:
@@ -377,10 +516,12 @@ def check_relate(out: object, note: Note, others: list[Note]) -> list[Note]:
     return out
 
 
-def check_select(out: object, root: Folder) -> list[Note]:
+def check_select(out: object, root: Folder | None, pending: Sequence[Note] = ()) -> list[Note]:
+    """What a `select` step returned: notes of the wiki, or of `pending` (entries not filed yet, which the search may give, and the
+    notes of the wiki read from their files). `root` None: the tree was not loaded, so only notes of `pending` can be returned."""
     if not isinstance(out, list):
         raise StepError("select", f"must return a list of notes, not {type(out).__name__}")
-    known = {id(n) for n in root.all_notes()}
+    known = ({id(n) for n in root.all_notes()} if root is not None else set()) | {id(n) for n in pending}
     if any(id(n) not in known for n in out):
         raise StepError("select", "must return only notes of the wiki")
     return out

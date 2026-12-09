@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ import pytest
 from llmw2 import Wiki, WikiConfig, cli
 from llmw2.errors import ModelError
 from tests.wiki.fakes import FakeClassifier, FakeLLM
+from tests.wiki.problems import errors
 from tests.wiki.test_files import make_pdf
 
 NOTE = "finance/revenue-recognition.md"  # the root holds no notes: the first one opens a folder
@@ -187,6 +189,19 @@ def test_check_exits_1_after_corrupting_a_note(
     out, err = capsys.readouterr()
     assert out == f"{NOTE}: Missing required frontmatter keys: type\n"
     assert err == "1 problem(s)\n"
+
+
+def test_check_exits_0_when_it_only_has_warnings(
+    made: list[dict[str, Any]], bundle: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ingest_one(bundle, llm)
+    log = bundle / "log.md"
+    log.write_text(log.read_text(encoding="utf-8") + "\n## 2001-01-01\n\n* **Created**: a clock that went back\n", encoding="utf-8")
+
+    assert run(bundle, "check") == 0
+
+    out, err = capsys.readouterr()
+    assert out.startswith("warning: log.md: log days are out of order") and err == "0 problem(s), 1 warning(s)\n"
 
 
 def test_make_wiki_failure_exits_2_with_the_message(
@@ -393,8 +408,8 @@ def test_the_packaged_demo_is_a_valid_wiki() -> None:
 
     with resources.as_file(resources.files("llmw2") / "demo") as demo:
         root = WikiStore(demo, actor="test").load()
-        assert check(demo) == []
-    assert len(root.all_notes()) > 20 and len(root.subfolders) >= 5
+        assert errors(check(demo)) == []
+    assert len(root.all_notes()) > 20 and len(root.subfolders) >= 4
 
 
 def test_demo_copies_the_example_once_and_opens_it(
@@ -409,7 +424,7 @@ def test_demo_copies_the_example_once_and_opens_it(
     assert cli.main(["demo", "--port", "8123"]) == 0
 
     assert (seen["bundle"], seen["open_browser"], seen["port"]) == (demo, True, 8123)
-    assert (demo / "products" / "aurora-espresso-blend.md").is_file()
+    assert (demo / "products" / "wq-300-monitoring-station-product-sheet.md").is_file()
     assert "copied to ~/llm-wiki-demo" in capsys.readouterr().out
 
     (demo / "mine.md").write_text("kept", encoding="utf-8")
@@ -565,8 +580,461 @@ def test_mcp_serves_the_memory_over_stdio_with_the_files_of_this_computer(
             self.server.run = lambda transport: served.append((wiki().cfg.mcp, transport))  # type: ignore[method-assign]
             served.append((local_files, "made"))
 
+        def close(self, timeout: float = memory.CLOSE_DRAIN) -> None:
+            served.append((timeout == memory.CLOSE_DRAIN, "closed"))
+
     monkeypatch.setattr(memory, "Memory", Spy)
 
     assert run(bundle, "mcp") == 0
 
-    assert served == [(True, "made"), (True, "stdio")]  # on, whatever the settings say
+    assert served == [(True, "made"), (True, "stdio"), (True, "closed")]  # on, whatever the settings say; closed with its short drain
+
+
+def test_index_builds_the_search_index_and_exits_0_once_it_is_whole(
+    made: list[dict[str, Any]], bundle: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2.searchindex import INDEX_FILE, build_state
+
+    ingest_one(bundle, llm)
+    for suffix in ("", "-wal", "-shm"):  # a fresh copy: no index file
+        Path(f"{bundle / INDEX_FILE}{suffix}").unlink(missing_ok=True)
+    calls = len(llm.calls)
+    capsys.readouterr()
+
+    assert run(bundle, "index") == 0
+
+    assert capsys.readouterr().out == "search index complete\n"
+    assert build_state(bundle / INDEX_FILE) is None and (bundle / INDEX_FILE).is_file()
+    assert len(llm.calls) == calls
+    assert run(bundle, "search", "revenue booked") == 0
+    assert capsys.readouterr().out.startswith(f"1. {NOTE} — Revenue recognition")
+
+
+def test_index_exits_1_and_says_so_when_the_notes_vectors_cannot_be_made(
+    monkeypatch: pytest.MonkeyPatch, bundle: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2.passageindex import PASSAGES_FILE
+    from llmw2.searchindex import INDEX_FILE, build_state
+
+    def down(texts: list[str]) -> list[list[float]]:
+        raise ModelError("embedder unreachable")
+
+    monkeypatch.setattr(cli, "make_wiki", lambda **kw: Wiki(WikiConfig(bundle=kw["bundle"], mode="classic"), llm=llm, embedder=down))
+    ingest_one(bundle, llm)
+    capsys.readouterr()
+
+    assert run(bundle, "index") == 1
+
+    out = capsys.readouterr()
+    assert out.out == "search index complete\n"
+    assert "the notes' vectors were not made" in out.err and "embedder unreachable" in out.err
+    assert build_state(bundle / INDEX_FILE) is None and (bundle / PASSAGES_FILE).is_file()
+
+
+def test_index_exits_2_when_the_index_cannot_be_written(
+    made: list[dict[str, Any]], bundle: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import shutil
+
+    from llmw2.searchindex import INDEX_FILE
+
+    ingest_one(bundle, llm)
+    cache = (bundle / INDEX_FILE).parent
+    shutil.rmtree(cache, ignore_errors=True)
+    cache.write_text("not a folder", encoding="utf-8")  # the index can be kept in memory only
+    capsys.readouterr()
+
+    assert run(bundle, "index") == 2
+
+    out = capsys.readouterr()
+    assert "complete" not in out.out and "kept in memory only" in out.err
+
+
+# -- the rest of the command line: the .env file, --where, the questions of setup and of the connection to the CLIs ----------------
+
+
+def test_a_dotenv_file_sets_what_the_environment_does_not_hold_and_never_overrides_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = tmp_path / ".env"
+    env.write_text('# a comment\nOKF_FROM_FILE="quoted value"\nOKF_KEPT=from-file\nnot a setting\n=nokey\n', encoding="utf-8")
+    fake = {"OKF_KEPT": "from-shell"}
+    monkeypatch.setattr(os, "environ", fake)
+
+    cli.load_dotenv(env)
+
+    assert fake == {"OKF_KEPT": "from-shell", "OKF_FROM_FILE": "quoted value"}
+
+
+def test_a_dotenv_file_that_is_not_there_changes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake: dict[str, str] = {}
+    monkeypatch.setattr(os, "environ", fake)
+
+    cli.load_dotenv(tmp_path / "no.env")
+
+    assert fake == {}
+
+
+def test_a_real_command_line_reads_the_dotenv_of_the_folder_it_runs_in(
+    made: list[dict[str, Any]], bundle: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text("OKF_DOTENV_PROBE=1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    fake: dict[str, str] = {}
+    monkeypatch.setattr(os, "environ", fake)
+    monkeypatch.setattr(sys, "argv", ["llmwiki2", "--bundle", str(bundle), "init"])
+
+    assert cli.main() == 0
+
+    assert fake["OKF_DOTENV_PROBE"] == "1"
+
+
+@pytest.mark.parametrize("command", ["ask", "search"])
+def test_a_where_that_is_not_key_value_is_refused_before_anything_is_asked(
+    made: list[dict[str, Any]], bundle: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str], command: str
+) -> None:
+    assert run(bundle, command, "revenue", "--where", "oops") == 2
+
+    assert "--where wants KEY=VALUE, not 'oops'" in capsys.readouterr().err
+    assert llm.calls == []
+
+
+def test_search_prints_the_hits_as_json_when_asked(
+    made: list[dict[str, Any]], bundle: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ingest_one(bundle, llm)
+    capsys.readouterr()
+
+    assert run(bundle, "search", "revenue booked", "--json") == 0
+
+    hits = json.loads(capsys.readouterr().out)
+    assert [h["path"] for h in hits] == [NOTE] and hits[0]["title"] == "Revenue recognition"
+
+
+def test_setup_asks_again_when_the_answer_is_not_one_of_the_numbers(
+    monkeypatch: pytest.MonkeyPatch, home: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str]
+) -> None:
+    llm.add("settings/probe", "OK")
+    monkeypatch.setattr(cli, "build_wiki", lambda cfg: Wiki(cfg, llm=llm))
+    answers(monkeypatch, "7", "", "ollama", "")
+
+    assert cli.main(["setup"]) == 0
+
+    assert "Type a number from 1 to 2." in capsys.readouterr().out
+    assert saved_settings(home)["llm"]["provider"] == "ollama"
+
+
+def test_setup_with_a_provider_for_everything_tests_the_model_and_turns_the_memory_on(
+    monkeypatch: pytest.MonkeyPatch, home: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str]
+) -> None:
+    llm.add("settings/probe", "OK")
+    monkeypatch.setattr(cli, "build_wiki", lambda cfg: Wiki(cfg, llm=llm))
+    clis(monkeypatch)
+    answers(monkeypatch, "2", "3", "", "", keys=("or-key-0123456789",))
+
+    assert cli.main(["setup"]) == 0
+
+    saved = saved_settings(home)
+    assert saved["mcp"] == "true" and saved["llm"]["api_key"] == "or-key-0123456789" and "mcp_models" not in saved
+    assert "Saved: the memory is on." in capsys.readouterr().out
+
+
+def test_setup_with_a_provider_for_everything_that_fails_its_test_and_is_not_saved_exits_1(
+    monkeypatch: pytest.MonkeyPatch, home: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str]
+) -> None:
+    unreachable(llm, monkeypatch)
+    monkeypatch.setattr(cli, "build_wiki", lambda cfg: Wiki(cfg, llm=llm))
+    clis(monkeypatch)
+    answers(monkeypatch, "2", "3", "ollama", "", "n")
+
+    assert cli.main(["setup"]) == 1
+
+    assert not (home / ".config" / "llm-wiki" / "config.json").exists()
+    assert "Saved: the memory is on." not in capsys.readouterr().out
+
+
+def hybrid_classifier(monkeypatch: pytest.MonkeyPatch, classifier: FakeClassifier, *, fail: bool = False) -> list[WikiConfig]:
+    """Put the classifier of setup's test on a fake; returns the configurations it was built from."""
+    built: list[WikiConfig] = []
+    monkeypatch.setattr(cli, "build_classifier", lambda cfg: built.append(cfg) or classifier)
+
+    def probe(_: Any) -> float:
+        if fail:
+            raise ModelError("classifier 401")
+        return 0.9
+
+    monkeypatch.setattr(cli, "probe_classifier", probe)
+    return built
+
+
+def test_setup_hybrid_with_a_classifier_on_this_computer_asks_its_url_and_its_model(
+    monkeypatch: pytest.MonkeyPatch, home: Path, classifier: FakeClassifier, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    built = hybrid_classifier(monkeypatch, classifier)
+    asked = answers(monkeypatch, "2", "2", "3", "http://127.0.0.1:8001/v1", "my-small-model")
+
+    assert cli.main(["setup"]) == 0
+
+    assert asked[3].startswith("Its URL, under which it serves /systemone")
+    assert saved_settings(home)["classifier"] == {
+        "provider": "custom", "base_url": "http://127.0.0.1:8001/v1", "model": "my-small-model"
+    }
+    assert (built[0].classifier.base_url, built[0].classifier.model) == ("http://127.0.0.1:8001/v1", "my-small-model")
+    testing = "Testing my-small-model at http://127.0.0.1:8001/v1 (a model on this computer may take a minute to load)"
+    assert testing in capsys.readouterr().out
+
+
+def test_setup_hybrid_keeps_the_default_url_and_model_of_a_classifier_on_this_computer(
+    monkeypatch: pytest.MonkeyPatch, home: Path, classifier: FakeClassifier
+) -> None:
+    clis(monkeypatch)
+    hybrid_classifier(monkeypatch, classifier)
+    answers(monkeypatch, "2", "2", "3", "", "")
+
+    assert cli.main(["setup"]) == 0
+
+    kept = saved_settings(home)["classifier"]
+    assert kept["provider"] == "custom" and kept["base_url"] == "http://localhost:11434/v1" and kept["model"]
+
+
+@pytest.mark.parametrize(("save", "code"), [("n", 1), ("y", 0)])
+def test_setup_hybrid_asks_whether_to_save_a_classifier_that_failed_its_test(
+    monkeypatch: pytest.MonkeyPatch, home: Path, classifier: FakeClassifier, capsys: pytest.CaptureFixture[str], save: str, code: int
+) -> None:
+    clis(monkeypatch)
+    hybrid_classifier(monkeypatch, classifier, fail=True)
+    answers(monkeypatch, "2", "2", "1", save, keys=("or-key-0123456789",))
+
+    assert cli.main(["setup"]) == code
+
+    assert "failed: classifier 401" in capsys.readouterr().out
+    assert (home / ".config" / "llm-wiki" / "config.json").exists() == (code == 0)
+
+
+def test_setup_hybrid_does_not_ask_what_the_environment_already_sets(
+    monkeypatch: pytest.MonkeyPatch, home: Path, classifier: FakeClassifier, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    hybrid_classifier(monkeypatch, classifier)
+    monkeypatch.setenv("OKF_CLASSIFIER_PROVIDER", "openrouter")
+    monkeypatch.setenv("OKF_CLASSIFIER_API_KEY", "env-key-0123456789")
+    asked = answers(monkeypatch, "2", "2")
+
+    assert cli.main(["setup"]) == 0
+
+    assert len(asked) == 2  # only the two questions about the use and the models
+    assert "Classifier: openrouter (set by the environment or a flag)" in capsys.readouterr().out
+
+
+def test_pick_connects_the_only_configuration_on_a_yes_and_none_on_a_no(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    folders = [home / ".claude"]
+
+    answers(monkeypatch, "", "y")
+    assert cli.pick("Claude Code", folders) == folders and cli.pick("Claude Code", folders) == folders
+    answers(monkeypatch, "n")
+    assert cli.pick("Claude Code", folders) == []
+
+
+def test_pick_among_several_takes_all_on_enter_none_on_zero_and_asks_again_on_a_wrong_number(
+    monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folders = [home / ".claude", home / ".claude-work", home / ".claude-old"]
+
+    answers(monkeypatch, "")
+    assert cli.pick("Claude Code", folders) == folders
+    answers(monkeypatch, "0")
+    assert cli.pick("Claude Code", folders) == []
+    answers(monkeypatch, "4", "one", "3, 1, 3")
+    assert cli.pick("Claude Code", folders) == [folders[2], folders[0]]  # in the order given, each once
+
+    assert capsys.readouterr().out.count("Type numbers from 1 to 3, such as 1,2.") == 2
+
+
+def test_the_configuration_folder_a_variable_names_is_offered_with_the_ones_in_the_home(
+    monkeypatch: pytest.MonkeyPatch, home: Path, tmp_path: Path
+) -> None:
+    (home / ".claude-work").mkdir()
+    (home / ".claude-work" / "settings.json").write_text("{}", encoding="utf-8")
+    (home / ".claude-empty").mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(elsewhere))
+    markers = (".credentials.json", "settings.json")
+
+    found = cli.profiles("CLAUDE_CONFIG_DIR", ".claude", markers)
+
+    assert found == [home / ".claude", home / ".claude-work", elsewhere]  # the default one first, an empty one not at all
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude-work"))
+    assert cli.profiles("CLAUDE_CONFIG_DIR", ".claude", markers) == [home / ".claude", home / ".claude-work"]  # not twice
+
+
+def test_setup_says_when_a_cli_did_not_take_the_memory_and_goes_on_with_the_others(
+    monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import subprocess
+
+    ran: list[list[str]] = []
+
+    def run_command(cmd: list[str], env: dict[str, str]) -> Any:
+        ran.append(cmd)
+        failed = cmd[2] == "add" and cmd[0].endswith("claude")
+        return subprocess.CompletedProcess(cmd, 1 if failed else 0, "", "claude: cannot write its settings" if failed else "")
+
+    monkeypatch.setattr(cli, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(cli, "run_command", run_command)
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    (home / ".claude").mkdir()
+    (home / ".codex").mkdir()
+    answers(monkeypatch, "2", "1", "", "", "")
+
+    assert cli.main(["setup"]) == 0
+
+    out = capsys.readouterr().out
+    assert "Claude Code (~/.claude) did not take it: claude: cannot write its settings" in out
+    assert "Codex (~/.codex): connected" in out
+    assert not (home / ".claude" / "CLAUDE.md").exists() and (home / ".codex" / "AGENTS.md").is_file()
+
+
+def test_setup_leaves_the_instructions_of_a_cli_alone_when_the_user_says_no(
+    monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch, "claude")
+    (home / ".claude").mkdir()
+    answers(monkeypatch, "2", "1", "", "n")
+
+    assert cli.main(["setup"]) == 0
+
+    assert not (home / ".claude" / "CLAUDE.md").exists() and "Written in" not in capsys.readouterr().out
+
+
+def test_the_memory_over_stdio_says_what_to_install_when_the_mcp_extra_is_not_there(
+    made: list[dict[str, Any]], bundle: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setitem(sys.modules, "llmw2.memory", None)  # an import of it fails, as without the extra
+
+    assert run(bundle, "mcp") == 2
+
+    assert "the memory needs the mcp extra: pip install 'llmwiki2[mcp]'" in capsys.readouterr().err
+
+
+def test_the_memory_over_stdio_says_when_the_wiki_folder_cannot_be_made(
+    made: list[dict[str, Any]], bundle: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("mcp")
+
+    def refuse(self: Wiki) -> None:
+        raise OSError("read-only file system")
+
+    monkeypatch.setattr(Wiki, "init", refuse)
+
+    assert run(bundle, "mcp") == 2
+
+    assert f"cannot make the wiki at {bundle}: read-only file system" in capsys.readouterr().err
+
+
+def test_a_report_with_errors_exits_1_and_says_each_on_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    from llmw2.sources import SyncReport
+
+    report = SyncReport(created=2, errors=[("source:acct:7", "model said no")])
+
+    assert cli._report(report, False, "sync stopped") == 1
+
+    out = capsys.readouterr()
+    assert out.out.startswith("created 2, merged 0") and "error: source:acct:7: model said no" in out.err
+
+
+def test_a_report_that_stopped_exits_2_and_says_why_and_a_json_one_is_the_whole_report(capsys: pytest.CaptureFixture[str]) -> None:
+    from llmw2.sources import SyncReport
+
+    report = SyncReport(stopped="the model went away")
+
+    assert cli._report(report, True, "sync stopped, run it again to go on") == 2
+
+    out = capsys.readouterr()
+    assert json.loads(out.out)["stopped"] == "the model went away"
+    assert "sync stopped, run it again to go on: the model went away" in out.err
+
+
+def purged(monkeypatch: pytest.MonkeyPatch, done: Any) -> None:
+    monkeypatch.setattr(Wiki, "purge", lambda self, key, dry_run=False: done)
+
+
+def test_purge_prints_the_report_as_json_when_asked(
+    made: list[dict[str, Any]], bundle: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2.wiki import Purged
+
+    purged(monkeypatch, Purged(notes=["a.md"], sources=["/raw/a.md"], log_lines=1))
+
+    assert run(bundle, "purge", "src:acct:1", "--yes", "--json") == 0
+
+    assert json.loads(capsys.readouterr().out)["notes"] == ["a.md"]
+
+
+def test_purge_exits_1_and_names_each_document_it_could_not_file_again(
+    made: list[dict[str, Any]], bundle: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2.wiki import Purged
+
+    purged(monkeypatch, Purged(notes=["a.md"], errors=[("src:acct:2", "unreadable")]))
+
+    assert run(bundle, "purge", "src:acct:1", "--yes") == 1
+
+    out = capsys.readouterr()
+    assert "deleted note: a.md" in out.out and "error: src:acct:2: unreadable" in out.err
+
+
+def test_purge_exits_2_when_filing_the_others_again_stopped(
+    made: list[dict[str, Any]], bundle: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2.wiki import Purged
+
+    purged(monkeypatch, Purged(stopped="the model failed", errors=[("src:acct:2", "unreadable")]))
+
+    assert run(bundle, "purge", "src:acct:1", "--yes") == 2
+
+    assert "purge stopped, the documents not filed again keep their raw copies: the model failed" in capsys.readouterr().err
+
+
+def test_purge_exits_3_while_some_of_the_text_is_still_in_a_file_that_a_later_look_empties(
+    made: list[dict[str, Any]], bundle: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2.wiki import Purged
+
+    purged(monkeypatch, Purged(notes=["a.md"], pending=["index", "undo"]))
+
+    assert run(bundle, "purge", "src:acct:1", "--yes") == 3
+
+    assert "purge not complete yet, some of the text is still in: index, undo" in capsys.readouterr().err
+
+
+def test_a_purge_of_a_key_no_raw_copy_has_exits_1(made: list[dict[str, Any]], bundle: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert run(bundle, "purge", "src:acct:none") == 1
+
+    assert "has the origin key src:acct:none" in capsys.readouterr().err
+
+
+def test_health_of_a_wiki_that_filed_nothing_says_so(made: list[dict[str, Any]], bundle: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert run(bundle, "health") == 0
+
+    assert capsys.readouterr().out == "0 flagged of 0 row(s)\n"
+
+
+def test_sync_estimate_with_no_history_advises_a_cap_and_with_one_gives_a_cost(
+    made: list[dict[str, Any]], bundle: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.txt").write_text("Revenue is booked on delivery.", encoding="utf-8")
+
+    assert run(bundle, "sync", str(folder), "--estimate") == 0
+    assert "1 document(s) to file; no cost estimate yet (no history): use --max-cost to cap the first sync" in capsys.readouterr().out
+
+    history = bundle / ".llmw2" / "sync" / "history.jsonl"
+    history.parent.mkdir(parents=True, exist_ok=True)
+    history.write_text('{"documents": 4, "cost_usd": 0.08}\n', encoding="utf-8")
+
+    assert run(bundle, "sync", str(folder), "--estimate") == 0
+    assert "1 document(s) to file, about $0.02 (1 past sync(s): 4 documents" in capsys.readouterr().out

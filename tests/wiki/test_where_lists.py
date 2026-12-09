@@ -29,7 +29,7 @@ def answer(ctx: StepContext, question: str, notes: list[Note]) -> str:
 
 def build(bundle: Path) -> Wiki:
     wiki = Wiki(
-        WikiConfig(bundle=bundle, mode="classic"),
+        WikiConfig(bundle=bundle, mode="classic"),  # with the passages of the sources (the default), as `answer` lists the notes
         llm=FakeLLM(UsageTracker()),
         steps=replace(STEPS, select=select, answer=answer),
     )
@@ -79,3 +79,12 @@ def test_search_and_ask_apply_it(bundle: Path) -> None:
 
     assert [h.path for h in hits] == ["red/alpha.md"]
     assert sorted(ans.text.replace("[", "").replace("]", "").split()[1:]) == ["red/alpha.md", "red/beta.md"]
+
+
+def test_the_passages_of_the_sources_never_leave_out_a_note_read_whole(bundle: Path) -> None:
+    # short notes that the passages of their sources repeat in other words: each is still read, whole or in part
+    wiki = build(bundle)
+
+    ans = wiki.ask("What is the pricing?")
+
+    assert sorted(ans.text.replace("[", "").replace("]", "").split()[1:]) == ["red/alpha.md", "red/beta.md", "red/gamma.md"]

@@ -5,6 +5,11 @@
 
 from __future__ import annotations
 
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
+
 import json
 import math
 from pathlib import Path
@@ -430,15 +435,15 @@ def test_json_sequence_1_cut_then_invalid_then_valid_keeps_the_shorter_note_and_
     assert [m["role"] for m in sent(requests[2])["messages"]] == ["system", "user"]
 
 
-@pytest.mark.parametrize("last", [BAD, CUT], ids=["invalid", "cut"])
-def test_json_sequence_1_cut_then_invalid_then_a_bad_reply_raises_after_three_requests(tracker: UsageTracker, last: httpx.Response) -> None:
-    # A4.1: "cut or invalid: ModelError"; "never more than 3 requests"; "at most one length retry"
+@pytest.mark.parametrize(("last", "asked"), [(BAD, 4), (CUT, 3)], ids=["invalid", "cut"])
+def test_json_sequence_1_cut_then_invalid_then_a_bad_reply_raises(tracker: UsageTracker, last: httpx.Response, asked: int) -> None:
+    # "cut or invalid: ModelError"; at most one length retry; an invalid reply is asked again twice, so the plain third try makes four
     llm, requests = make_llm(tracker, CUT, BAD, last)
 
     with pytest.raises(ModelError):
         llm.json("sys", "Name it.", Title, max_tokens=N)
 
-    assert len(requests) == 3
+    assert len(requests) == asked
 
 
 def test_json_sequence_2_invalid_then_cut_then_valid_retries_the_shorter_one_in_json_mode(tracker: UsageTracker) -> None:
@@ -455,15 +460,15 @@ def test_json_sequence_2_invalid_then_cut_then_valid_retries_the_shorter_one_in_
     assert CUT_TEXT not in json.dumps(sent(requests[2]))
 
 
-@pytest.mark.parametrize("last", [BAD, CUT], ids=["invalid", "cut"])
-def test_json_sequence_2_invalid_then_cut_then_a_bad_reply_raises_after_three_requests(tracker: UsageTracker, last: httpx.Response) -> None:
-    # A4.2: "cut or invalid: ModelError"
+@pytest.mark.parametrize(("last", "asked"), [(BAD, 4), (CUT, 3)], ids=["invalid", "cut"])
+def test_json_sequence_2_invalid_then_cut_then_a_bad_reply_raises(tracker: UsageTracker, last: httpx.Response, asked: int) -> None:
+    # "cut or invalid: ModelError": the plain third try of an invalid reply makes the fourth request
     llm, requests = make_llm(tracker, BAD, CUT, last)
 
     with pytest.raises(ModelError):
         llm.json("sys", "Name it.", Title, max_tokens=N)
 
-    assert len(requests) == 3
+    assert len(requests) == asked
 
 
 def test_json_sequence_3_two_cuts_raise_after_two_requests_naming_the_op(tracker: UsageTracker) -> None:
@@ -478,13 +483,13 @@ def test_json_sequence_3_two_cuts_raise_after_two_requests_naming_the_op(tracker
 
 
 def test_json_when_the_reply_is_only_invalid_then_the_path_is_today_s(tracker: UsageTracker) -> None:
-    # A4: "the existing invalid-JSON retry stays as it is": two requests, then ModelError
+    # an invalid reply is asked again twice (JSON mode, then plainly): three requests, then ModelError
     llm, requests = make_llm(tracker, BAD)
 
     with pytest.raises(ModelError, match="reply invalid after retry"):
         llm.json("sys", "Name it.", Title, max_tokens=N)
 
-    assert len(requests) == 2
+    assert len(requests) == 3
 
 
 # -- A5: StepContext.ask_json / ask_text --------------------------------------------------------------------
@@ -581,8 +586,8 @@ def test_a_direct_call_to_the_llm_stays_uncapped(tracker: UsageTracker, tmp_path
 
 
 def test_the_classic_steps_use_the_reply_chars_of_the_table(tracker: UsageTracker, bundle: Path) -> None:
-    # A6: summarize default; route, name_folder, find_match, consolidate, relate: DECIDE_CHARS; merge revised with the
-    # user on 2026-10-06: the length of the existing note plus note_chars, so never under the note cap
+    # summarize default; route, name_folder, find_match, consolidate, relate: DECIDE_CHARS;
+    # merge uses the length of the existing note plus note_chars, never below the note cap.
     assert classic.DECIDE_CHARS == 2_000
     llm = ContentCapRecorder(tracker)
     wiki = Wiki(WikiConfig(bundle=bundle, mode="classic"), llm=llm)
@@ -618,8 +623,7 @@ class PartRecorder(CapRecorder):
 
 
 def test_summarize_part_and_the_combine_are_capped_by_a_note(tracker: UsageTracker, tmp_path: Path) -> None:
-    # A6, revised after the 2026-10-06 data (user's decision): summarize_part -> effective_note_chars, not its `cap`
-    # (the model never keeps to `cap`; cut_notes trims); summarize_combine -> default (effective_note_chars)
+    # summarize_part -> effective_note_chars (cut_notes trims); summarize_combine -> default (effective_note_chars).
     filler = "The parties agree on the terms that follow and on nothing else at all, as the text says here."
     text = "\n\n".join([filler] * 1_600)  # ~150k characters: two parts of the 94k text room
     llm = PartRecorder(tracker)

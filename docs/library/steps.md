@@ -42,12 +42,16 @@ Each document gets its own `StepContext`, so `ctx.decisions` and `ctx.source` ar
                                                                        │
                                   relate ──► See-also links, index, log ◄┘
 
+   a new version (an origin key a note cites): revise ──► update the note        (route and match skipped)
+                                  refused ──► consolidate ──► yes: merge | no: the flow above
+
    question ──► select ──► answer
                 list[Note]   str, citing [path.md]
 ```
 
 - `name_folder` runs only when the route says `new`, gives no `create`, and its folder can still have subfolders (depth below `max_depth`). CROW's `route` asks for it only when the per-level routing opens a folder.
 - `consolidate` and `merge` run only when `match` found a note.
+- A document whose origin key a note already cites (a new version) goes to that note, in whatever folder it is, before `route`: `revisions = "replace"` revises it; if that refuses, `consolidate` decides on the note (`yes`: `merge`; `no`: `route` and `match` as for any document). `route` and `match` are not asked for the note found, unless the revision and `consolidate` both refuse. A note in a closed folder, or whose `fields` conflict with the document's own (`Source.fields`), is not taken.
 - `relate` runs only when there is another note to relate to.
 - `answer` is skipped when `select` returns no notes: the answer is then a fixed "no relevant notes" text.
 
@@ -80,7 +84,7 @@ What each one is for:
 - `merge`: the rewritten note, given the matched note and the incoming source. The default merges note into note: it reads `ctx.candidate` as the incoming note (without a candidate, a step of yours calling it on its own, the source). When that does not fit what is left of `read_chars` after the existing note, no model is asked: the incoming body is added to the note as a section headed by its title, and the tags are joined. If the draft is unchanged, or keeps fewer than half of the new codes, numbers and names (`incoming_values`) of the incoming text, it asks once more with `librarian/merge_source`, which reads the source.
 - `relate`: the notes the new one should link to. The core keeps at most `max_links` of them.
 - `select`: the notes to read for a question.
-- `answer`: the answer text. To be listed in `Answer.citations`, cite a selected note as `[path.md]`.
+- `answer`: the answer text. To be listed in `Answer.citations`, cite a selected note as `[path.md]`. With `answer_sources` on (the default in 2.0), the notes passed to `answer` also carry matching passages from their raw copies (and notes included only for their source passages appear with their title, summary and passages); with `OKF_ANSWER_SOURCES=false` it receives the notes alone.
 
 Notes and folders are objects of the tree the core loaded for this operation;
 return those, not copies. `Note` has `rel` (its bundle path), `title`,
@@ -137,8 +141,9 @@ is given.
 
 | Member | Use |
 |---|---|
-| `ask_json(prompt, schema, *, reply_chars=None, **values)` | render a packaged prompt (`"librarian/route"`) and get the LLM's JSON as a pydantic `schema`; `note_chars` is filled in for you, so a prompt that embeds `shared/note_rules` works. `reply_chars` is about how long the reply should be (default `note_chars`): it sets the output cap (3 times that, in tokens at 3.5 characters each, at least 1024), a reply cut by it is asked once more, shorter, and a second cut raises `ModelError`. It is not a prompt value |
+| `ask_json(prompt, schema, *, reply_chars=None, max_tokens=None, language_of=None, **values)` | render a packaged prompt (`"librarian/route"`) and get the LLM's JSON as a pydantic `schema`; `note_chars` is filled in for you, so a prompt that embeds `shared/note_rules` works. `reply_chars` is about how long the reply should be (default `effective_note_chars`): it sets the output cap (3 times that, in tokens at 3.5 characters each, at least 1024), a reply cut by it is asked once more, shorter, and a second cut raises `ModelError`. `max_tokens` sets the output cap directly in tokens (free of the 1024 floor; giving both `reply_chars` and `max_tokens` raises `ValueError`). None of these keyword arguments is a prompt value |
 | `ask_text(prompt, *, reply_chars=None, keep_cut=False, **values)` | the same, for a plain-text reply; with `keep_cut`, a reply cut by the cap is returned as written, not asked again |
+| `window` | `int \| None`: while asking on a model whose context window is known (such as Ollama's `num_ctx`), `ask_text` raises `PromptOverWindow` instead of sending an answer prompt that exceeds it, letting the researcher shrink the notes and retry (`None` disables the guard) |
 | `llm.complete(system, user, op=...)` · `llm.json(...)` | a model call with your own text; uncapped unless you pass `max_tokens` (see `reply_tokens` in `llmw2.models.llm`) |
 | `decide(step, decider, choice, confidence=None, ...)` | add an entry to the trace |
 | `can_create(folder)` · `children(folder)` | respect `max_depth` |
@@ -230,7 +235,8 @@ The core does not interpret it; steps read it as `ctx.source.fields`. The
 document's fields are written to its note's frontmatter under `fields:` (a new
 note), and laid over the note's existing ones when it is merged; a step can add
 more in `Candidate.fields` or `NoteDraft.fields`. A document is never merged into a
-note with a different value for a key they share. Values
+note with a different value for a key they share; for a new version of a document (the same origin key) only the fields
+you gave (`Source.fields`) count, not those a step added. Values
 must be something YAML can write (strings, numbers, booleans, lists, dicts).
 A later `select` can read it back as `note.frontmatter["fields"]`.
 
@@ -315,10 +321,11 @@ Change the `name` when such a change matters to you.
 
 ## Examples
 
-All in [examples/](../../examples/); the first three need no key.
+All in [examples/](../../examples/) (see the full table of all 15 runnable examples in [index.md](index.md#examples)). The ones focused on custom steps:
 
-- `labeled_dataset.py`: `summarize` and `route` read `Source.fields`; `Route.create` builds the category folders.
-- `custom_select.py`: `select` filters on a note's `fields`; a custom `answer`.
-- `sync_connector.py`: a small `SourceConnector`, with `candidates` so an edited document merges.
+- `labeled_dataset.py`: `summarize` and `route` read `Source.fields`; `Route.create` builds the category folders (no key).
+- `custom_select.py`: `select` filters on a note's `fields`; a custom `answer` (no key).
+- `sync_connector.py`: a small `SourceConnector`, with `candidates` so an edited document merges (no key).
+- `areas_and_moves.py`, `batch_report.py`, `agent_memory.py`, `errors_and_budget.py`: model-free `Steps` exercising areas, batches, the journal queue and error paths (no key).
 - `multi_pass_summarize.py`: a step that calls the LLM three times (needs a key).
 - `quickstart.py`: ingest and ask (needs a key).

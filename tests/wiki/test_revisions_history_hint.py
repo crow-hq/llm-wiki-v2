@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from llmw2.agents.reading import HINTS_LEAD
 from llmw2.agents.revisions import HISTORY_HINT, HISTORY_MIN
 from llmw2.errors import ModelError
 from tests.wiki.fakes import FakeClassifier, FakeLLM
@@ -41,9 +42,9 @@ def test_hint_follows_the_question_when_historical(bundle: Path, llm: FakeLLM, c
 
     assert archived.lstrip("/") in answer.notes
     prompt = answer_prompt(llm)
-    assert f"{QUESTION}\n\n{HISTORY_HINT}" in prompt
+    assert f"{HINTS_LEAD} {HISTORY_HINT}\n\n" in prompt
     assert prompt.count(HISTORY_HINT) == 1
-    assert prompt.index(QUESTION) < prompt.index(HISTORY_HINT)
+    assert prompt.index(HISTORY_HINT) < prompt.index(QUESTION)  # before the notes, the question last
 
 
 def test_hint_present_just_above_history_min(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:

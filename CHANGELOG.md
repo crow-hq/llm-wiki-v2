@@ -5,7 +5,858 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.0] - 2026-12-07
+
+### Upgrading from 1.x
+
+- The answer reads passages of the wiki's sources by default (`answer_sources`, see Added), after the notes, in no more characters than
+  the notes alone: its prompt, and so its text, differ from 1.x's. `OKF_ANSWER_SOURCES=false` gives the notes alone. A custom
+  `Steps.answer` receives them too: notes whose text is followed by passages of their sources, and notes read for their passages alone
+  (their title, their summary and the passages); with the option off it receives the notes alone. The answer's prompt changed too (see
+  Changed), so the decision hash written in the provenance of the notes filed from now on differs from the one before; nothing is filed
+  again and no note is rewritten.
+- The hits of a search carry the passages of their note's sources by default (`search_passages`, see Added): a key `passages` more in
+  `Hit.to_dict()`, in the HTTP API's `/search` and in the MCP tool `search`, and lines more under each hit in `llmwiki2 search`.
+  `OKF_SEARCH_PASSAGES=false` gives the hits of before.
+- With an embedder, `search` and the notes `ask` reads now join the lists by words and by meaning with Reciprocal Rank Fusion (see
+  Changed): the list `search` returns, and so the notes an answer reads, may differ from 1.x's. `OKF_EMBEDDER_FUSION=slots` gives the
+  earlier search back. With no embedder nothing changes. No wiki is rewritten: the notes, the digests and the search index are as they were.
+- Before opening an upgraded wiki to many users, run `llmwiki2 index` (or `Wiki.build_index()`): the search index changed format, so
+  without it the first search builds it in the background and, on a large wiki, the searches made meanwhile wait up to 4.75 seconds
+  and then answer partial. The step returns, with exit code 0, once the index is whole; from then on no search is partial. The same
+  holds for a fresh copy of a wiki without `.llmw2/cache`.
+- After the upgrade, run `llmwiki2 index` (the same step as above) on each wiki whose answers or searches read passages (`answer_sources` and
+  `search_passages`, both on by default): the index of the passages of the raw copies (`.llmw2/cache/passages-v1.sqlite`) is new, and
+  without it the answers and searches on an existing wiki make it a few seconds each (splitting the raw copies and working out what
+  each note says of its sources, minutes in all on a large wiki) and, until it is whole, read the copies of the notes they found
+  instead (a fallback in the trace). Run before, the same step makes it and every answer reads it. With both options off the file is
+  never made.
+- In CROW, the decision hash written in the provenance of the notes filed from now on differs from the one before: CROW's `match`
+  also asks about the update arcs (see Added) and the prompt `classifier/update` is part of it. Classic's is unchanged; nothing is
+  filed again and no note is rewritten until a document adds an arc.
+
+### Added
+
+- `llmwiki2 index` and `Wiki.build_index()`: build the search index and return once it is whole,
+  however long that takes. It is the build in the background, not a second one: it starts it when no process of the machine builds
+  the file, waits on the lease of the one that does, and goes on from the lots of one that stopped. The searches of the process go on
+  meanwhile; with the index already whole it returns at once. When the index file cannot be written (a folder that cannot be
+  written, a full disk), it raises `OSError` and the command exits with 2: an index kept in memory is not reported as built. Not in
+  the HTTP API or the MCP tools: it is a step for whoever runs
+  the wiki, before its users come, and a call that may last minutes does not fit a request or a tool call (`status` says how far a
+  build got).
+- `crow.fallback_reply_tokens` (`OKF_FALLBACK_REPLY_TOKENS`, or `crow_fallback_reply_tokens` in the settings): the output cap,
+  in tokens, of the reply of CROW's routing fallback, the call where the writer picks a folder when the classifier is unsure.
+  Unset by default, which keeps the cap of a decision and the same requests as before for every provider. A small local
+  writer that rambles in the reply's `reasoning` stops sooner with a cap such as 400, under the floor of 1024 that every other
+  call keeps. A reply cut at it is asked once more, shorter; cut again, on Ollama the classifier's best path decides, while
+  with any other provider the ingest stops, so leave it unset with a hosted writer. `StepContext.ask_json` takes `max_tokens`,
+  the output cap itself, in place of `reply_chars`; giving both raises `ValueError`.
+- `at` in `Wiki.ingest` and `Wiki.ingest_file`, as in `remember`: when the thing the text tells of happened (a datetime with a
+  time zone; `InputError` without, before anything is read), kept in the raw copy as `event_at`; every sheet of a spreadsheet
+  gets it. `remember`, `ingest` and `ingest_file` also keep its day where it happened, in its own time zone, as `event_day` (in
+  the raw copy, and in the journal's entry for `remember`): `event_at` is in UTC, where 00:30 at +01:00 is the day before. A copy
+  saved before has no `event_day`. An `ingest` of an origin already ingested and unchanged
+  does not keep a new `at`. `Wiki.ask(question, at=)` takes when the question is asked (a datetime with a time zone, its day
+  there, or a date): the answer reads the question with a line that says the day; the search reads the question as it is. The HTTP API and the
+  MCP tools do not take `at`.
+- `embedder.query_prefix` and `embedder.document_prefix` (`OKF_EMBEDDER_QUERY_PREFIX`, `OKF_EMBEDDER_DOCUMENT_PREFIX`): the
+  instruction an embedder wants before a query and before the text it indexes, put as is before the texts it embeds, for the
+  embedder of the settings and a callable alike. None by default: the texts embedded and the keys of the vectors are those of
+  before. The library names no model; the providers' guide has a table of the prefixes of common models (bge, bge-m3, Qwen3-Embedding,
+  EmbeddingGemma, nomic, e5). The document prefix is part of the key of a note's vector, so changing it embeds every note again.
+- `embedder.fusion` (`OKF_EMBEDDER_FUSION`): `"rrf"` joins the notes by words and by meaning with Reciprocal Rank Fusion (k = 60,
+  the first 100 of each list, or the first `k` when larger; at the same sum, the note met first going down the two lists, the one by
+  meaning first, and the first note by words and the first by meaning always among the `k` returned), in
+  `Wiki.search` and in the notes `ask` reads. `"slots"` is the order of before (the `k - 1` nearest by meaning,
+  then the best by words); `"rrf"` is the default (see Changed). Without an embedder the search is BM25 alone, as before.
+- The extra `fast` (`llmwiki2[fast]`, numpy 1.26 or later): with it the search by meaning holds the vectors in a numpy matrix,
+  in float32 blocks kept up to date as the notes change, and scores the query against all of them at once; BM25 sums in numpy too
+  when the query's words are in 20,000 notes or more. The results are those of the search in Python, the same notes in the same
+  order: the float32 product only picks the candidates, ranked again in float64 from the same values and, where two cosines are
+  within 1e-12, by the Python sum itself; the BM25 scores are the same to the last bit. The vectors take about the memory they take
+  in Python, plus numpy itself. Without numpy the search is the one of before. The app and a wiki of hundreds of notes need nothing;
+  the `dev` extra installs it, so the tests run both ways.
+- `answer_sources` (`OKF_ANSWER_SOURCES`, on by default): the answer reads passages of the sources of the wiki's notes, not only the
+  notes: passages of whole lines of their raw copies, line breaks kept, at most 600 characters each, 6,000 and 20 in all (the latest
+  copy of each origin, none removed or of a spreadsheet; a line longer than 300 characters split at the end of a sentence), ranked by
+  their BM25 on the question over the passages of every copy the wiki's notes cite (of the notes `where` keeps; no vector is computed
+  for them; on the words of what the question asks, its lines with a question mark without the instructions around them,
+  `reading.focus`, while the model reads the question whole), none that its note already says word for word. A question that names a set
+  of sources by a date (a day, a month, a year, "between March and May 2023"; the months in English, or in Italian in full, as the
+  revisions read them; none when a month the question names is part of no date read, so that a date not read with precision never
+  reads a wider set) or names a single source by a field at the head of its
+  text ("Source: …", "Journal: …") reads a passage of each of them first, its best for the question or else its first, when they are at
+  most 20 and no more than half of the sources (`subset.named`; the day and the fields of each copy are kept in the index); the passages
+  ranked by their words fill what is left. Each is read under the first note that cites its copy (the notes read, then the others the
+  search found, then the rest of the wiki), after its text, with a line that gives the day of its source, "Source excerpt (2023-07-15):"
+  ("Source excerpt:" with none; the "### path" of the note it is read under names what to cite); a note not read is read as its title,
+  its summary and its passages, and counts as read (`Answer.notes`, its citations kept): a fact a note left out is read even when the
+  note does not come up in the search. The notes take the room the passages leave, and the whole is never longer than the notes alone
+  would be, in characters, nor in pieces (the runs of letters, each digit and each other mark of a text, close to its tokens on English
+  text, where a source's raw text takes more tokens a character than a note) than the notes as found: the lines before the passages and
+  the instructions another option adds to the answer's template are paid by the passages, never by the notes; a note the answer would
+  read whole is never left out for them (it may be read in part). In the prompt the passages come after the notes: the notes read whole,
+  then those read in part, each by path, then the passages under the "### path" of their note, the best note last as it is; the start of
+  the prompt that does not depend on the question is longer, and a provider's prompt cache reuses more of it. Where the passages are and
+  the counts of their words are kept in an index file of the bundle (`.llmw2/cache/passages-v1.sqlite`, a cache shared by every process,
+  made again when deleted or damaged, in memory where it cannot be written): never the text of a copy, nor its name (a hash of its
+  path), so that a copy deleted or purged leaves no sentence of it there; the passages an answer takes are read from the copies
+  themselves. The file is made by `llmwiki2 index` (`Wiki.build_index`), or by the answers and searches of the wiki, each giving it
+  at most 4.75 seconds of work to do (counted once the tree of the wiki is loaded; an index whole never makes them fall back) and reading
+  the copies of the notes it found while it is not whole (what was made is kept for the next); one
+  to three seconds for each megabyte of raw copies, and takes about two and a half times the raw copies on disk; from then on a raw copy is split
+  and counted when it is saved, and again only when its file changes, and which passages a note already says is worked out when the note
+  is written (`llmwiki2 index` does it for the whole wiki, so that no first answer does). An answer reads the postings of the question's
+  words alone, so it holds in memory what it ranks, not the index. When the search index is complete, an answer reads only the
+  selected notes and winning passage notes rather than loading the full tree (falling back to loading the tree while the search index
+  is absent or partial). A
+  raw copy that cannot be read (held by another program, not text) is left out, traced, and tried again once its file changes; one
+  that cannot be read when what its note says of it is worked out keeps all its passages, and nothing of it is kept. When the index
+  file fails (locked by another program past its wait, a full disk, an I/O error) the answer, or the search, goes on without it: the
+  passages of the copies of the notes found, read then, with a log line and the decision traced as a fallback. The
+  passages go through the wiki's `redact`, as a note's title and summary do. The decision `answer_sources` is traced when a passage is
+  read; reading the copies costs no call, and the prompt is no longer. `OKF_ANSWER_SOURCES=false` (`answer_sources: false` in the
+  settings) gives the notes alone, and enters the decision hash. The jobs of the MCP memory on the client's models read the index of the
+  wiki they are made from and leave it open as they end: the wiki holds it and closes it.
+- `search_passages` (`OKF_SEARCH_PASSAGES`, on by default): each hit of `Wiki.search`, of `llmwiki2 search`, of the HTTP API's `/search`
+  and of the MCP tool `search` also carries in `passages` (`Hit.passages`) at most 3,000 characters of the sources its note cites, word
+  for word: the passages of its latest raw copies that match the query best by BM25 over those copies, best first, none its note already
+  says word for word, from the same index as `answer_sources`, each through the wiki's `redact`. A note rewrites its sources: a caller
+  that reads the hits instead of asking gets the facts the rewriting left out. No model call, and the hits keep their order;
+  `Wiki.search(..., passages=N)` gives N characters for one search (0: none). A client model that reads the hits reads about as many
+  characters as when it read whole notes, but less of them is the same from one question to the next, so a provider's prompt cache
+  reuses less: about a quarter more cost a question with such a cache. `OKF_SEARCH_PASSAGES=false` (`search_passages: false`) gives the
+  hits alone, as `Hit.to_dict()` gave them.
+- `answer_reasoning` (`OKF_ANSWER_REASONING`): the answer's prompt ends with the instruction `researcher/answer_reason` (an
+  override of it too): the model reasons first between `<reasoning>` and `</reasoning>`, then answers. Only the text after the
+  last closing tag (`</reasoning…>` or `</think>`), up to a reasoning opened again, is given; with nothing there, the text before the
+  first `<reasoning`. Nothing of the reasoning reaches `Answer.text` or its citations; a reply that holds only its reasoning gives "The
+  notes were read, but no answer was written after the reasoning." and the decision `answer_reasoning` as a fallback. The output cap
+  stays that of an answer. Off by default: the prompts and the decision hash are those of before. It asks more output and is slower, so
+  it is an option to try on the model in use (a small local reader did worse with it), not a recommendation.
+- `llmw2.agents.tokens.token_bound(text)`: a bound of the tokens of a text from the text alone, checked against reference tokenizers
+  across 30 kinds of language and data plus holdout texts (`tests/wiki/test_token_bound.py`; `benchmarks/token_counts`).
+- `errors.PromptOverWindow`, and `StepContext.window`: where the window is known, the prompt of an answer that the bound says
+  does not fit is not sent.
+- Update arcs, in CROW with a classifier: whether a document filed amends, replaces or withdraws the document of an earlier note,
+  in the frontmatter of both notes, and what the answer reads of it. Before the document is filed, code picks at most 10 notes it
+  may change (`agents.arcs.candidates`): those whose sources it names (a rare value of their sources' titles in the start of the
+  document, its title and first 6,000 characters), then those that share rare values with it, in the reach of `link_scope`. The
+  classifier is asked about each in the request of CROW's `match` (one of its own only when the match has no note to ask about): a
+  Noul, whether the document amends, updates, corrects, replaces, repeals or withdraws it (the prompt `classifier/update`), and a
+  Choice, how (amend, replace, withdraw); two questions a candidate, up to 20 more questions in that request. A classifier server
+  takes a limited number of questions in a request (64 for the local one, 16 for some hosted ones): over it the match of a document
+  goes in more requests, each with the document's state, with the local server too, so on a wiki where documents have many candidates
+  the requests and tokens of the classifier at ingestion grow with the number of candidates (see Changed for how the limit is kept). Above 0.6, once the note is
+  written: `changes: [{note, type, title, on}]` on the note of the new document and `changed_by: [{note, type, title, on}]` on the
+  earlier one (`type` amends, replaces or withdraws; `on` the document's `event_day`, else the day it is filed); a document merged
+  into the note it changes gets an arc inside it (`changed_by` with the note itself, `of` and `of_title`: its earlier source).
+  The candidates whose sources it names and that it does not change get `checked_on`, the day of the latest such document recorded as checked
+  against them, only in a wiki that has an arc, only when that day is later than theirs, and only when the document names the sources
+  of at most 3 notes (one that names more, as news names the people and events of earlier news, is about them): the candidates found
+  by rare values alone are not rewritten, nor is a wiki without an arc. A document of an origin the wiki already holds (a new version) asks nothing.
+  Moving a note keeps the arcs that name it pointing at it; deleting one drops them, and a key left empty goes. At answer time, in
+  code: after the notes it reads the answer reads the notes of the later documents that changed them (`changed_by`, the latest
+  first, at most 2 a note and 4 in all, also for the notes read only for the passages of their sources; they take the room as the
+  notes found do, and a note cut out of the room is not read), and each note with arcs is read with
+  a status line after its summary ("Status: superseded: replaced by "…" (/path) on 2021-05-04.", "partly superseded", "in force,
+  amended", "Changes: …"; "Status: checked against the later documents that name its sources, last recorded on …: none was found
+  to change it." only on a note with `checked_on` and no `changed_by`), inside the room the notes have. The lines are in the answer's prompt alone: `Note.full_text`, the classifier's
+  states and the prompts of the ingestion never hold them. An arc that names a note no longer there is left out. A note without the
+  keys reads as before, so a 1.x wiki reads the same until a document adds an arc; classic mode, or CROW without a classifier, asks
+  and writes nothing.
+- `docs/reliability.md`: how `remember`'s confirmation, the process kills, many agents on one folder, `forget`, a search while
+  others write and the first calls on a large wiki are tested, with every figure's conditions and what it does not show.
+  On a 50,000-note wiki with its index built, a new process makes its first search in 0.67 s (28.3 s with 1.0.5)
+  and its first `delete_note` in 0.58 s (25.9 s), with test stubs for the models.
+- The passage index (`.llmw2/cache/passages-v1.sqlite`) stores each raw copy's default note and cached `said` hashes (validated against
+  the search index without storing note paths or titles in plaintext) so the first `ask` with `answer_sources` on reads only the selected
+  notes and winning passage notes instead of loading every note in the wiki when the search index is complete.
+- The page's Brain is a living deep field drawn on a canvas in the form of a brain: folders as glowing clusters placed inside it,
+  notes as tiles with the kind of their file and, close up, as cards with their date and state, links as filaments, update arcs as
+  chains labelled amended, replaced or withdrawn, with lights running along them. Zooming goes in one move from the brain's form
+  to its clusters to readable cards. It pans and zooms with the mouse, a pinch or the keys, zooms into a cluster on a double click,
+  opens a note on a click, and offers the lenses All, Changes and Formats. It pauses while the tab is hidden and stays still with
+  reduced motion.
+- A wiki can carry a voyage in the front matter of a root note (`voyage:`): beacons in its brain, each anchored on notes, that
+  unfold what the engine does there as the visitor zooms in, with a recorded answer quoted only in its own words and a measured
+  figure; a core beacon with the figures; and a way to connect a model. A guide flies from light to light for whoever would rather
+  be shown, and pauses as soon as the visitor moves the camera. The page offers it on the first visit and from the home; a wiki
+  without one shows none. A first visit lands in it and is guided by default after a welcome line; "Exit voyage" (or Esc at the
+  opening) leaves it for the normal page. The demo wiki carries one.
+- `/graph` returns the update arcs between notes (`kind` `amends`, `replaces` or `withdraws`, from the later note to the earlier one),
+  for each note filed from a file its kind (`format`, the suffix of its raw copy), and the day each note was last written
+  (`updated`).
+- Asking from the page shows at once the notes the search found, lit in the brain, then the answer with the time it took; with no
+  model it says so and shows the recorded answer to the same question, if the wiki's voyage holds one.
+- The settings page can be opened with a provider chosen (`#/settings?provider=ollama`) and a page to go to once the wiki is ready.
+- `benchmarks/README.md`, "MultiHop-RAG: questions never used in development", and what is behind it in `benchmarks/mhrag/`:
+  CROW's `Wiki.ask` with its defaults against BM25 with a plain reader prompt, on 222 questions of MultiHop-RAG never used in
+  development, with three reader models and a model judge. The folder holds the selection of the questions (`select.py`: seed,
+  quotas by type, the development questions left out; their ids in `questions.json` and `dev-ids.json`), the checksums of the
+  dataset files (linked, not committed), the answers and verdicts of both arms and of CROW's search alone (`outputs.jsonl`: tokens
+  and latency, no question or article text) and the scorer with its seeds (`score.py`), which recomputes every figure the README
+  gives but the cost ratio. The README cites the result with its conditions: the gain is in the yes/no questions, CROW gives more
+  confident wrong answers, and an answer reads more text and costs more. The same file says how much the library has been tested.
+- `docs/configuration.md`, `docs/http-api.md`, `docs/on-disk-format.md`, `docs/troubleshooting.md`, `docs/library-extra.md`:
+  the full tables and guides the README used to carry.
+- Runnable examples for whoever builds on the library, in `examples/`: `agent_memory.py`, `search_no_model.py`, `custom_providers.py`,
+  `errors_and_budget.py`, `areas_and_moves.py`, `batch_report.py`, `update_arcs.py`, `http_client.py`, `mcp_agent_workflow.py` and
+  `mcp_pretask_check.py`. Each runs with no key (the models are small stand-ins that subclass the real clients; `http_client.py` talks
+  to the server on 127.0.0.1; `mcp_agent_workflow.py` imports a docs folder, counts what the MCP connection and each step put in the
+  context, and runs sessions one after the other and at once on one wiki; `mcp_pretask_check.py` runs the check an agent makes before a
+  task, for decisions that were replaced and notes that disagree) and is run by the tests. The library guide lists them with what each
+  shows; its method table, results and errors table now include the memory calls (`remember`, `drain`, `status`, `receipt`) and the
+  errors they raise. The memory guide has the two blocks for `CLAUDE.md` or `AGENTS.md` these two examples export.
+
+### Changed
+
+- The packaged demo wiki (`llmwiki2 demo`) is now a fictional water-monitoring company, Aldervane Water Systems: 49 notes in four
+  folders (customers, human-resources, operations, products), filed by CROW from contracts, datasheets, laboratory reports,
+  invoices, mail, minutes and policies, with 11 update arcs (a later document amends, replaces or withdraws an earlier one). It
+  replaces the coffee roastery; the roastery wiki is kept as a benchmark corpus in `benchmarks/corpus/coffee-demo/`, where the
+  benchmarks that started from it now read it. Whoever ran the demo before keeps the old copy in `~/llm-wiki-demo`, which the command
+  reopens: delete that folder to get the new one.
+- The page has a new look, night blue and ember, with the metal crow; it is the only one (there is no theme to choose).
+- The README is rewritten for 2.0: one engine for company and professional brains, agentic memory and robots (preview), with
+  shortcuts to each use case and its figures next to their conditions; what an answer reads and costs, and how to calibrate it
+  (`OKF_K`, `OKF_LLM_READ_CHARS`; turning `OKF_ANSWER_SOURCES` off does not make answers cheaper); the new demo company and a
+  recording of its voyage. Its images are in `docs/assets/`; `demo.gif`, `screenshot-settings.png` and `crow-stats.svg`, which
+  nothing refers to any longer, are removed.
+- `llmwiki2 index` (`Wiki.build_index()`) also embeds the notes whose vector the bundle does not have yet, when the wiki has an
+  embedder, in the batches the first search would make, and stores the vectors as a search does (`.llmw2/cache/embeddings.sqlite`, by
+  the hash of the note's text, the model and the document prefix): the first search after it embeds its query alone, where before it
+  embedded every note of the wiki (a fresh copy of a wiki, an upgraded one, a cache deleted). The vectors are the same a search would
+  make, so the answers do not change; the step takes the time the first search took. Without an embedder nothing changes. The
+  vectors come last, after the search index and the passages' index: when the embedder fails the rest is done, the vectors made
+  so far are kept, `build_index` raises `ModelError` ("the notes' vectors were not made, a search makes them: …") and the command
+  prints "search index complete", says the vectors were not made and exits with 1. The searches of the same process wait for one
+  batch of vectors at most, not for all of them; a note that changes while the step runs, and that a search embeds meanwhile, keeps the
+  vector the search made (the vectors of texts no note has any more go as the step starts). A damaged file of vectors is put aside
+  (`.bad`) and made again, by the step and by a search, as the passages' index is, where a search used to fail on it.
+- The classifier keeps the number of questions a server takes in a request once a refusal names it ("1-64 fields", "1..16
+  questions"): the batch refused is asked again in requests of that many, not in halves, and from then on no request holds more,
+  so no request is refused again. The answers are the same; there are fewer requests, none refused after the first, and against a
+  server that takes few questions fewer of them carry the state again. A refusal that names no number is still answered in halves.
+
+- The answer's prompt asks the model to work out what follows from the notes: combine facts from several notes, count, and compute
+  dates and durations, an event that a note does not date taking place about when its source was written or said. One line more in the
+  prompt, no call more, and no wording about when to give up.
+- A reply that is not valid JSON of its schema is asked again twice, not once: in JSON mode, then plainly with both wrong replies named (a document
+  was lost to `{"title": ":"}` twice). A valid reply is taken at the first request as before; only a document that would have failed costs
+  the third request.
+- `embedder.fusion` is `"rrf"` by default: with an embedder, the notes by words and by meaning are joined with Reciprocal Rank Fusion, the
+  first note of each list always among the ones returned, in place of the slots (the `k - 1` nearest by meaning, then the best by words).
+  On the corpora that are not saturated the notes read held the gold note 3.1 points more often with a small embedder; the tokens read
+  change with the corpus: about the same on documents and news (0.95 to 1.0), more on conversations and agent memories (1.15 to 1.2),
+  where the notes ranked lower are longer. It also changes the order of `search` (the MCP tools too). Not measured with every embedder
+  and with the reranking of CROW's classifier. To go back: `OKF_EMBEDDER_FUSION=slots`. Without an embedder the prompts are identical.
+- The answer's prompt is laid out for the prompt cache of the providers that cache prompts by their start on their own: the notes read by
+  path with the best one last, then the question, so that questions asked close together on the same wiki share the start of their
+  prompt. The hints the answer may add to a question (the notes may disagree, archived versions are read) go in a paragraph before the
+  notes, after the instructions, led by "For the question at the end:", not after the question, where they would close the prompt; a
+  question with hints shares with one without only the instructions. The same notes and words in another order; the notes an answer
+  lists as read keep their ranked order. The quality is within the noise of the measures. The decision hash does not change, so no
+  note is redone. A template of your own whose question is not a paragraph of its own is read as it was, and a custom
+  `Steps.answer` gets the notes in the order they were ranked, as before.
+- With the window of the model known (Ollama's `num_ctx`), the prompt of an answer is kept within it: the bound of its tokens
+  (`token_bound`) and 64 for the chat template must not exceed the window, or the notes are composed again in a smaller room, up to eight
+  times, and with none that fits (the question and the template alone are over the window) no model is called. Ollama cut the start of a
+  prompt over its window in silence, where the notes ranked first are. The prompts that fit are unchanged; a cloud wiki is not touched. A
+  warning goes in the log, and the decision `answer_room` is traced as a fallback, when the tokens an answer reports come within 64
+  of the window.
+- A note read in part (`excerpt`) is cut after the end of a sentence (or of a clause, at ";" or ":") within its pieces of 600
+  characters, and only where a paragraph has none at the last space: the notes read in part no longer show a sentence cut in two, a
+  clause of a contract without its condition. The same pieces are chosen, the prompt is as long.
+- On Ollama, with `llm.read_chars` not set (`OKF_LLM_READ_CHARS` empty), the wiki reads the model's window as it opens, once
+  (`num_ctx` of `/api/show`, the request the settings page's warning already made), and lowers the default when a call at 16,000
+  characters would not fit at about 3.5 a token (about 11,200 for 4,096 tokens, where 16,000 went over the window; from 8,192 on,
+  with no answer from Ollama within 3 seconds, or a model with no `num_ctx`, it stays at the provider's 16,000). The length of the
+  notes written and of the parts a long source is read in follow it when lowered; wikis on 8,192 tokens or more stay unchanged. The
+  value is for that provider and model only, and is read once, when the wiki opens: an Ollama started after it is not asked. A wiki
+  given its own `llm` does not ask. The settings page's warning stays quiet for it and says so when a value set by hand is over the
+  window.
+- The pieces of a text (`reading.pieces`, what `answer_sources` measures the passages in) count each digit on its own, as the tokenizers
+  do, so that a prompt with many figures is not taken for shorter than it is and is not sent over the window.
+- With the client's models (`mcp_models` "client" or "hybrid", what `llmwiki2 setup` picks for Claude Code and Codex), the MCP
+  `remember` answers in milliseconds, as with the wiki's own models: the text goes to the journal, with the same receipt (`saved`,
+  `id`, `key`, `state`) and the same refusal when the queue is full, and `search`, `recall` and `read_note` find it at once as
+  `pending:<id>`. It filed the text before it returned, and the client's model answered four to seven requests first, about a
+  minute. The receipt now also holds the server's filing `job`, with `"status": "to file"` and a `how` that says to file at a
+  natural pause, not now. A `reply` to that job starts a run while the queue is not empty, which files the whole journal with the
+  client's models, earlier sessions' memories included. `status` gives the job while the queue is not empty, after a restart
+  too, and so does a refusal for a full queue. Until the client replies, nothing waits on it; once a run goes on, the page and
+  other processes wait for the client on the section it files, and a `forget` or a `delete_note` stops the run rather than wait
+  for the client. A reply that is not what was asked (one that cannot be read, or a write that lacks what its step needs) costs
+  the memory a retry, not one of its three attempts, for its first six such replies in a server. Incompatible for a caller that
+  reads the result from code: the result of `remember` is the receipt (`note` empty until filed), and its job ends with
+  `{"status": "done", "queue", "failed", "warnings"}` in place of the note. The other jobs of the client's models (`recall`,
+  `forget`, `rebuild`, `remember_file`, `sync_folder`) are unchanged, and their wiki is closed when they end, which completes the
+  journal's part of a `forget`.
+- With the client's models, the client answers the `decide` requests itself, as the `write` ones, with no tool and no subagent.
+  The `how` asked Claude Code to hand each one to a Haiku subagent, and also to use no tool, and Claude Code mostly answered them
+  itself; when it did start the subagents, a filing took longer and cost more, since a subagent's own context outweighs a short
+  decision.
+- In CROW mode `ask` asks the classifier's conflict question (`answer_conflicts`) while the classifier reorders the notes found, not
+  after it: the question is asked of the first notes the search found (as many as the answer reads, `crow.k`), in the search's order,
+  as the answer would read them in their place (with the notes of the later documents that changed them, their status lines and the
+  room of the answer), and its state takes about the characters it took on the notes the reordering keeps, the longest passages cut
+  to one length past them: the same calls, the same notes read, the answer starts sooner. The question is asked after the reordering,
+  on the notes read, as before: with the classifier of an MCP client's models (a request the client got is not taken back), on a model
+  whose window the wiki read (Ollama's `num_ctx`, where the room holds few notes and the reordering often changes them), when an
+  archived version may be read with the notes (`revisions="replace"`), when fewer than two notes are left, and in classic mode or with
+  a `select` of your own. An error of the question asked ahead adds no hint, as before.
+- With `answer_sources`, when no source of the passages read has a day, the passages go in the order the versions of their sources
+  were made, the latest last, next to the question, the best note's with the others (its text stays last among the notes; on a tie its
+  passages stay last). The time of a version is the time its original was last changed when the wiki has it (`origin.modified`: a
+  file of `sync_folder`, an item of a connector), else the time it was told or filed, from the name of its raw copy (`remember`, a
+  text ingested with no resource). This takes the order the versions were made in as the order of the facts they tell: a model that
+  reads notes that disagree tends to take the last one, and before, the passages went by the path of their notes, an order that says
+  nothing of time. A document told after a newer one as if it were current is read as the later one, as the notes and their update
+  arcs already read it: pass `at` when you file old documents. The order is the one it was when a passage has a day, when the time of
+  a source's version is not known (a file kept with no time of its own, as `remember_file` keeps it, or a text with a resource), and
+  for a raw copy whose name does not start with the time it was filed. The line the best note's passages then take of their own is
+  paid by the passages, so the notes and passages take no more characters than the notes alone; no call, no setting.
+
+### Fixed
+
+- A reply whose text a provider put in the reasoning field, with no content (a reasoning parser that finds no end of the thinking: an
+  OpenRouter provider of GLM did it with the least reasoning), is taken as the reply when the wiki asked the model not to think, or to
+  think the least (the default on OpenRouter and Ollama), with a warning in the log and a count in the usage (`from_reasoning`, in
+  the report and on the call's line of the usage log, only when it happens). Before, the answer was empty, and a JSON reply was asked
+  again. With reasoning on (`llm.reasoning`, or the caller's own `extra_body`), or with a provider the wiki sends no switch
+  to, the reasoning is never the reply, as before; a reply with content is read as before.
+- An answer reads its notes within `read_chars`, with every provider: what the prompt holds is `read_chars` less the room of the
+  instructions, the question and its hints, counting each note's `### path` line. The notes stay whole, in the order the search
+  ranked them, while they fit; the ones left share the room left, as many as get 800 characters each (the first note always):
+  each is read whole if it fits its share, else as its title, its summary, its opening and the passages nearest to the question
+  (`within` and `excerpt` in `llmw2.agents.reading`), with `[…]` where something is left out. Eight whole notes could take three
+  times the prompt of a small local model, and Ollama cuts the start of a prompt over its window without a word: the notes
+  ranked first went. The decision `answer_room` (code) says how many notes were left out or read in part, and how many characters
+  were read of the room. With the hosted providers' own 100,000 characters the notes found almost always fit and the prompt is the
+  same as before, byte for byte; a prompt that was over the limit now keeps to it. What changes for whoever builds on the wiki:
+  `Answer.notes` and the citations are the notes read, without the ones left out; a custom `Steps.answer` gets the notes as
+  reduced; the history hint is added only when an archived version is among the notes read; a spreadsheet's rows
+  (`_with_rows`) now get the room the notes leave also with a small `read_chars` (Ollama), where before none was left. On the
+  benches, at 16,384 characters, where the answers read up to three times that, the answers that were right lose their gold from
+  the notes read in a few cases in a hundred: the room a small budget leaves is the price of a prompt that never goes over it.
+- A new version of a document already ingested (an ingest with the same origin key) goes to the note that cites the earlier one, in
+  whatever folder, before the route: the note is revised (`revisions = "replace"`); if the revision refuses (another title, a note
+  of several sources, a changed subject), `consolidate` decides on that note, and on a refusal the document goes the usual way, route
+  and match included, without that note (it is not asked twice). Before, the route read only the new text and could choose another folder, where the match saw only that
+  folder's notes: a second note was made and the first kept its superseded values. Taken is the note that cites the newest copy: if
+  it is in a closed folder, or its `fields` conflict with the `fields` the caller gave (not those a step added), the document goes
+  the usual way. A document with another origin key (a copy of the same text, or another sheet of a spreadsheet) or with no origin
+  is filed as before.
+- With `pin_provider` (`OKF_LLM_PIN_PROVIDER`) on OpenRouter, a request that OpenRouter answers with 404 "No endpoints found that can
+  handle the requested parameters" (the pinned provider does not take every parameter of the body, the switched-off reasoning
+  for one) is sent again once without `require_parameters`, and the client sends the next ones without it. Before, every call
+  failed and nothing was filed. When the pinned provider still has no endpoint, the error says so and names `pin_provider`.
+- The embedder (`HttpEmbedder`), with every provider but Ollama, closes a request at 24,000 characters as well as at 16 texts:
+  sixteen long notes in one request were refused by some providers (404 or 400), and nothing was indexed by meaning. Notes that
+  together run past that take more requests than before, the vectors are the same. A request refused with 413, or with a 400 or
+  404 that speaks of size, context or "no endpoints", goes again in two halves and the rest in requests of the half; the client
+  keeps the smaller size once the call succeeds. A single text that is refused raises an error that says so. Ollama is unchanged
+  (it truncates, and a refusal there is raised as it is).
+- Threads that make the first `remember`, `status` or `drain` of a new `Wiki` at the same time take one reference to the journal
+  of the folder, not one each. Before, `close` gave back only one: the journal stayed open in the process, and a new `Wiki` on the
+  same folder got it back, so after a restore of the folder in the same process a `remember` returned its receipt and the memory
+  was never filed.
+- While the search index is being built, a memory filed by another process before this one looked at the journal is found:
+  `search`, `ask` and `read_note` show it as `pending:<id>` until the index has its note, as they show one still queued. It was
+  found by neither: the entry was closed and its text dropped, and the index being built did not hold its note yet. A memory whose
+  note was deleted (`delete_note`, `delete_folder`, `clear`) or forgotten (`purge`) is never shown again.
+- Journal segment recycling (`prepare`, `finish_recycling`, and `recycle` phase 2) now serializes zeroing and freeing `FLAG_RECYCLING`
+  segments under `prepare.lock` alone, keeping a single global lock order (`admit.lock` -> `append.lock` -> `prepare.lock`): this
+  prevents both AB-BA deadlocks with segment rotation and a race where a stale recycler could zero a segment already claimed by
+  another writer.
+- Concurrency and store hardening: `PassageIndex` guards format initialization inside `BEGIN IMMEDIATE`, moves `-wal` and `-shm`
+  together with a damaged DB (falling back to `:memory:` if any file cannot be moved on Windows), and closes handles before
+  `Wiki.clear()`; `Copy.resolve()` is thread-safe; `WikiStore` prevents unlocked reads from restoring a note evicted by a concurrent
+  delete, rejects duplicate sources in `move_notes` before writing, and preserves `event_at`/`event_day` in `raw_items()`.
+
+## [2.0.0rc1] - 2026-11-23
+
+### Upgrading from 1.x
+
+- From 1.x there is nothing to do: this version opens a 1.x wiki as it is, and makes its journal the first time `remember` (or a purge)
+  needs it. A major version, because the wiki's folder changes in a way 1.x does not know: from then on `.llmw2/format` says `2`.
+- To open the same wiki with a 1.x again (going back, or two versions on one wiki), first let the queue of `remember` empty: `status`
+  with `queue` and `failed` at 0 (it says so in its warnings while entries wait). Otherwise a 1.x does not know the journal: its
+  `purge` does not take out the entries still queued, which this version files when it opens the wiki again (a memory forgotten comes
+  back), and its `delete_note` leaves their text in the journal's segments. A note a 1.x deletes stays in this version's search index
+  until its next sync (a look at the files that changed, at the next search). Locks are shared, so a 1.x and this version on one wiki
+  at the same time still exclude each other; the rest of what 1.x does not know (the undo log, the trash) it leaves alone, and the
+  restore of an interrupted section here compares the files with what it saved and leaves alone what a 1.x changed meanwhile. Going
+  back also leaves one error in the `check` of the 1.x, on the form of the log alone: this version writes `log.md` oldest first, and
+  a 1.x adds its new day at the top, so its rule "log days are not newest first" fails (nothing is lost; this version reads that log
+  with warnings: days out of order, one day under two headings).
+- `.llmw2/format` holds the format of the wiki's folder, one integer, written when the journal is born. A version opens a folder whose
+  format is at most its own (no file: format 1, a 1.x folder) and refuses one that says a newer format, or whose file holds no format
+  number (`BundleFormatError`, nothing changed): from this version on, an older release never writes over a newer wiki. A read of the
+  file that another program holds (an antivirus, an indexer) is tried again for a moment, then its system error is raised as it is.
+  The format is looked at when a `Wiki` opens: a process already open does not see a format written after it. 1.x does not read the
+  file, so for it the step above stays.
+- MCP clients: while the search index is being built (once per wiki: its first search by this version, or after the index file
+  is lost), the `search` tool adds after its hits one more text that is not a hit ("search index being built (N of M notes): the
+  results may be partial") and a `partial` field beside `result` in its structured content. A client that reads every text of the
+  result as a hit in JSON skips that one, or reads the structured content.
+- The entries of the journal carry one more field, `boot` (the machine's boot and the seconds since it began, see `oldest_s` below):
+  an addition, which this version reads when it is there and does without when it is not (an entry written before it); the format
+  of the folder stays `2`.
+
+### Added
+
+- Every write section of the bundle is a transaction (`llmw2.bundle.txn`): the image of each file is saved in an undo log, made durable,
+  before the file changes; when the section ends the files are flushed, a commit record is made durable and the log is emptied. A
+  section that raises, or a process that dies in it, leaves the wiki as it was before the section; the next one to open the wiki puts it
+  back. What somebody else wrote after the crash (an older version of the library, a hand edit, git) is not overwritten, except in the
+  paths a filing declares in one record (a new file, a file appended to, such as `log.md`): there the undo removes the file or cuts to the
+  length it had, so lines an older version of the library appended after the crash, before this one's first lock, are lost with the
+  section's own. In every other path it is listed by `check`. `.llmw2/journal/` has its own `.gitignore`. A section that moves or deletes whole folders (`rename_root`, `merge_roots`,
+  `delete_folder`, `clear`, a batch's tidy) is not covered and writes as it did: a process that dies in one leaves it half done, as in
+  the release before, and `check` lists what it finds. Each document filed now costs a few more flushes of the
+  disk (about +45 ms on NTFS in the library's own timing).
+- A note's delete declares, before its first write, the images of every file it rewrites or deletes and the length of `log.md` in one
+  record of the undo log (as a filing declares what it makes): one flush for them all instead of one for each, the same files and
+  folders durable before the commit. What somebody else wrote after a crash is still left alone and listed by `check`.
+- `Wiki.remember(text, *, title, key, fields, author, at, timeout) -> Receipt`: the text is kept in the journal the moment it is asked, and a
+  thread of the process (the filer, started by the first `remember`, `drain` or `_start_filer`; `Wiki()` starts none) files it with the
+  same steps as `ingest`, with the models of the `Wiki` of the process that asked last (each `remember` tells the filer before its
+  entry is written, so an idle filer started by another `Wiki` on the same folder does not file that entry with the other one's models). The `Receipt` (`id`, `key`, `at`, `state`, `note`, `wait(timeout)`) is read from the journal at each access;
+  `status()` is a dict with a fixed set of keys and no `check()`; `drain(timeout)` returns when what was written before the call is done
+  (`TimeoutError`, `FilerError`); `close()` stops the filer: it waits for the section the filer is in (with real models, the routing
+  and the writing of a note happen there), not for an entry it is still preparing (the summary, before the wiki's lock): nothing of
+  that one is written, not even when its model call ends after the close, and it stays first for the next holder of the lease, which
+  files it once; the filer's thread ends with that call, holding the lease until then. So in a process that lives on after the close
+  (a wiki opened again, a server that swaps its wiki) the queue does not move until that call ends or times out, and a summary that
+  comes back after the close is thrown away: its cost is spent for nothing. `QueueFull` and `DiskFull` refuse an entry before anything is written. The key
+  is the one given, or `text:<sha256 of the text>` (so a retry of the same text is the same memory, and a retry after a crash finds the text
+  already filed: this is the one difference from `ingest`, which does not deduplicate a text with no origin). `at` (a datetime with a
+  time zone) is kept as `event_at`, a top-level key of the raw copy's front matter, in UTC with microseconds; it is outside the hash, a
+  raw copy without it is byte for byte what it was, and the release before reads and checks a copy that has it. The same text with another `at` is
+  "unchanged": no model call, the new time in the journal and in a "Seen again" log line. A process that dies after a section committed and
+  before the journal was told is recovered by the next one: the commit carries the entry's id and what was done, and recovery writes the
+  `F` record before the undo log is emptied.
+- `llmw2.bundle.filelock.FileLock`: an exclusive lock on a file across threads and processes that waits in the kernel, with a timeout.
+- `llmw2.bundle.journal.Journal`: the journal where `remember` keeps an entry the moment it is asked. Segments of 16 MiB in
+  `.llmw2/journal/`, filled with zeros that were written, so that an append is one write inside blocks that exist and the ack,
+  `fdatasync` (`os.fsync` on Windows) of the segment, is one device block; a header with a version, the number of the segment, a new
+  salt at each reuse and the id of the node; a CRC for each record over the salt, the order number and the content (a record of an
+  earlier use of the segment is never read as new); reading stops at the first record that is not valid, and a torn tail after a crash
+  is told from a fault in the middle (a record not valid before a flush limit that a valid record after it declares), which `check`
+  reports and nothing is appended over. Processes share the flush (group commit across processes). A record is never rewritten: a
+  segment is reused only from the oldest, after the entries it holds that are not done (open, or given up) were copied forward with
+  their state in one record each, and its used bytes are written over with zeros first. The reuse reads the journal once for the
+  lot, and again before a copy only when another writer moved the shared tail or the last copy did not start where the read or the
+  copy before it ended; a copy that a tombstone written meanwhile made pointless (by a writer that does not share the tail hint too:
+  another Windows session, another `/dev/shm`) is named on that tombstone (an `F` record with the ids it forgot) before the segment
+  of the original is zeroed, by whichever process reuses it (the journal says which copies came after their tombstone, so a crash
+  before the record loses nothing), and no reader takes it up; a tombstone copied forward before its purge completed keeps the segment of the original
+  (`seg`), so that a reader of the copy alone does not forget an entry of the same key remembered after it. The release before this
+  one leaves both alone with the rest of the journal. An entry and the records of its state are admitted only while the entries not
+  done fit in half a segment (`QueueFull`, `FailedBacklog` for entries given up; `InputError` for one entry larger than that, which
+  goes in as a file). A journal of a newer format is read and written by no older version of the library (`JournalVersionError`).
+- On macOS the journal's acknowledgement is `F_FULLFSYNC` (plain `fsync` there hands the data to the drive, which may keep it in
+  its cache), so an acknowledged entry survives a power loss there too; the same for a segment that is made, zeroed or numbered,
+  and falling back to `fsync` on a file system that does not know it. The records of the undo log go through the same flush, so on
+  macOS they are `F_FULLFSYNC` too. Linux and Windows flush as before. The latency of the acknowledgement on macOS is not measured.
+- `Wiki.log(limit)`: the last lines of `log.md`, newest first.
+- `Wiki.purge` forgets what `remember` kept under the key too: the entries of the journal with that key (queued, filed or given up:
+  a purge is also the call that frees the place of an entry given up) close for good, and the receipt says `forgotten`. The key of
+  a `remember` is `Receipt.key`: the key it was given (its raw copy's origin, "remember::<key>", is taken as well) or, without one,
+  "text:<sha256 of the text>", which now also takes out the raw copies of that text saved with no origin. Before anything is deleted
+  a tombstone is made durable in the journal, with the hash of the key and never the key; after the files, the undo log is zeroed
+  whole (`txn.wipe`), and the vectors of texts no longer in the wiki go in the same purge (their pages zeroed). The journal's part,
+  the seal of the segment in use, the reuse of every segment before the next one (zeroed, what is not done in it copied forward
+  first) and the `O` record that completes the tombstone, is never done in the call: the filer of the process that holds the
+  journal's lease does it at its next look, and a process with no filer (a script, the command line) does it when its `Wiki`
+  closes, if the lease is free. So the call does not pay the seal, nor the segment made in its place (16 MiB of zeros on Windows,
+  the first time), and the text stays in the journal until then (a moment with a filer running; until the close without one; with a
+  process that dies first, until the next filer). `Purged.entries` counts the entries forgotten and `Purged.pending` names what
+  still holds some of it: always `journal`, and `index` when a reader of another process holds the WAL of the search index for
+  the whole `FORGET_WAIT` (30 s, one wait in all). The filer completes at a later look what it could not (its delay doubles, as
+  for an entry that failed), a purge cut by a crash is taken up the same way, from the hash (the raw copies still there say which
+  key it was; only when the tombstone does not say its files were done, so an ordinary purge pays no scan of the raw copies), and
+  a purge of a key whose files are done already does nothing more and returns None. `llmwiki2 purge` completes the journal
+  before it prints (a one-off call), prints the entries forgotten and exits with 3 when something is still pending. After a purge
+  whose journal is completed, the text of the document is in no file of the wiki's folder; what a disk keeps of blocks written before is out of reach of a file and is not promised. The first purge of a wiki that
+  never used `remember` makes its journal (three segments, 48 MiB of disk, once: space, not wear that comes again). The release
+  before this one does not know the journal: it leaves `.llmw2/journal/` alone, and its `purge` does not forget the entries queued
+  there, which this version files later (see "Upgrading from 1.x"); a tombstone left open is completed by the next purge or filer of
+  this version.
+
+- `Problem.severity` (`"error"` or `"warning"`). `check` now also reports, as errors, a raw copy that no note (nor archived version of one) cites and a
+  temporary file an interrupted write left anywhere in the bundle, and, as warnings, a See-also entry the note it points to does not have back and a
+  note that no line of `log.md` names. A wiki written before may have such warnings (a wiki made by hand or by an older version): `llmwiki2 check`
+  reports them and exits 0. The one-sided See-also entries are said one by one up to 10, then in one warning that counts the others
+  (`check.SEE_ALSO_SHOWN`): a 1.x wiki of 50,000 notes, upgraded, has tens of thousands of them, harmless links that go one way.
+
+- `search` finds what `remember` keeps before it is filed, in every process on the wiki: an entry of the journal whose note the index
+  does not have yet is a hit of path `pending:<id>`, titled by its title or its first line, with the start of its text for summary,
+  scored by its words as a note of the index would be (the notes keep their scores; at the same score the note comes first, then the
+  entries in the order they were acknowledged, the same in every process), and `where` holds for its `fields`. It goes once the index
+  has its note, or when a purge forgets its key. `read_note` reads it (MCP, the HTTP API and `Wiki.read_note`); `move_note` and
+  `delete_note` refuse it (it is forgotten with its key). Nothing of it is written in the index. In CROW mode `ask` and `recall` read
+  it too, as the search finds it and as long as a note may be, and may cite it: `Answer.citations` and the `notes` of `recall` can
+  hold `pending:<id>`, which `read_note` reads whole (once the entry is filed, it gives the note it went in, from the journal; for an
+  entry forgotten or not known, the same "no note" as a path with none); in classic mode the answer navigates the folders and does
+  not see it. A search in a wiki with no journal makes none. A search reads the journal when the tail hint the processes of the
+  machine share says it moved, else at most once a moment (as it lists the files): an entry of another process is found at the next
+  search, or after that moment when the hint cannot say. Limits: between the moment a filing puts a note in the index and the moment
+  the searching process reads that it did, the entry and its note may both be hits; when the processes do not share the tail hint, a
+  search in another process may still show an entry for up to that moment (`LISTING_LOOK`, about a second) after a purge forgot it,
+  and no more after it (no byte of the entry stays on disk); `pending:<id>` of an entry filed leads to the note at the path its
+  filing gave, the one there now, also when that note was deleted and another one took its path since.
+- The memory has two more tools: `status`, what `remember` kept that is still waiting to be filed (the dict of `Wiki.status`, read-only),
+  and `forget(key | id, confirm)`, which takes out for good a memory `remember` kept, by its key or by the id of its receipt (also as
+  `pending:<id>`), queued or filed, every version of it, with the notes written from it, as `Wiki.purge` does; it refuses without
+  `confirm=true`, with neither or both, for an id the journal no longer holds (forget it by the key) and for a key nothing was kept
+  under, and returns what `purge` reports, `pending` included. Limit: an id is known while the journal holds its entry, that is
+  while it is queued, and once filed until its segment is reused (a purge reuses them; the process that remembered it knows it
+  longer); the key always works. The same holds for `read_note("pending:<id>")` once the entry is filed: later, the note is read by
+  its path. `pending` is about that key: the same text kept under another key stays. `remember` takes a `key`, which names the memory
+  (the same key with a new text is a new version of it). `Wiki.receipt(id)` gives the receipt of an entry back by its id. With the
+  client's models `forget` runs as a job like the other tools, the `key` of `remember` is the origin of the text, and its result has
+  the `key` it was filed under (the one given, or `text:<sha256 of the text>`), so that a memory given no key can be forgotten too.
+- `status` (`Wiki.status` and the memory's tool) names, in `warnings`, the notes of the filings the process has read that the limit on
+  top-level folders sent to an existing root: with the wiki's models the memory's `remember` answers before the filing, and this is
+  where its deviation is told.
+
+### Changed
+
+- With the wiki's own models, the memory's `remember` keeps the text in the journal and answers as soon as it is on the disk, before any
+  model is called, as `Wiki.remember` does: it no longer waits for the wiki to be free nor for the filing. The result keeps the keys of
+  the release before and their types, with the values of "nothing filed yet" (`action: "queued"`, `note: ""`, `folder: ""`, `related:
+  []`), and adds the receipt's `id`, `key` and `state`: an addition, which a client of the release before reads as it did. The same text again (or the same
+  key and text) returns the first one's receipt; once it is filed, with `action: "unchanged"` and the note and folder it went in, as the
+  release before said for a text the wiki held. `search` finds the memory at once, `recall` reads it and `read_note` reads
+  `pending:<id>`, then the note it went in; its deviation, when the limit on top-level folders sends its note elsewhere, is in the note
+  and in `log.md`, no longer in the result but in the `warnings` of `status` (`remember_file`, `sync_folder` and `rebuild`, filed before
+  they return, still report theirs). A filing that fails is retried, then given up, in the background: `status` says so. When the
+  server ends (the client closes `llmwiki2 mcp`, or `llmwiki2 serve` stops) the server waits up to `CLOSE_DRAIN` seconds (1.5) for what
+  its `remember` queued to be filed, unless another process holds the lease and files it. That bounds the wait, not the exit: the filer
+  then ends the entry it is on (with real models it may take longer), and a stdio client such as the SDK's ends the server 2 s after it
+  closed it. What is left, or cut, stays in the journal for the next process on the wiki: a server killed after it answered loses
+  nothing. With the client's models (`mcp_models` "client" or "hybrid") `remember` still files before it returns, as a job.
+- `delete_note`, `delete_folder` and `clear` take the text of the entries `remember` kept out of the journal too, when a raw copy they
+  delete may hold one (an origin of `remember`, or none, as a text given with no origin) and the journal has entries done: the journal is
+  sealed and the segments before are reused, as a purge completes (what is not filed yet is carried forward), so no file of the wiki's
+  folder keeps the text, as with the release before, where the memory's `remember` did not go through the journal. Raw copies never
+  move, so a note moved or split since its filing is found all the same. The tombstone that asks for it is made durable inside the
+  section that deletes: at its end, from what it deleted, for `delete_note` (a process that dies before the commit has it undone with
+  the section), before it deletes for `delete_folder` and `clear`, which have no undo log; a process that dies once that section
+  committed leaves it to the next one,
+  which seals and reuses the journal (one that dies before costs a seal, never a text kept). It costs a flush of the journal inside
+  the wiki's lock at each delete of a note filed from the journal: milliseconds on an SSD, more on a slow disk. The seal and the
+  reuse are never done in the call: the result says so in a new key, `pending: ["journal"]`, as `Purged.pending` does (the
+  memory's `delete_note` returns it too); the filer of the process that holds the lease does them, and a process with no filer when
+  its `Wiki` closes. The text stays in the journal up to about a second after the answer with a filer running (`FORGET_GROUP`
+  below), until the close without one. Effects: after such a
+  delete the ids of the entries already filed are gone with their segments, so `read_note("pending:<id>")` and `forget(id)` no longer
+  find them (`forget` by key always does); each seal takes a new segment (16 MiB of zeros really written, on every system),
+  and a reuse zeroes the old ones: count it with the purges in the wear of the disk. The deletes of a run share a seal: the filer lets
+  a delete's tombstone wait `filer.FORGET_GROUP` (1 s) and completes with it every other delete's tombstone then open, and it
+  completes them with the journal alone (their section is done: no zeroing of the undo log, no look at the index), so the deletes of
+  other processes do not queue behind it for the wiki's lock and the index; the text stays on the journal's disk up to that second
+  longer. Limit, as before: the index is emptied of the note by the delete itself (the hook of its section; for `delete_folder` and
+  `clear`, the sync after the lock); if that fails, the text stays in the index until its next sync, and no `pending: ["index"]` says
+  so (a purge does). While the journal is sealed, a `remember` may wait for its admission up to its timeout. A note filed from a
+  document with another origin costs the journal nothing.
+- The memory's `delete_note` of `pending:<id>` (a memory not filed yet, as `search` shows it) forgets it as `forget` by that id does, for
+  the clients of the release before that search and delete the first hit; it refused before. The result has the keys of a delete
+  (`notes`, `folders`, `sources`, `archived`, `unlinked`, `pending`), those of `forget` (`entries`, ...), and `forgot`: the
+  `pending:<id>` forgotten. Like `forget`, it takes out every version kept under the memory's key.
+- The memory's `remember` waits for room in a full queue for 1 s (`REMEMBER_WAIT` of `llmw2.memory`), no longer up to 50 s (`WAIT`):
+  a tool call that hangs looks like a stuck assistant, and an agent expects a tool to answer within a second. Then it fails as an error
+  of the tool (`isError: true`), so that a client that judges the outcome by it never counts it as done. Its text is one line that
+  begins with "NOT saved" and tells the assistant what to do: tell the user now that it is not saved yet and when to try again, and call
+  `remember` at most once more in the turn (the description says the same). Its structured content has the keys of the release before
+  (`action: "not_saved"`, `note: ""`, `folder: ""`, `related: []`) with `saved: false`, `retry_after_s`, `queue`, `queue_limit`,
+  `oldest_s` and that `message`; nothing is written. A result that kept the text says `saved: true` ("filed", in its note, is the
+  `state` that comes after). `forget` never waits for the queue. The memory's `status` names no call of the library in its warnings:
+  where `Wiki.status` says that no filer runs and `drain()` starts one, it says that filing resumes automatically and nothing needs
+  doing.
+- The filer of `remember` prepares ahead: while it files an entry, the model calls the next ones need before the wiki's lock (the
+  extraction, the summary) run, up to `concurrency` at once with it (1: one at a time, as before), each in a thread of its own; the
+  sections stay one at a time, in the journal's order, whoever wrote the entries. A close does not wait for those calls and nothing of
+  them is written (the entries stay first for the next holder of the lease); an entry forgotten while it is prepared is not filed; an
+  entry that failed is not prepared ahead. What is kept meanwhile: the text and the summary of up to `2 × concurrency` entries.
+  The default of `concurrency` is now 8 (was 4), so batches, the server, and the filer prepare up to 8 documents at once; with local
+  models that handle one request at a time, lower it in settings.
+- The filer keeps its slots busy and asks the route of the next entry while it files one. A preparation starts as soon as a slot frees,
+  in the journal's order, the entry being filed first, also while the filer waits for a slow summary at the head of the queue; up to
+  `2 × concurrency` entries are kept prepared. While an entry's section runs, the route of the entry after it (the classifier's
+  routing, its LLM fallback, `match`, the consolidation) is asked in a thread of its own on the tree that section read; the next
+  section takes an answer only for a request it makes the same, byte for byte, each answer once, and asks again what differs (the
+  section before opened a folder, or added a note the match reads). So every decision is the one the filer makes without it; what it
+  costs is the requests that turn out different. In CROW only, with `concurrency` above 1.
+- The passages index (`passages-v1.sqlite`) stores hashed per-note and per-copy metadata validated against `SearchIndex` (`links` and
+  `docs`, with `RACY_NS` checks and zero plaintext note paths or titles), so the first `ask` with `answer_sources` on an indexed wiki
+  avoids loading the full wiki tree and reads only the selected notes and the notes of winning passages, falling back cleanly to a full
+  tree load when the search index is partial or absent.
+- With a hosted writer at its own address (OpenRouter, OpenAI, Gemini) the parts of a source too long for one call are summarized
+  at once instead of one after the other (same prompts; the notes reach the call that writes the note in the order of the parts).
+  They take no place of their own: each document being prepared holds one place of `concurrency` (a set shared by `ingest`, the
+  server and the filer with what it prepares ahead; a batch has a set of its own), and a part beside the document's own call
+  borrows a free place of the same set, without waiting, for that call only; with none free the parts go in turn. So the parts
+  never add a call beyond the places of that set; what stays outside it is as before: the calls of a section, and a batch running
+  beside the filer. A writer on Ollama, a custom server or a provider's name at another address, which may run one call at a time
+  and queue the others without a byte, asks the parts in turn as before: queued behind its siblings, a part could wait past the
+  client's `timeout` and be sent again. A `Librarian` used on its own asks the parts in turn. A failed part stops the parts not
+  started, and the error raised is the one of the first failed part in the order of the parts (not the first to fail in time): the
+  error asking them in turn would raise.
+- The filer of `remember` files consecutive entries in one session of the store, up to the 50 documents of a plan's batch: the tree is
+  listed whole once for the lot, then only the folders that changed, instead of twice an entry; the session ends when the queue is
+  empty, while a failed entry waits to be tried again, and before a purge is completed. After a document filed alone, the split of its folder looks first at the folder's own
+  listing, and loads the tree only when the folder may hold enough notes to split. A note edited by hand in place, leaving its folder's
+  time as it was, is seen by the next lot. The first lot of a process that takes the filing over keeps what it parses of the tree,
+  so that its second lot does not parse every note again (a session of the store outside the filer, such as a CLI call's, still keeps
+  nothing in its first). From one lot to the next the filer keeps what it read of the raw copies and of the copies
+  each note cites (`OriginIndex`), where it read them all again: the first look of a lot checks every file by modification time, size,
+  inode and change time and parses only those that changed, so a copy or a note changed by hand or by another process between two lots
+  is seen by the next one, as before. The gain is in the lots that ask which notes cite a copy: a new version of a key (states and
+  preferences kept under one key), or a text seen before; a caller that never passes a key gains little. The index stays in the memory
+  of the process that files for as long as it lives, packed as one object a note (its signature and the copies it cites, about 250
+  bytes); with 50,000 notes the working set between two lots is about 40 MB higher, the peak is the same. Any other session of the
+  store still leaves the index empty. The index, in and out of a session, no longer trusts the stamp of a file written in the last two
+  seconds (two writes in one clock tick can leave the same time and size: it is read again the next time), and compares the change
+  time too, as the parse cache of `WikiStore.load` does. Outside a session it lists every folder for the notes, as before, and keeps
+  the listing, so a note added and then deleted between two sessions is no longer taken as citing its copies. Any process that opens
+  the wiki may become the filer, and the one that takes the filing over loads the tree first: with processes that live briefly (CI, a
+  process for each task, crashes over and over) filing does less than with one that stays, and a long-lived shared server
+  (`llmwiki2 serve`, or an MCP server that stays up) is the better choice (README, "Many agents, short processes"); what the first lot
+  keeps and the index of the raw copies make that takeover cheaper.
+- A search that another process writes the index under while it reads (a fast filer at every step) reads again inside one state of
+  the file, whatever is written meanwhile, instead of failing after a few attempts with "the search index cannot be rebuilt".
+- A search never waits for the write lock of the search index: a process that writes notes puts them in the index before the call
+  returns, and before the journal is told an entry is filed (it looks only at the files its write changed); a search that finds the
+  index behind the notes writes it only when the lock is free, and otherwise answers from what the index holds, leaving out the
+  notes gone from the folder meanwhile. A search looks at the files of the wiki at most once a moment on the machine: a process takes
+  the listing another process of the machine made a moment ago, when what that listing found is in the index as it holds it (the
+  processes share a few numbers in memory, never on disk; a process of another Windows session, or of another time namespace on
+  Linux, lists for itself, and so does one that finds the name in `/dev/shm` taken by a file of another user, which the tail hint of
+  the journal no longer uses either). A note changed
+  by hand, not through the library, is found by the searches after that moment. A note filed by any process is found at the next
+  search, by its words and, with an embedder, by meaning: the notes looked at by meaning are those of the index, not those of the last
+  listing. The index file keeps which notes its last writes changed,
+  so a search that finds it written by another process reads those rows only, not the state of every note. A batch (`ingest_many`,
+  `rebuild`) puts its notes in once, at its end.
+- An index never built whole (a wiki searched for the first time, a file deleted, damaged or of an older schema) is built in the
+  background, by one process of the machine at a time (a lease, `.llmw2/cache/search-v6.sqlite.build`), in a thread of its own; its
+  lease also says when it began. Every search made meanwhile, in any process of the machine, waits for the build until 4.75 seconds
+  after it began, and never past 4.75 seconds after the search itself began (one that began before the build waits no longer), so a
+  small wiki is answered whole, as by release 1.0.5, and the rest of the five seconds a first search may take is left to its answer;
+  the searches of one process run one at a time, so one queued behind others adds their answers to its time. The bound is on the
+  wait, not on the answer: with many processes starting at once on one machine the answer after the wait can take longer (30
+  processes opening a 5,000-note wiki together on a laptop: one first search of 6.6 s in one run of three), and while the build
+  runs the searches are slower than once it is done (30 sessions on a 5,000-note wiki: search p95 1 to 2.8 s, against tens of
+  milliseconds after): run `llmwiki2 index` first where many users open a wiki that has no index yet. It waits on the lease,
+  never on the write lock of the file, and one whose lease does not say when it began is not waited for. `close` waits for the build
+  it stops 4.75 seconds at most. Past that wait, until the file is built whole, a search answers at once, without reading the notes
+  or waiting for the build, from the notes its lots committed (each lot is durable), the notes the process wrote since its first
+  search (a note it changed or deleted leaves the lot's row) and the entries not filed yet; a hit whose file is gone is left out.
+  Such results say so: `Wiki.search` returns `Hits`, a list of `Hit` as before with `partial` (`Partial`: notes indexed so far, of the
+  notes listed; None once the file is complete); a caller that does not look at `partial` takes such a list for a whole one. The MCP
+  tool `search` adds, after the hits, one more text, "search index being built (N of M notes): the results may be partial", and
+  `partial` (`indexed`, `notes`, `message`) beside `result` in its structured content: a client that reads every text of the result
+  as a hit in JSON (release 1.0.5 gave hits only) meets a text that is not one while the index is being built. The HTTP `/search`
+  adds a `partial` key; `ask` and `recall` end the answer with a line that says the notes read may be incomplete, and `Answer.partial`
+  (and the `partial` key of `recall`) gives the sentence. A CROW `ask` or `recall` whose search finds no note during the build does
+  not walk the folders, as it does once the index is whole: the walk loads the whole tree, the notes the build is reading (on a fresh
+  copy of a 50,000-note wiki with a local model, 128 s before the first model call), so the answer says at once that no note was found
+  and that the index is being built. A search that opens the file while the build makes its tables reads them once made, instead of
+  waiting for the write lock the build keeps for its first lot (it could wait up to 180 s and fail with "database is locked"). Notes
+  changed by hand during the build are seen once the build reaches them.
+  Once the file is marked built (from then on the writers put their notes in themselves) the build lists the wiki once more, waiting
+  for the writers' locks, so the notes written while the file was not built are in it; only then is the file marked complete (`meta`
+  "complete") and the answers are those of the index whole again. A file built whole by an earlier version is completed by one such
+  listing at its first search. A build cut by a crash goes on from the lots it committed at the next
+  search of any process; a file that cannot be written is built by the searches, in memory, as before. `status` says in `warnings`
+  how far the build got.
+- `close` waits for the thread of the build also once the file is marked complete, while the build still closes its connection: a
+  search that read the file complete in that moment no longer lets the build go without it, so no connection of the build stays
+  open after `close` (on Windows the folder of the wiki could not be deleted then, `WinError 32`). The searches answer as before.
+- A search looks at the file of the search index once, at its first step (a `stat`: is it the file its connection was opened on?),
+  instead of at each of its steps: a file replaced by another process (a rebuild), or a fork, is still seen before the search reads.
+- A search whose query quotes an expression or holds a code no longer reads again the notes it looks for them in: a process keeps
+  the texts of the last candidates it read (at most 512), by the hash the index holds for them, and reads only a note whose text
+  changed; a purge drops them in its own process. Limit: another process that had read a purged note keeps its text in memory
+  until newer texts push it out or the process ends; it never serves it, since no note of the index has that hash any more.
+- `search` and `recall` (`ask`) leave out a note another process deletes or moves between the listing of its folder and the
+  reading of its file, and a folder removed the same way, instead of failing.
+- In CROW mode `ask` (`recall`) no longer loads the tree of the wiki: it takes only the notes the search offers, as a load takes
+  them (`WikiStore.note_at`: from what the process parsed of a note, if its file did not change), and loads the tree only when the
+  search finds none and the answer navigates the folders. With `where`, or a `select` step of one's own, it loads the tree as before.
+  What the models are asked, the answer and its citations are the same. What changes is the moment the wiki is read: before, the
+  tree was loaded and then searched, so a note written or moved by another process after the load was left out, and a note merged
+  meanwhile was read as it was at the load; now each note is read as it is when the search gives it. A note another process deletes
+  between the search and its reading is left out (before, it was read as the tree had it), and the reordering may then let in the
+  ninth note. A process that only asks keeps in memory the notes it was offered, no longer every note of the wiki.
+- The order of `search` and `ask`, and the choices CROW's filing makes by words, no longer depend on the process: the scores of a
+  query's words are added up in the order the query gives them, so notes with close scores come in the same order in every process
+  (before, the order of a set, which changes from one process to the next, decided the last bits of the sums). Notes with the same
+  score keep the order of the tree, a note another process filed since the last listing too (before, it came after the notes listed).
+- `WikiStore.load` keeps what it parsed of each note (by modification time, size, inode and change time) between the sessions of a
+  process, from its second session on (as it already did outside a session): a purge, a batch of documents or a filing no longer
+  parses the whole tree again, only the notes whose file changed. Three things to know: the first session of a process (the first
+  purge, every call of the CLI) keeps nothing and pays nothing for it, and the second fills the cache; the process keeps the front matter and text of every note it has loaded, memory that grows with the wiki; and where the
+  system gives no change time (Windows) a note rewritten in place with the same size and its old modification time put back by hand
+  (`cp -p`, `rsync -t`) is not seen until its size or time changes, the limit `scan_notes` has always had.
+- The record of a filing in the journal (`F`, what `Receipt.wait()` returns) names the notes it links to by their ids (`related`),
+  never by title or path, so that a purge does not leave the title of a note in the records of other entries.
+- A purge no longer writes `log.md` whole: each line that names what was purged is overwritten where it stands by a line of the same
+  length in bytes (`* **Verb**: [purged]`, blanks, and ` · by <author>` when the line had one), so the file keeps its size and every
+  other line its place, and the cost of a purge no longer grows with the log. A line that links, by the same title, a note that stays
+  (two notes of one topic in two folders) is not taken: its note keeps a line that names it. The undo log keeps the bytes of those
+  lines only, in a file of the trash that is zeroed and flushed before it is deleted (a copy the trash holds of a file a section overwrote is zeroed
+  too, and a trash a crash left with no record is emptied at the next lock). A line too short to hold the marker makes the file be
+  written whole, as before: `Purged.log_rewritten` says so.
+- The cache of the vectors keeps its rollback journal between writes (`journal_mode=PERSIST`): the file is no longer made and deleted
+  at every write of vectors. It holds hashes and vectors, never a text, and a purge cuts it to nothing, with the vectors of the texts
+  no longer in the wiki.
+- The undo log of a section holds no text: a rewritten file's image is kept as a hard link in `.llmw2/journal/trash/` (a copy where the file
+  system has no hard links), emptied when the section ends; a record of appended lines holds their length and hash, not the lines. A filing
+  declares in one record the raw copy and note it makes and the index and log it appends to (`WikiStore.declare_filing`), and so pays one
+  flush for them instead of four. On POSIX the log is a preallocated segment of the journal's format (a new salt for each section, a CRC for
+  each record, `fdatasync`, never truncated); on Windows it stays a file of lines.
+- `rebuild` opens no undo log for each document: a durable mark in `.llmw2/journal/` says it is running, it is taken away when the rebuild has
+  run to the end, and `check` reports a rebuild that did not finish (it is run again from the start). The mark is made before anything is
+  deleted, and what the rebuild wrote is flushed (`os.sync()` on POSIX, every file elsewhere) before the mark is taken away.
+- `WikiStore.lock()` is a `FileLock`: on Windows the wait is in the kernel and no longer a poll every 10 ms (an older version of the library
+  locks the same byte, so the two still exclude each other).
+- `log.md` is written in the order the changes came (oldest first, titled `# Wiki log (oldest first)`), and a line is appended at the end
+  instead of the log being read and written whole: the cost of a line no longer grows with the log. The heading of a day is the real
+  date; a clock that jumped back leaves headings out of order, which `check` reports as a warning, not an error. A log of an older version
+  is turned around once when the wiki is opened. The OKF §9 example shows the newest first (§9 gives no rule on the order); the README says so. An older version of llmw2 that
+  writes into a wiki already turned around adds its lines at the top.
+- `llmwiki2 check` and `GET /check` tell warnings apart: the command prints them with `warning:` and exits with 1 only for errors.
+- A split's moves and its "Split" log line are one section: if the split fails half way nothing is moved and the line says 0 opened.
+- A folder's `index.md` gets the entry of a new note appended instead of being written whole: the cost of a note no longer grows with the folder.
+  The new entries stand last until the next full write, which any other change of the index (an entry that changed, a note that left, a
+  subfolder) does, in order, as before.
+- `search` and `ask` keep the BM25 index of the wiki in a file of the bundle (`.llmw2/cache/search-v6.sqlite`, a cache: delete it and
+  the next search builds it again), shared by the processes on the wiki: a search lists the files (their time and size, nothing read)
+  and reads only the notes new or changed since, by this process or another one, so a process no longer reads every note at its first
+  search; `where` filters on the `fields` the index keeps, with no note read (the notes are grouped by their `fields` once, until the
+  file changes, so that any `where` judges only the distinct ones). The scores and the ranking are exactly those of an index built
+  whole. A build writes the notes in large lots, so that it rewrites each page of the postings fewer times; `import llmw2` does not
+  load the index, the first `Wiki` does. After the upgrade the first search of a wiki builds the file once: on a large wiki it is
+  slower than the first search of the release before, which kept the index in memory, and it writes the file; after it, every
+  process opens the index without reading the notes again. Each process keeps one connection to the file (WAL, `synchronous=NORMAL`, a
+  checkpoint every 16,000 pages), tied to the file and to the process; deleted rows are zeroed (`secure_delete`), and a purge cuts the
+  WAL to nothing and deletes the files put aside as damaged (`.bad`). A damaged file is put aside and built again, and a file with views
+  or triggers (a wiki received from
+  someone) is not trusted and built again. The release before ignores the file. `where` is a filter, not an access control.
+  On Windows the folder of a wiki cannot be deleted while a `Wiki` that searched it is open: `close()` it first.
+- A purge waits `FORGET_WAIT` (30 s) in all, whatever it waits for: the wiki's lock in each of its sections and in the filing again of
+  the documents of a fused note, the locks of the search index and of the vectors, the readers of the index's WAL (the journal is not
+  waited for: the filer completes it); the work does not count. What is not done in that time is said, not waited for: `Purged.pending` also names `files` (another
+  writer held the wiki all along: only the tombstone is written, and the filer or the next purge does the rest from its hash, as for a
+  purge cut right after it) and `undo` (the undo log is not zeroed yet); the documents not filed again in time are in `stopped` and keep
+  their raw copies, as when a model fails. On Windows a `FileLock` wait with a limit is in the kernel's queue with the waits with no
+  limit (an overlapped `LockFileEx`), so writers that keep waiting for the wiki do not pass over the purge. The index's lots wait for
+  its lock until one deadline. The sections of a purge no longer make the index look at every file: its own look, within
+  the wait, takes in what it changed. `dry_run` waits as before. A batch that made no folder no longer takes the lock at its end.
+- `delete_note`, and the section of a purge that deletes, no longer read the wiki whole once its search index is complete: the index
+  file keeps the paths each note links to and the raw copies it cites (schema 6: `search-v6.sqlite`, built once in the background as
+  any new index), so under the wiki's lock the wiki is listed (each file's time and size, nothing read) and only the note's folder,
+  the notes the index holds as linking to it or citing its raw copies, and the notes whose file the index has not read as it is now
+  (new, changed, or written in the last two seconds) are read; the same notes change, the same way, a note edited by hand a moment
+  before included. On a wiki of 5,000 notes, measured in one window with the release before on a loaded machine, a `delete_note` in a
+  process already started took about 260 ms against 630, and the first call of a new process about 440 ms against 6.8 s; a purge
+  about 360 ms against 5.9 s, and 470 ms against 5.3 s in a new process; at 50,000 notes a `delete_note` about 620 ms against 5.9 s, and 1.1 s against about 3 minutes for the first call. On a small wiki (157 notes), where the tree costs little,
+  the writes that make the delete safe show: about 140 against 100 ms (the first call about the same, 190 against 200); they are
+  some eight flushes of the disk (the records of the undo log, the files at the commit, the tombstone of the journal), the price of
+  the recovery after a crash and of forgetting without traces. A delete's process now holds the index's state of the notes, as a
+  search does (about 29 MB at 50,000 notes). While the index is not complete (its first build), or cannot answer, a delete reads the
+  wiki as before: before the lock, the section listing again only the folders changed meanwhile, and the store deleting on that copy
+  (a delete loads the tree once and looks at it again under the lock; `delete_folder` once). A note edited in place by hand meanwhile
+  is read again before it is written; a link to the deleted note added that way in that moment stays, as in a batch. How many
+  processes of the machine read the wiki outside its lock at once is bounded by the memory: each takes one of N places
+  (`.llmw2/read-<i>.lock`), N being half the physical memory free when it starts (`READ_SHARE`: the other half stays to the rest of
+  the machine, so the reads never take all that is free) over the cost of a read, the notes of the search index times
+  `READ_BYTES_PER_NOTE` (7 KiB, from the memory a read took at 5,000 and at 50,000 notes); a process with no place reads under the
+  lock, as before.
+- The restore of an interrupted filing tries again for a moment, too, the deletion of a note the filing had made, as a deletion does:
+  a note another program held open (or a process of a release whose reads did not share deleting) was left there, and the entry it was
+  filing went, when filed again, into a second note; the wait is under the wiki's lock, at most about 0.3 s a file.
+- On Windows a note that another process is reading no longer makes a purge or a deletion fail ("the file is used by another
+  process"): the library opens the files of the wiki for reading shared for deleting too (`FILE_SHARE_DELETE`, as any open file is on
+  POSIX), and a deletion that finds a file another program holds open is tried again for a moment, as a replace already was. A replace
+  of a note another process holds open still waits that moment and then fails, as before (Windows does not replace an open file).
+  That moment (about 0.31 s a file at most) is waited under the wiki's lock and outside a purge's wait: with N files held open by other
+  programs the lock is held up to N times that. Where a deletion is the old kind (FAT/exFAT, SMB, Windows before 1903) a file deleted
+  while open stays listed until it is closed: reading the wiki takes it as gone, as a note deleted since the listing.
+- `Wiki.remember` waits for room in a full queue 0.2 s by default (`timeout=REMEMBER_WAIT`), then raises `QueueFull`; it waited with no
+  bound. A loop that counted on that wait to slow down to the filer's pace (an import made of `remember` calls) now gets `QueueFull`
+  instead: pass `timeout=None` to wait as before, or give the documents to `remember_file` or `ingest`, which do not go through the
+  queue. 0.2 s is the p99 the acknowledgement is held to: a caller under the rate the filer keeps up with never waits that long, and one
+  over it hears so at once instead of hanging (a dialogue turn, a node's callback, a tool call). `QueueFull` begins with "NOT saved" and
+  carries `queue`, `queue_limit`, `oldest_s` and `retry_after_s`: the queue over the rate this process saw entries filed at in the last
+  minute once it saw 5 filed or, in a process that saw fewer (a new MCP session), over the rate the last 20 filings in the journal took
+  (their `ms`); with neither (the first refusals of a flood), one entry each as long as the oldest open one has waited, since the
+  sections file one at a time; None only when nobody files (`reason` "stall") or no entry is open. `oldest_s`, there and in `status`,
+  does not follow the wall clock: each entry records the boot of
+  the machine it was acknowledged in and the seconds since that boot, by a clock the wall clock does not move (Windows: the boot
+  counter and `GetTickCount64`; Linux: `boot_id` and `CLOCK_BOOTTIME`, sleep counted), and its age in the same boot is that clock's
+  difference, in any process. So a clock set back or forward (a robot that finds the time again, a laptop's clock corrected) no longer
+  gives an age of hours nor the warning "the oldest entry has waited". In another boot, on a system with neither clock, or for an
+  entry written without it, the age trusts the wall clock once (its age when the process first read it, then the monotonic time
+  since). The journal keeps `at` as the wall clock gave it. A caller waiting for room looks at the journal's shared
+  tail hint every 50 ms, with no system call, and reads the journal only when it moved (and once a second for a writer the hint does not
+  show), where it read it every 50 ms whatever happened, scanning the segments' headers each time. The room is checked again under a
+  lock of the journal that only these entries take (`admit.lock`; the filer's records never wait for it), against the tail: with no
+  read when the shared tail hint says nothing, or too little to fill the queue, was written since, else after reading to the tail. So
+  callers of several processes no longer pass the limits together: 50 processes kept 275 entries for a limit of 256, and the limit in
+  bytes (half a segment) could be passed in the same way. That lock is waited for only until the wait for room ends, and 50 ms more
+  (`ADMIT_MARGIN`): a caller behind a long line of others is refused then, nothing written, with the true reason: `QueueFull.reason`
+  "busy" and "the queue is not full: the journal's admission was held ... by other writers (other entries being saved, or the journal
+  being sealed after a delete or a purge)"; over MCP, "the memory was busy saving other memories", never "still filing N", which reads
+  as a full queue. `reason` is "full", "share", "busy" or "stall". The flush of the acknowledgement is not bounded (it is the
+  durability), so a call can still last a little longer than `timeout`: under overload (30 to 50 sessions writing with no pause),
+  6 to 34 calls in about 600 took over 1.1 s, 2.5 s at most, where the release before made a caller wait up to 3 minutes in the same
+  case. A purge does not go through the queue's limits: a full queue never refuses or holds it.
+- The last places of `remember`'s queue are kept for the writers that keep few entries waiting: a writer that keeps `QUEUE_LIMIT // 8`
+  entries of its own not yet filed (32 of 256) does not get the last `QUEUE_LIMIT // 8` places (it stops at 224 of 256); one that keeps
+  fewer may fill the queue to the limit. A writer is a process and, in it, the author a call declares: `author=`, else the one in force
+  (`X-Author` of `llmwiki2 serve`; over MCP `X-Author`, else the client's name from the handshake, else its `User-Agent`), else the
+  `Wiki`'s; the calls of a process that name none are one writer. So a job that writes faster than the filer (an agent, a script,
+  another MCP client, an import), or several already busy, leave 32 places to a person, who needs a few, in another process or in the
+  same one (a server, an app) when the two name different authors; a writer alone (a robot) still has 224. A process counts the entries
+  each of its writers wrote that are open in what it read of the journal, in memory: nothing new is written in the journal. A job alone
+  now stops at 224: with the default wait it gets `QueueFull`, whose message names the writer that keeps that many, and whose
+  `retry_after_s` is the time until that writer gets a place again (the queue under its 224, or its own entries filed down under 32,
+  whichever comes first, at the filer's pace), not the time to empty the whole queue; `timeout=None` waits for its place. Limits: the author is declared, not verified, so the share guards against a writer that fills the queue by
+  mistake, not against one that means to: a job that names another author for each entry stays a writer that keeps few and fills the
+  queue to the limit. A person and a job of one process that name none, or the same one, are not told apart, and so are HTTP clients
+  that name none and send the same `User-Agent` (over MCP the name falls back to it when the session kept no client name, the usual
+  case with `llmwiki2 serve`); the same author in two processes is two writers; after a restart a process counts from zero, so a job gains
+  up to 31 places more; a new job's first 31 entries count as few, and may take places of the 32 kept until it keeps more. Under a
+  limit of 8 there is no share.
+- What a process keeps of the folders between two looks at the files of the wiki (the listing a search does at most once a moment)
+  holds no object per note but its name, its path and three numbers: about half the memory it took, in every process that searches.
+- The flat routing Choice is asked once per document: when the limit of top-level folders (`max_top_folders`), or a rebuild, sends a
+  note to the likeliest top-level folder, that folder comes from the answer `route` already got for the same request (the same
+  note, instructions and folders) instead of a second classifier call. No decision changes; a request that differs (the tree
+  changed in between) or one that failed is asked again. The answers are kept for the document being filed only (for the note
+  being looked at, in a routing audit). In the `remember` path of a wiki at the limit this is one call less for each note the
+  limit sends elsewhere (3 to 4% of the classifier's calls on a corpus that fills the limit).
+- CROW asks the match and the See-also questions of a new note in one classifier request (`crow.joint_match_relate`, env
+  `OKF_JOINT_MATCH_RELATE`, on by default): `match` sends, with its own questions, the relate questions of the note the document
+  becomes if nothing is merged (the notes `relate` will be given, found as it finds them: the notes of the match and of the folder,
+  cut as it cuts them, and the notes sharing rare values with it, counted as they will be once it is written), and `relate` takes
+  those answers when it reads the same state (a new note's title, summary and body are the document's). A note the request did
+  not cover is asked in a request of its own, as is the whole `relate` of a merged note. One classifier call less for a new note;
+  with a hosted classifier its cost per document falls to about 0.85 of what it was (the state is sent once instead of twice). With
+  a small local classifier it saves calls but not time, so it can be turned off: `false` asks match and relate apart, as before,
+  with the same decisions. A request of the two kinds has op `match+relate` in the usage log, with the match questions under keys
+  `m*` and the relate questions under `r*`. A classifier that answers a question the same in any request takes the same decisions;
+  custom steps whose `match` or `relate` is not CROW's own ask as before. The setting is not part of the decision hash.
+- A hosted classifier that takes few questions per request ("questions must be an object of 1..16 questions") gets a longer
+  batch of Noul questions in halves until each part is taken, as the local server's "1-64 fields" refusal already did; before,
+  such a refusal sent the step to the LLM.
 
 ## [1.0.5] - 2026-11-17
 
@@ -465,6 +1316,8 @@ The first release of the `llm-wiki-v2` repository, built on Google's Open Knowle
 - The package and module are named `llmw2` and the command `llmwiki2`.
 - Dropped the OKF fork (own document parser, no viewer, no reference agent) and the Bifrost gateway.
 
+[2.0.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.0
+[2.0.0rc1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.0rc1
 [1.0.5]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v1.0.5
 [1.0.4]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v1.0.4
 [1.0.3]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v1.0.3

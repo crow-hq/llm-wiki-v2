@@ -1,9 +1,14 @@
 # Copyright 2026 Federico Cesarini, Marco Sassarini
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Blind from spec-revisions-replace-2026-10-09.md: `revisions = "replace"`, a revision replaces the note and the old body is archived."""
+"""`revisions = "replace"`: a revision replaces the note in place and archives the previous body."""
 
 from __future__ import annotations
+
+__copyright__ = (
+    "Copyright 2026 Federico Cesarini, Marco Sassarini. SPDX-License-Identifier: AGPL-3.0-or-later. "
+    "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
+)
 
 import hashlib
 import logging
@@ -1257,7 +1262,7 @@ def test_historical_question_adds_the_archived_note_right_after_its_note(bundle:
     assert answer.notes == ["finance/pricing-tiers.md", archived.lstrip("/")]
     prompt = answer_prompt(llm)
     assert "Price is 120 per unit." in prompt and "Price was 100 per unit." in prompt
-    assert prompt.index("Price is 120") < prompt.index("Price was 100")
+    assert prompt.index("Price was 100") < prompt.index("Price is 120")  # by path, the first one ranked last
     assert answer.citations == [archived.lstrip("/")]  # the archive's path is a valid citation
     [call] = [c for c in classifier.calls if c[0] == HISTORY_OP]
     assert call[1] == QUESTION and list(call[2]) == ["q"]

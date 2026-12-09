@@ -24,6 +24,11 @@ from pathlib import Path
 _PLACEHOLDER = re.compile(r"\{\{\s*([\w/]+)\s*\}\}")
 _HEADER = re.compile(r"\A<!--.*?-->\r?\n", re.DOTALL)
 _PACKAGE = resources.files("llmw2.agents") / "prompts"
+# the templates only some configurations read: not in `fingerprint`, so the hash of the others stays what it was; `decision_hash` takes
+# each where it is read: the one of `answer_reasoning` when the option is on, the questions about update arcs in CROW mode
+ANSWER_REASON = "researcher/answer_reason"  # `answer_reasoning`: put after the answer's template
+UPDATE = "classifier/update"  # CROW: what the match asks about the notes a new document may change (`agents.arcs`)
+OPTIONAL = frozenset({ANSWER_REASON, UPDATE})
 
 
 class Prompts:
@@ -42,8 +47,9 @@ class Prompts:
         return text
 
     def fingerprint(self) -> str:
-        """First 12 hex chars of a sha256 over the text of every template as `load` resolves it (overrides included)."""
-        text = "\0".join(f"{name}\0{self.load(name)}" for name in self.names())
+        """First 12 hex chars of a sha256 over the text of every template as `load` resolves it (overrides included), but those of
+        OPTIONAL."""
+        text = "\0".join(f"{name}\0{self.load(name)}" for name in self.names() if name not in OPTIONAL)
         return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
     def render(self, name: str, /, **values: object) -> str:

@@ -12,9 +12,11 @@ import pytest
 
 from llmw2 import CLASSIC, Candidate, InputError, Item, LocalFolderSource, Origin, Source, StepContext, Wiki, WikiConfig, sync
 from llmw2.agents.librarian import IngestResult
+from llmw2.agents.reading import room_of
 from llmw2.agents.state import source_state
 from llmw2.bundle.files import sheet_sources
 from llmw2.bundle.sheets import BRIEF_ROWS, brief, parse, rows_for, sheet_text
+from llmw2.config import PROMPT_ROOM
 from llmw2.models.usage import UsageTracker
 from tests.wiki.fakes import ContentLLM
 from tests.wiki.office_files import docx, odf, ods_table, p, xlsx
@@ -258,6 +260,18 @@ def test_the_researcher_gives_a_sheet_note_the_rows_of_its_raw_copy_and_leaves_o
     assert "# See also" not in given[0].body.split("Rows of the sheet")[1]
     assert given[1] is notes[1]
     assert wiki.store.read(sheet.note).body == notes[0].body  # the file itself is untouched
+
+
+def test_the_rows_of_a_sheet_keep_to_what_the_notes_and_the_question_asked_leave(tmp_path: Path) -> None:
+    wiki = make_wiki(tmp_path / "w")
+    sheet = wiki.ingest_file(workbook(North=3_000), "sales.xlsx")
+    wiki.cfg.llm.read_chars = 16_000
+    asked = "How much in North-2? " + "And then? " * 300  # a long question, as a chat's
+
+    (given,) = wiki.researcher()._with_rows("How much in North-2?", [wiki.store.read(sheet.note)], asked)
+
+    assert "Rows of the sheet" in given.body
+    assert PROMPT_ROOM + len(asked) + room_of(given) <= 16_000
 
 
 def test_the_researcher_skips_sources_it_cannot_read(tmp_path: Path) -> None:

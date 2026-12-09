@@ -25,7 +25,7 @@ const LLM_PARAMS = [
   ["seed", "Seed", "A number sent with every request: providers that support it answer the same prompt the same way. Empty: none.", ""],
   ["pin_provider", "Providers (OpenRouter)", "Comma-separated, such as DeepInfra, Novita: only these answer, in this order, and a call fails when none is up. Empty: OpenRouter chooses.", "", "text"],
   ["timeout", "Timeout (seconds)", "How long to wait for one reply before it fails. Raise it for a slow local model.", 'min="1"'],
-  ["read_chars", "Characters per call", "Most characters one request to the model may hold, text and rules together. A longer document is read in parts. Empty: automatic, by provider (100000 on OpenRouter, OpenAI and Gemini; 16000 on Ollama and custom servers).", 'min="8000"'],
+  ["read_chars", "Characters per call", "Most characters one request to the model may hold, text and rules together. A longer document is read in parts. Empty: automatic, by provider (100000 on OpenRouter, OpenAI and Gemini; 16000 on Ollama, lowered when the model's num_ctx is smaller, about 11200 for 4096 tokens; 16000 on custom servers).", 'min="8000"'],
 ];
 const CLF_PARAMS = [
   ["classifier_timeout", "Timeout (seconds)", "How long to wait for one decision; a slower one is dropped and the LLM decides.", 'min="0.5"'],
@@ -60,8 +60,10 @@ export async function loadSettings() {
 // In this page's memory only, never stored: it may hold a key being typed.
 let pending = null;
 
-// `onSaved` runs after a save, with the new settings view; `said` is shown in the status line.
-export async function showSettings(onSaved, said = "") {
+// `onSaved` runs after a save, with the new settings view; `said` is shown in the status line. `want` comes from the page's
+// address (#/settings?provider=ollama&then=explore): `provider` is chosen on the form if it can be (nothing is saved until Save),
+// `then` is the page to open once a save leaves the wiki ready.
+export async function showSettings(onSaved, said = "", want = {}) {
   const view = $("#view");
   view.className = "";
   const s = await api("/settings");
@@ -231,11 +233,11 @@ export async function showSettings(onSaved, said = "") {
     $("#models-hint").textContent = "Asking the provider for its models…";
     try {
       const { models } = await post("/settings/models", changes());
-      if (ticket !== asked) return;
+      if (ticket !== asked || !$("#models-hint")) return; // asked again, or the form was left meanwhile
       fill(models);
       $("#models-hint").textContent = models.length ? `${models.length} models available now: type to search.`
         : "The provider did not list its models (a key may be needed): these are our suggestions.";
-    } catch { if (ticket === asked) $("#models-hint").textContent = ""; }
+    } catch { if (ticket === asked && $("#models-hint")) $("#models-hint").textContent = ""; }
   };
 
   $("#provider").onchange = () => { keep("llm"); load("llm", provider.value); sync(); refreshModels(); unsaved(); };
@@ -252,6 +254,10 @@ export async function showSettings(onSaved, said = "") {
     unsaved();
   };
   $("#api_key").onchange = $("#base_url").onchange = refreshModels;
+  if (want.provider && want.provider !== provider.value && s.providers[want.provider] && !locked("provider") && !pending) {
+    $(`#provider input[value="${want.provider}"]`).checked = true;
+    keep("llm"); load("llm", want.provider); unsaved();
+  }
   sync();
   refreshModels();
 
@@ -272,10 +278,11 @@ export async function showSettings(onSaved, said = "") {
       const saved = await post("/settings", changes());
       pending = null;
       await onSaved(saved);
-      if (!s.ready && saved.ready) { // first run: the wiki can start now
+      if (saved.ready && want.then && /^[a-z]+$/.test(want.then)) { status("✓ saved", "ok"); location.hash = "#/" + want.then; }
+      else if (!s.ready && saved.ready) { // first run: the wiki can start now
         status("✓ saved", "ok");
         setTimeout(() => { if (location.hash === "#/settings") location.hash = ""; }, 800);
-      } else showSettings(onSaved, "✓ Saved"); // the form as saved: keys shown as saved, nothing typed left behind
+      } else showSettings(onSaved, "✓ Saved", want); // the form as saved: keys shown as saved, nothing typed left behind
     } catch (err) { // the server says which key is missing and where it goes: take the user there
       status(`✗ ${esc(err.message)}`, "err");
       if (/Classifier key/.test(err.message)) { $("#advanced").open = true; $("#classifier_api_key").focus(); }

@@ -163,6 +163,8 @@ class SettingsChanges(BaseModel):
     crow_beam: str | None = None
     crow_k: str | None = None
     crow_rerank: str | None = None  # "true" or "false"
+    crow_joint_match_relate: str | None = None  # "true" or "false"
+    crow_fallback_reply_tokens: str | None = None  # tokens; "" for none (the cap of a decision)
     # How each model is called (a number as text, "" for the default)
     temperature: str | None = None
     seed: str | None = None
@@ -325,8 +327,11 @@ def create_app(
 
     @app.get("/search")
     def search(q: str, k: int = 8) -> dict[str, Any]:
-        """The best notes for `q` with no model call (`Wiki.search`): what a search box shows as one types."""
-        return {"hits": [h.to_dict() for h in current().search(q, k=max(1, min(k, 50)))]}
+        """The best notes for `q` with no model call (`Wiki.search`): what a search box shows as one types; with `partial` (the notes
+        indexed so far, of those listed) while the index is being built, when the hits may be partial."""
+        hits = current().search(q, k=max(1, min(k, 50)))
+        out: dict[str, Any] = {"hits": [h.to_dict() for h in hits]}
+        return {**out, "partial": hits.partial.to_dict()} if hits.partial is not None else out
 
     @app.get("/tree")
     def tree() -> dict[str, Any]:
@@ -334,12 +339,13 @@ def create_app(
 
     @app.get("/graph")
     def brain() -> dict[str, Any]:
-        return graph(current().tree())
+        wiki = current()
+        return graph(wiki.tree(), wiki.store.source_formats())
 
     @app.get("/note")
     def note(path: str) -> dict[str, Any]:
         try:
-            n = current().store.read(path)
+            n = current().read_note(path)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
         except FileNotFoundError as e:
@@ -457,7 +463,7 @@ def create_app(
 
     @app.get("/check")
     def check() -> list[str]:
-        return [str(p) for p in current().check()]
+        return [str(p) if p.severity == "error" else f"warning: {p}" for p in current().check()]
 
     def editable(request: Request) -> Settings:
         if settings is None:

@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from llmw2 import Origin
+from llmw2.bundle import origin_index as OI
 from llmw2.bundle.document import OKFDocument, OKFDocumentError
 from llmw2.bundle.origin import OriginRecord
 from llmw2.bundle.store import WikiStore
@@ -126,7 +127,10 @@ def assert_matches_reference(store: WikiStore, keys: list[str] = KEYS) -> None:
 
 @pytest.fixture
 def parses(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """The text of every `OKFDocument.parse` call from now on."""
+    """The text of every `OKFDocument.parse` call from now on. A file is trusted by its stamp at once (RACY_NS below 0), as one written
+    more than a moment ago would be: otherwise every file these tests write would be parsed again at each query. Not 0: on Windows,
+    Python 3.11 and 3.12 read `time.time_ns` from a clock of ~16 ms, so a file just written can look written now, or after now."""
+    monkeypatch.setattr(OI, "RACY_NS", -1_000_000_000)
     seen: list[str] = []
     real = OKFDocument.parse.__func__  # type: ignore[attr-defined]
 

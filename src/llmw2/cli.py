@@ -140,6 +140,11 @@ def main(argv: list[str] | None = None) -> int:
     search.add_argument("-k", type=int, default=8, help="how many notes (default 8)")
     search.add_argument("--where", action="append", metavar="KEY=VALUE", help="only the notes whose fields have this value (repeatable)")
     search.add_argument("--json", action="store_true", help="print the hits as JSON")
+    sub.add_parser(
+        "index",
+        help="build the search index and return once it is whole (exit 0): run it after upgrading from 1.x, or on a fresh copy, "
+        "before opening the wiki to many users, so that no search is partial (with an embedder, the notes' vectors are made too)",
+    )
     move = sub.add_parser("move", help="move a note into another folder; its links follow")
     move.add_argument("note", help="the note's path, e.g. finance/pricing.md")
     move.add_argument("folder", help='the folder to file it in, e.g. /sourcing ("/" is the top level)')
@@ -169,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     health = sub.add_parser("health", help="per folder and month: new subfolders and fallbacks per note filed (from log.md)")
     health.add_argument("--min-filed", type=int, default=HEALTH_MIN_FILED, help="fewest notes filed to flag a row")
     health.add_argument("--max-share", type=float, default=HEALTH_MAX_SHARE, help="largest share of new subfolders and fallbacks")
-    sub.add_parser("check", help="lint the wiki (exit 1 on problems)")
+    sub.add_parser("check", help="lint the wiki (exit 1 on errors; warnings, marks of the wiki's history, do not)")
     serve = sub.add_parser("serve", help="run the HTTP API and the web page")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
@@ -214,7 +219,7 @@ def copy_demo(to: Path) -> Path:
     else:
         with resources.as_file(resources.files("llmw2") / "demo") as source:
             shutil.copytree(source, to)
-        print(f"Demo wiki copied to {tilde(to)}: a fictional coffee roastery to browse and ask about")
+        print(f"Demo wiki copied to {tilde(to)}: a fictional water-monitoring company to browse and ask about")
     return to
 
 
@@ -478,8 +483,9 @@ def memory_stdio(wiki: Wiki, settings: Settings | None = None) -> int:
     """`llmwiki2 mcp`: the wiki as an MCP memory over stdio, on whatever the settings say, until the client closes it.
 
     Nothing goes to stdout but the protocol: messages go to stderr. The tools that read this computer's files are on, as
-    the memory runs as the user who started the client. Never set up (no settings file, no OKF_MCP_MODELS), as when a
-    client starts it from a registry, the client's models do the work, the first choice `llmwiki2 setup` offers.
+    the memory runs as the user who started the client. When the client closes it, what `remember` queued gets a short drain
+    (`Memory.close`). Never set up (no settings file, no OKF_MCP_MODELS), as when a client starts it from a registry, the
+    client's models do the work, the first choice `llmwiki2 setup` offers.
     """
     if settings is not None and not settings.saved() and not settings.env.get("OKF_MCP_MODELS"):
         wiki.cfg.mcp_models = "client"
@@ -496,7 +502,11 @@ def memory_stdio(wiki: Wiki, settings: Settings | None = None) -> int:
         return 2
     wiki.cfg.mcp = True  # started for this: on, whatever the settings say
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s", stream=sys.stderr)
-    Memory(lambda: wiki, local_files=True).server.run("stdio")
+    memory = Memory(lambda: wiki, local_files=True)
+    try:
+        memory.server.run("stdio")
+    finally:
+        memory.close()  # what its `remember` queued: a short drain, the rest is filed by the next process
     return 0
 
 
@@ -526,11 +536,13 @@ def _purge(wiki: Wiki, args: argparse.Namespace) -> int:
     if not args.yes:
         print(
             f"purge would delete {len(done.notes)} note(s), {len(done.sources)} raw copy(ies) and {len(done.archived)} archived "
-            f"version(s) of {tilde(wiki.cfg.bundle)}, and file {len(done.refiled)} other document(s) again. "
-            "Nothing was done: run it again with --yes.",
+            f"version(s) of {tilde(wiki.cfg.bundle)}, forget {done.entries} entry(ies) of the journal, and file {len(done.refiled)} "
+            "other document(s) again. Nothing was done: run it again with --yes.",
             file=sys.stderr,
         )
         return 2
+    if "journal" in done.pending and wiki._finish_journal():  # a one-off call: the journal is sealed now, before it says what is left
+        done.pending.remove("journal")
     if args.json:
         print(json.dumps(done.to_dict(), indent=2))
     else:
@@ -539,13 +551,23 @@ def _purge(wiki: Wiki, args: argparse.Namespace) -> int:
             for item in items:
                 print(f"{name}: {item}")
         print(f"{len(done.notes)} note(s), {len(done.sources)} raw copy(ies), {len(done.archived)} archived version(s) deleted; "
-              f"{len(done.refiled)} document(s) filed again; {done.log_lines} log line(s) purged")
+              f"{done.entries} entry(ies) of the journal forgotten; {len(done.refiled)} document(s) filed again; {done.log_lines} log "
+              "line(s) purged")
         for key, message in done.errors:
             print(f"error: {key}: {message}", file=sys.stderr)
     if done.stopped:
         print(f"llmwiki2: purge stopped, the documents not filed again keep their raw copies: {done.stopped}", file=sys.stderr)
         return 2
-    return 1 if done.errors else 0
+    if done.errors:
+        return 1
+    if done.pending:
+        print(
+            f"llmwiki2: purge not complete yet, some of the text is still in: {', '.join(done.pending)}. The process that files "
+            "completes it (a wiki that files, the server), and so does `llmwiki2 purge` of the same key again",
+            file=sys.stderr,
+        )
+        return 3
+    return 0
 
 
 def _estimate(wiki: Wiki, folder: Path, as_json: bool) -> None:
@@ -615,6 +637,16 @@ def _run(wiki: Wiki, args: argparse.Namespace) -> int:
             print(json.dumps([h.to_dict() for h in hits], indent=2))
         for h in [] if args.json else hits:
             print(f"{h.rank}. {h.path} — {h.title}" + (f": {h.summary}" if h.summary else ""))
+            for passage in h.passages:  # `search_passages`: the words of its sources, indented under it
+                print("\n".join("   > " + line for line in passage.splitlines()))
+    elif args.command == "index":
+        try:
+            wiki.build_index()
+        except ModelError as e:  # only the notes' vectors, made last, call a model: the rest is done
+            print("search index complete")
+            print(f"llmwiki2: {e}", file=sys.stderr)
+            return 1
+        print("search index complete")
     elif args.command == "move":
         print(f"moved: /{wiki.move_note(args.note, args.folder).rel}")
     elif args.command == "describe":
@@ -654,11 +686,13 @@ def _run(wiki: Wiki, args: argparse.Namespace) -> int:
             print(f"{'!' if r.flag else ' '} {cells}")
         print(f"{sum(r.flag for r in rows)} flagged of {len(rows)} row(s)")
     elif args.command == "check":
-        problems = wiki.check()
-        for problem in problems:
-            print(problem)
-        print(f"{len(problems)} problem(s)", file=sys.stderr)
-        return 1 if problems else 0
+        found = wiki.check()
+        errors = [p for p in found if p.severity == "error"]
+        for problem in found:
+            print(problem if problem.severity == "error" else f"warning: {problem}")
+        warned = f", {len(found) - len(errors)} warning(s)" if len(found) > len(errors) else ""
+        print(f"{len(errors)} problem(s){warned}", file=sys.stderr)
+        return 1 if errors else 0
     elif args.command == "mcp":
         return memory_stdio(wiki, Settings(bundle=args.bundle, mode=args.mode))
     elif args.command == "serve":

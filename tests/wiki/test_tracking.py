@@ -20,7 +20,7 @@ import httpx
 import pytest
 
 from llmw2 import Wiki
-from llmw2.agents.prompts import Prompts
+from llmw2.agents.prompts import OPTIONAL, Prompts
 from llmw2.agents.steps import CLASSIC, CROW, STEP_NAMES, Steps, decision_hash
 from llmw2.bundle.document import OKFDocument
 from llmw2.config import ClassifierConfig, CrowConfig, LLMConfig, WikiConfig
@@ -261,7 +261,7 @@ def test_decision_hash_when_a_step_is_a_partial_it_follows_the_wrapped_function(
     assert digest(tmp_path, steps=one) == digest(tmp_path, steps=replace(CROW, summarize=other_summarize))
 
 
-@pytest.mark.parametrize("name", Prompts.names())
+@pytest.mark.parametrize("name", [n for n in Prompts.names() if n not in OPTIONAL])  # those of an option off by default: their own test
 def test_decision_hash_changes_when_any_prompt_template_changes(tmp_path: Path, name: str) -> None:
     override = tmp_path / "prompts"
     target = override / f"{name}.md"
@@ -319,6 +319,9 @@ def test_decision_hash_tells_two_seeds_and_two_pins_apart(tmp_path: Path) -> Non
     assert len(seeds) == 4 and len(pins) == 4
 
 
+IRRELEVANT_CROW = ("joint_match_relate", "fallback_reply_tokens")  # in IRRELEVANT
+
+
 def crow_variant(name: str) -> CrowConfig:
     default = CrowConfig.model_fields[name].default
     if isinstance(default, str):  # a choice: the other one
@@ -328,12 +331,14 @@ def crow_variant(name: str) -> CrowConfig:
     return CrowConfig(**{name: default + 1 if isinstance(default, int) else round(default / 2, 4)})
 
 
-@pytest.mark.parametrize("name", list(CrowConfig.model_fields))
+@pytest.mark.parametrize("name", [n for n in CrowConfig.model_fields if n not in IRRELEVANT_CROW])
 def test_decision_hash_changes_with_each_crow_threshold_beam_and_k(tmp_path: Path, name: str) -> None:
     assert digest(tmp_path, crow=crow_variant(name)) != digest(tmp_path)
 
 
 IRRELEVANT = {
+    "crow-joint-match-relate": {"crow": CrowConfig(joint_match_relate=False)},  # one request or two: the same questions, the same decisions
+    "crow-fallback-reply-tokens": {"crow": CrowConfig(fallback_reply_tokens=400)},  # an output cap, as for every call
     "llm-api-key": {"llm": LLMConfig(api_key="another-secret")},
     "llm-base-url": {"llm": LLMConfig(base_url="https://gateway.test/v1")},
     "llm-timeout": {"llm": LLMConfig(timeout=7)},
@@ -344,6 +349,7 @@ IRRELEVANT = {
     "upload_mb": {"upload_mb": 5},
     "concurrency": {"concurrency": 2},
     "usage_log": {"usage_log": Path("/tmp/usage.jsonl")},
+    "search-passages": {"search_passages": False},  # what a search shows, not how a note is filed
 }
 
 

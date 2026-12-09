@@ -12,6 +12,7 @@ import pytest
 
 from llmw2 import Wiki, WikiConfig
 from llmw2.agents.conflicts import CONFLICT, CONFLICT_HINT, CONFLICT_MIN, MAX_NOTES, PASSAGE_CHARS, conflict_state
+from llmw2.agents.reading import HINTS_LEAD
 from llmw2.agents.revisions import HISTORY_HINT
 from llmw2.bundle.tree import Note
 from llmw2.errors import ModelError
@@ -150,7 +151,7 @@ def test_state_ignores_the_see_also_section() -> None:
 # -- the Researcher, CROW -----------------------------------------------------------------------------------------
 
 
-def test_hint_follows_the_question_when_the_notes_may_disagree(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+def test_the_hint_goes_before_the_notes_when_the_notes_may_disagree(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
     wiki = make_wiki(bundle, llm, classifier)
     two_notes(classifier, constant(0.9))
     llm.add(ANSWER, "Answer.")
@@ -159,9 +160,43 @@ def test_hint_follows_the_question_when_the_notes_may_disagree(bundle: Path, llm
 
     prompt = crow_answer_prompt(llm)
     assert len(answer.notes) == 2
-    assert f"{ASKED}\n\n{CONFLICT_HINT}" in prompt
+    assert prompt.count(CONFLICT_HINT) == 1 and prompt.endswith(f"Question: {ASKED}") and f"{HINTS_LEAD} {CONFLICT_HINT}" in prompt
+    assert prompt.index("clearer.") < prompt.index(CONFLICT_HINT) < prompt.index("<notes>")  # after the instructions, before the notes
+
+
+@pytest.mark.parametrize("reasoning", [False, True])
+@pytest.mark.parametrize("sources", [False, True])
+def test_the_answer_options_wrap_in_one_order_whatever_is_on(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, reasoning: bool, sources: bool
+) -> None:
+    # ARRANGE: the 4 combinations of the answer's options, the notes disagreeing, one of them with a raw copy of a day
+    wiki = make_wiki(bundle, llm, classifier)
+    filler = " ".join(f"Line {i} of the ledger was checked." for i in range(80))
+    text = f"{filler} Revenue is booked at the end of each month. {filler}"
+    raw = wiki.store.save_raw(text, title="Ledger", resource=None, event_day="2022-01-24")
+    body = "The revenue ledger. " + " ".join(f"Fact {i} of the ledger." for i in range(300))
+    source = {"resource": raw, "title": "Ledger"}
+    wiki.store.write_note(wiki.store.load(), title="Ledger", summary="About the ledger.", body=body, tags=[], source=source)
+    wiki.cfg.answer_reasoning, wiki.cfg.answer_sources = reasoning, sources
+    two_notes(classifier, constant(0.9))
+    classifier.noul_scores["retrieve_note"]['note titled "Ledger"'] = 0.9  # read too: its passages take the room of its end
+    llm.add(ANSWER, "Answer.")
+
+    # ACT
+    answer = wiki.ask(ASKED)
+
+    # ASSERT: the instruction to reason after the notes, the question last, one hint before the notes, the passages under a note read
+    prompt = crow_answer_prompt(llm)
     assert prompt.count(CONFLICT_HINT) == 1
-    assert prompt.index(ASKED) < prompt.index(CONFLICT_HINT)
+    assert ("<reasoning>" in prompt) == reasoning
+    assert prompt.endswith(f"Question: {ASKED}") and prompt.index(f"{HINTS_LEAD} {CONFLICT_HINT}") < prompt.index("<notes>")
+    if reasoning:
+        assert prompt.index("</notes>") < prompt.index("<reasoning>")
+    label = "Source excerpt (2022-01-24):"
+    assert (label in prompt) == sources
+    if sources:
+        under = prompt[: prompt.index(label)].rsplit("\n### ", 1)[1].split("\n", 1)[0]
+        assert prompt.index("<notes>") < prompt.index(label) < prompt.index("</notes>") and under in answer.notes
 
 
 def test_one_call_with_the_op_the_statement_and_the_state(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
@@ -271,7 +306,8 @@ def test_hint_goes_after_the_history_hint_when_both_apply(bundle: Path, llm: Fak
 
     assert archived.lstrip("/") in answer.notes
     assert HISTORY_OP in classifier.ops
-    assert f"{QUESTION}\n\n{HISTORY_HINT}\n\n{CONFLICT_HINT}" in answer_prompt(llm)
+    prompt = answer_prompt(llm)
+    assert f"{HINTS_LEAD} {HISTORY_HINT} {CONFLICT_HINT}" in prompt and prompt.endswith(f"Question: {QUESTION}")
 
 
 def test_history_hint_alone_when_there_is_no_conflict(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
@@ -284,7 +320,7 @@ def test_history_hint_alone_when_there_is_no_conflict(bundle: Path, llm: FakeLLM
     wiki.ask(QUESTION)
 
     prompt = answer_prompt(llm)
-    assert f"{QUESTION}\n\n{HISTORY_HINT}" in prompt
+    assert f"{HINTS_LEAD} {HISTORY_HINT}\n\n" in prompt and prompt.endswith(f"Question: {QUESTION}")
     assert CONFLICT_HINT not in prompt
 
 

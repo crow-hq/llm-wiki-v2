@@ -43,6 +43,8 @@ class Usage:
     cost_usd: float = 0.0  # cost the provider reported (OpenRouter does); 0 when it reports none
     cached_tokens: int = 0  # input tokens the provider served from its prompt cache (billed less)
     served: int = 0  # answers served from the classifier's answer cache: no call was made, so they are not in `calls`
+    # replies with no content whose text came in the reasoning field and was taken as the reply (`LLM._from_reasoning`)
+    from_reasoning: int = 0
 
     def add(
         self,
@@ -51,8 +53,11 @@ class Usage:
         seconds: float = 0.0,
         cost: float | None = None,
         cached: int | None = None,
+        *,
+        from_reasoning: bool = False,
     ) -> None:
         self.calls += 1
+        self.from_reasoning += from_reasoning
         if input_tokens is None and output_tokens is None:
             self.missing += 1
         self.input_tokens += input_tokens or 0
@@ -73,6 +78,8 @@ class Usage:
         out = {**asdict(self), "total_tokens": self.total_tokens}
         if not self.served:  # only a wiki with the answer cache on reports it
             del out["served"]
+        if not self.from_reasoning:  # only a provider that puts a reply in the reasoning field makes it
+            del out["from_reasoning"]
         return out
 
 
@@ -95,10 +102,13 @@ class UsageReport:
         cost: float | None = None,
         op: str = "",
         cached: int | None = None,
+        *,
+        from_reasoning: bool = False,
     ) -> None:
-        getattr(self, kind).add(input_tokens, output_tokens, seconds, cost, cached)
-        self.by_model.setdefault(f"{kind}:{model}", Usage()).add(input_tokens, output_tokens, seconds, cost, cached)
-        self.by_op.setdefault(f"{kind}:{op or '?'}", Usage()).add(input_tokens, output_tokens, seconds, cost, cached)
+        by_model = self.by_model.setdefault(f"{kind}:{model}", Usage())
+        by_op = self.by_op.setdefault(f"{kind}:{op or '?'}", Usage())
+        for usage in (getattr(self, kind), by_model, by_op):
+            usage.add(input_tokens, output_tokens, seconds, cost, cached, from_reasoning=from_reasoning)
 
     def copy(self) -> UsageReport:
         return UsageReport(
@@ -160,15 +170,16 @@ class UsageTracker:
         temperature: float | None = None,
         seed: int | None = None,
         finish_reason: str | None = None,  # why the reply ended ("stop", "length"), when the response says
+        from_reasoning: bool = False,  # the reply had no content and its text, in the reasoning field, was taken (`LLM._from_reasoning`)
     ) -> None:
         if input_tokens is None and output_tokens is None:
             log.warning("%s call %r (%s) returned no usage", kind, op, model)
         else:
             log.info("tokens %-10s %-22s %s in / %s out  %.2fs", kind, op, input_tokens, output_tokens, seconds)
         with self._lock:
-            self._total.add(kind, model, input_tokens, output_tokens, seconds, cost, op, cached)
+            self._total.add(kind, model, input_tokens, output_tokens, seconds, cost, op, cached, from_reasoning=from_reasoning)
             for span in _open_spans.get():
-                span.add(kind, model, input_tokens, output_tokens, seconds, cost, op, cached)
+                span.add(kind, model, input_tokens, output_tokens, seconds, cost, op, cached, from_reasoning=from_reasoning)
             if self._log_path:
                 line = {
                     "ts": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -185,6 +196,8 @@ class UsageTracker:
                     "seed": seed,
                     "finish_reason": finish_reason,
                 }
+                if from_reasoning:  # the key only when it happened: the lines of every other call are as before
+                    line["from_reasoning"] = True
                 with self._log_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(line) + "\n")
 

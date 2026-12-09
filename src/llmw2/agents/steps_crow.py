@@ -18,10 +18,10 @@ __copyright__ = (
 import logging
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from llmw2.agents import lexical
+from llmw2.agents import arcs, lexical
 from llmw2.agents import steps_classic as classic
 from llmw2.agents.base import unique_objects
 from llmw2.agents.data import Candidate, Route
@@ -42,6 +42,8 @@ PASSAGE_CHARS = 600  # the passage of a note's body that the retrieval Noul read
 PASSAGE_STEP = 300  # passages start every this many characters
 MATCH_TOP = 24  # most notes `match` asks about: the folder's own first, then the ones closest to the document by BM25
 RELATE_TOP = 24  # the same for `relate`; the notes that share rare values (linking.RARE_TOP) come on top of them
+JOINT_OP = "match+relate"  # a request with the match questions (keys m*), the relate questions of the note to be (keys r*), and the
+# questions about the notes the document may change (keys u* and v*)
 FALLBACK_MENU_CHARS = 8000  # most characters of the folder menu the routing fallback shows the LLM
 ROUTE_PROMPT = "classifier/route"  # the routing Choice; with `strict_new_folders` off, 0.3.0's text:
 ROUTE_PROMPT_OPEN = "classifier/route_open"
@@ -175,10 +177,12 @@ class _Flat:
 
 
 def _flat_choice(ctx: StepContext, root: Folder, cand: Candidate) -> _Flat | None:
-    """The flat Choice shared by `route` and `audit_route`: every folder but the root, and None of these always offered.
+    """The flat Choice shared by `route`, `audit_route` and `_likeliest_root`: every folder but the root, and None of these always
+    offered.
 
     None for a tree without folders. Raises ModelError when the classifier fails. A level wider than one request is cut
-    by `_fitting` (the folders BM25 ranks first against the note), and None of these stays after them.
+    by `_fitting` (the folders BM25 ranks first against the note), and None of these stays after them. Asked once per document:
+    a request the same byte for byte as one already answered for it (`ctx.flat_answers`) takes that answer.
     """
     folders = [f for f in root.walk() if not f.is_root and f.is_routable]  # a closed folder is no option
     if not folders:
@@ -188,7 +192,11 @@ def _flat_choice(ctx: StepContext, root: Folder, cand: Candidate) -> _Flat | Non
     state = routing_state(ctx, cand)
     options = {f.label: f.description or f.name for f in folders}
     options = _fitting(ctx, root, state, text["instructions"], options, placement) | placement
-    answer = ctx.need_classifier("route").choice(state, text["instructions"], options, op="route")
+    classifier = ctx.need_classifier("route")
+    key = (state, text["instructions"], tuple(options.items()))
+    answer = ctx.flat_answers.get(key)
+    if answer is None:  # an error is not kept: asked again
+        answer = ctx.flat_answers[key] = classifier.choice(state, text["instructions"], options, op="route")
     probs = sorted(((o, p) for o, p in answer.probabilities.items() if o in options), key=lambda kv: kv[1], reverse=True)
     none = bool(probs) and probs[0][0] == NONE
     ranked = [] if none else [(f, p) for o, p in probs if o != NONE and (f := root.find(o.strip("/"))) is not None]
@@ -413,14 +421,17 @@ def _route_fallback(
     """§5.3: the LLM chooses among the folders the classifier explored, or opens a new one.
 
     A writer on Ollama whose reply fails (see `Librarian.local_writer`) does not stop the ingest: the note goes where the
-    classifier's best path ends (`guess`), or into a new top-level folder when there is none."""
+    classifier's best path ends (`guess`), or into a new top-level folder when there is none.
+    The reply's output cap is the one of a decision, or `crow.fallback_reply_tokens` when set."""
+    cap = ctx.cfg.crow.fallback_reply_tokens
     try:
         out = ctx.ask_json(
             "librarian/route_fallback",
             FallbackRoute,
             folders=_fallback_menu(ctx, root, visited),
             note=routing_state(ctx, cand),
-            reply_chars=classic.DECIDE_CHARS,
+            reply_chars=classic.DECIDE_CHARS if cap is None else None,
+            max_tokens=cap,
         )
     except ModelError as e:
         if ctx.cfg.llm.provider != "ollama" or not isinstance(e, ReplyInvalid):
@@ -470,12 +481,20 @@ def _deepest(ctx: StepContext, root: Folder, path: str) -> tuple[Folder, bool]:
 
 
 def _closest(
-    ctx: StepContext, notes: list[Note], text: str, top: int, home: str | None, step: str, given: dict[str, float] | None = None
+    ctx: StepContext,
+    notes: list[Note],
+    text: str,
+    top: int,
+    home: str | None,
+    step: str,
+    given: dict[str, float] | None = None,
+    *,
+    quiet: bool = False,
 ) -> list[Note]:
     """At most `top` of `notes`, chosen by code: first the notes with a probability in `given`, the highest first; then
     the notes of the folder `home`, then the others, each group in the order BM25 over a note's text ranks it against
     `text`. The notes kept stay in their order. All of them when they fit: the request is then what it always was.
-    A cut is the decision `<step>_cut`."""
+    A cut is the decision `<step>_cut` (none when `quiet`: a cut made ahead, which the step makes again)."""
     if len(notes) <= top:
         return notes
     given = given or {}
@@ -489,29 +508,78 @@ def _closest(
         taken = set(own)
         order += (own + [r for r in ranked if r not in taken])[: top - len(order)]
     kept = set(order)
-    how = "by match probability, then BM25" if first else "by BM25"
-    ctx.decide(f"{step}_cut", "code", f"{len(kept)} of {len(notes)} notes, {how}")
+    if not quiet:
+        how = "by match probability, then BM25" if first else "by BM25"
+        ctx.decide(f"{step}_cut", "code", f"{len(kept)} of {len(notes)} notes, {how}")
     return [n for n in notes if n.rel in kept]
 
 
+@dataclass
+class RelateAhead:
+    """The relate questions `match` asks in its own request (one request, op `JOINT_OP`), for the note the document becomes
+    if nothing is merged: the librarian sets `notes` and `home` before `match`; `match` fills `state` and `answers`."""
+
+    notes: list[Note]  # the notes `relate` will be given for that note, but those found by rare values
+    home: str | None  # the folder that note goes in (None: a folder opened for it, with no note yet)
+    rare: list[Note] = field(default_factory=list)  # the notes found by rare values, as they will be once the note is written
+    state: str = ""  # what the questions were asked against
+    answers: dict[tuple[str, str], float] = field(default_factory=dict)  # (note rel, question) -> probability
+
+
 def match(ctx: StepContext, pool: list[Note], cand: Candidate) -> Note | None:
-    """Step 2: one batched Noul per note; the best one above tau_ing is the candidate. A pool over `MATCH_TOP` notes is cut first."""
+    """Step 2: one batched Noul per note; the best one above tau_ing is the candidate. A pool over `MATCH_TOP` notes is cut first.
+    With `ctx.relate_ahead`, the same request also asks the relate questions of the note the document would become (keys `m*`
+    for match, `r*` for relate): for a new note `relate` reads the same state, so it takes those answers instead of asking again.
+    With `ctx.update_ahead`, it also asks whether the document changes each note there and how (keys `u*` and `v*`, `agents.arcs`),
+    in a request of their own when there is no note to match."""
     classifier = ctx.need_classifier("match")
-    if not pool:
+    updates = ctx.update_ahead
+    if not pool and updates is None:
         return None
-    pool = _closest(ctx, pool, ctx.state(cand), MATCH_TOP, ctx.home, "match")
-    questions = {f"n{i}": ctx.prompts.render("classifier/note_relevance", title=n.title, summary=n.summary) for i, n in enumerate(pool)}
+    state = ctx.state(cand)
+    pool = _closest(ctx, pool, state, MATCH_TOP, ctx.home, "match")
+    ahead = ctx.relate_ahead
+    asked = _relate_questions(ctx, ahead, state, pool) if ahead is not None and pool else {}
+    changes, how = arcs.questions(ctx.prompts, updates) if updates is not None else ({}, {})
+    mark = "m" if asked or changes else "n"
+    render = ctx.prompts.render
+    questions = {f"{mark}{i}": render("classifier/note_relevance", title=n.title, summary=n.summary) for i, n in enumerate(pool)}
+    joint = {f"r{j}": question for j, question in enumerate(asked.values())}
     try:
-        probs = classifier.nouls(ctx.state(cand), questions, op="match")
+        if changes:
+            probs, picked = classifier.nouls_and_choices(state, {**questions, **joint, **changes}, how, op=JOINT_OP)
+        else:
+            probs, picked = classifier.nouls(state, {**questions, **joint}, op=JOINT_OP if joint else "match"), {}
     except ModelError as e:
         log.warning("classifier failed on note relevance, the LLM decides: %s", e)
         ctx.decide("match", "classifier", "error", fallback=True)
-        return classic.match(ctx, pool, cand)
-    p, best = max(((probs[f"n{i}"], n) for i, n in enumerate(pool)), key=lambda x: x[0])
+        return classic.match(ctx, pool, cand) if pool else None
+    if ahead is not None and joint:
+        ahead.state = state
+        ahead.answers = {key: probs[f"r{j}"] for j, key in enumerate(asked)}
+    if updates is not None and changes:
+        arcs.answered(ctx, updates, probs, picked)
+    if not pool:
+        return None
+    p, best = max(((probs[f"{mark}{i}"], n) for i, n in enumerate(pool)), key=lambda x: x[0])
     found = best if p > ctx.cfg.crow.tau_ing else None
-    scores = {n.rel: probs[f"n{i}"] for i, n in enumerate(pool)}
+    scores = {n.rel: probs[f"{mark}{i}"] for i, n in enumerate(pool)}
     ctx.decide("match", "classifier", found.rel if found else "none", p, scores=scores)
     return found
+
+
+def _relate_questions(ctx: StepContext, ahead: RelateAhead, state: str, pool: list[Note]) -> dict[tuple[str, str], str]:
+    """The relate questions of `ahead.notes`, by (note rel, question), cut to `RELATE_TOP` as `relate` cuts them (the notes of
+    `pool` first: all of them have a match probability, and they fit, MATCH_TOP <= RELATE_TOP; then BM25 against `state`),
+    and of `ahead.rare`, all of them."""
+    notes = ahead.notes
+    if len(notes) > RELATE_TOP:
+        notes = _closest(ctx, notes, state, RELATE_TOP, ahead.home, "relate", {n.rel: 1.0 for n in pool}, quiet=True)
+    out: dict[tuple[str, str], str] = {}
+    for n in [*notes, *ahead.rare]:
+        question = ctx.prompts.render("classifier/relate", title=n.title, summary=n.summary)
+        out[(n.rel, question)] = question
+    return out
 
 
 def consolidate_state(ctx: StepContext, cand: Candidate) -> str:
@@ -566,8 +634,15 @@ def relate(ctx: StepContext, note: Note, others: list[Note]) -> list[Note]:
         common = _closest(ctx, common, note.compact(ctx.cfg.classifier.state_chars), RELATE_TOP, home, "relate", matched)
         others = [*common, *(n for n in others if n.rel in rare)]
     questions = {f"n{i}": ctx.prompts.render("classifier/relate", title=n.title, summary=n.summary) for i, n in enumerate(others)}
+    state = note.compact(ctx.cfg.classifier.state_chars)
+    ahead = ctx.relate_ahead
+    probs: dict[str, float] = {}
+    if ahead is not None and ahead.state == state:  # asked with match: same state, same question, same answer
+        probs = {k: ahead.answers[key] for k, n in zip(questions, others, strict=True) if (key := (n.rel, questions[k])) in ahead.answers}
+    rest = {k: q for k, q in questions.items() if k not in probs}  # any note the request of match did not cover
     try:
-        probs = classifier.nouls(note.compact(ctx.cfg.classifier.state_chars), questions, op="relate")
+        if rest:
+            probs.update(classifier.nouls(state, rest, op="relate"))
     except ModelError as e:
         log.warning("classifier failed on relatedness, the LLM decides: %s", e)
         ctx.decide("relate", "classifier", "error", fallback=True)
@@ -589,6 +664,11 @@ def select(ctx: StepContext, root: Folder, question: str) -> list[Note]:
     if crow.rerank:
         ctx.need_classifier("select")
     found = _found(ctx, root, question)
+    if not found and ctx.partial:
+        # while the index is being built a note the search did not find may be there, and a walk of the folders would load the whole
+        # tree (on a large wiki, the notes the build is reading) to answer what a search answers whole once the index is built
+        ctx.decide("select", "code", "the search found no note while its index is being built: no navigation", fallback=True)
+        return []
     if not found:  # the search matched nothing (no embedder, and no word in common): the LLM walks the folders, as in classic
         ctx.decide("select", "llm", "the search found no note: the LLM navigates the folders", fallback=True)
         return classic.select(ctx, root, question)[: crow.k]
@@ -598,10 +678,16 @@ def select(ctx: StepContext, root: Folder, question: str) -> list[Note]:
 
 
 def _found(ctx: StepContext, root: Folder, question: str) -> list[Note]:
+    """The notes the search finds for `select`. With `ctx.found_hook` they are given to it, with how many the answer reads, before
+    `select` reorders them: the conflict question goes out then, beside the reordering (no wait)."""
     if ctx.search is not None:
-        return ctx.search(question, SEARCH_K)
-    notes = root.all_notes()  # a context built without the wiki's search: BM25 alone
-    return NoteSearch(None).search(notes, notes, question, SEARCH_K)
+        found = ctx.search(question, SEARCH_K)
+    else:
+        notes = root.all_notes()  # a context built without the wiki's search: BM25 alone
+        found = NoteSearch(None).search(notes, notes, question, SEARCH_K)
+    if ctx.found_hook is not None and len(found) > 1:
+        ctx.found_hook(found, ctx.cfg.crow.k)
+    return found
 
 
 def _reordered(ctx: StepContext, notes: list[Note], question: str) -> list[Note]:

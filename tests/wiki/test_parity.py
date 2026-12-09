@@ -22,6 +22,7 @@ from llmw2 import Wiki, WikiConfig
 from llmw2.agents.librarian import IngestResult
 from llmw2.bundle.store import WikiStore
 from llmw2.bundle.tree import Folder
+from llmw2.bundle.txn import UNDO_FILE
 from llmw2.models.usage import UsageTracker
 from tests.wiki.fakes import FakeClassifier, FakeLLM
 
@@ -60,11 +61,11 @@ def normalise(text: str) -> str:
 
 
 def snapshot(bundle: Path) -> dict[str, str]:
-    """Every file of the bundle, path and content normalised."""
+    """Every file of the bundle, path and content normalised; not the undo log (a segment, on POSIX: binary, with a salt of its own)."""
     return {
         normalise(p.relative_to(bundle).as_posix()): normalise(p.read_text(encoding="utf-8"))
         for p in sorted(bundle.rglob("*"))
-        if p.is_file()
+        if p.is_file() and p.relative_to(bundle).as_posix() != UNDO_FILE
     }
 
 

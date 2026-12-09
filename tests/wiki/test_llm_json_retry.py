@@ -190,7 +190,7 @@ def test_json_when_provider_is_not_openrouter_then_retry_has_no_provider_key(tra
     assert "provider" not in body
 
 
-def test_json_when_retry_is_still_invalid_then_raises_after_two_requests(tracker: UsageTracker) -> None:
+def test_json_when_retries_are_still_invalid_then_raises_after_three_requests(tracker: UsageTracker) -> None:
     # ARRANGE
     llm, requests = make_llm(tracker, BAD)
 
@@ -199,7 +199,33 @@ def test_json_when_retry_is_still_invalid_then_raises_after_two_requests(tracker
         llm.json("system", "Name it.", Title)
 
     # ASSERT
-    assert len(requests) == 2 and issubclass(ReplyInvalid, ModelError) and issubclass(ReplyCut, ReplyInvalid)
+    assert len(requests) == 3 and issubclass(ReplyInvalid, ModelError) and issubclass(ReplyCut, ReplyInvalid)
+
+
+def test_json_when_the_second_reply_is_invalid_too_then_a_plain_third_request_is_taken(tracker: UsageTracker) -> None:
+    # ARRANGE: the case of a document lost to `{"title": ":"}` twice: the third request, without response_format, is valid
+    llm, requests = make_llm(tracker, BAD, NOT_JSON, GOOD)
+
+    # ACT
+    result = llm.json("system", "Name it.", Title)
+
+    # ASSERT
+    assert result == Title(title="Cats")
+    assert len(requests) == 3
+    assert "response_format" not in sent(requests[0]) and "response_format" not in sent(requests[2])
+    assert sent(requests[1])["response_format"] == {"type": "json_object"}
+    assert sent(requests[2])["messages"][1]["content"].count(NOTE) == 2  # both wrong replies are named
+
+
+def test_json_when_the_first_reply_is_valid_then_one_request_is_made(tracker: UsageTracker) -> None:
+    # ARRANGE: nothing changes for a valid reply
+    llm, requests = make_llm(tracker, GOOD, BAD)
+
+    # ACT
+    result = llm.json("system", "Name it.", Title)
+
+    # ASSERT
+    assert result == Title(title="Cats") and len(requests) == 1
 
 
 @pytest.mark.parametrize("status", [400, 404])

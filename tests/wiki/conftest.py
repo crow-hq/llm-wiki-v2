@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -40,6 +42,68 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
         connect(sock, address)
 
     monkeypatch.setattr(socket.socket, "connect", local_only)
+
+
+@pytest.fixture(autouse=True)
+def closed_wikis(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Every `Wiki` a test makes is closed after it, as a program closes the wikis it opens: its index files hold SQLite connections
+    that would otherwise be left to the garbage collector (a `ResourceWarning` from Python 3.13), at a moment of another test. The same
+    for the searches, indexes and journals a test makes on its own (`NoteSearch`, `SearchIndex`, `PassageIndex`, `Sources`, `Journal`):
+    closing `Wiki`s first lets `_finish_journal()` use their `Hub`'s journal, then closing remaining `Journal`s joins every background
+    spare-segment thread so none outlives its test."""
+    from llmw2.bundle.journal import Journal
+    from llmw2.passageindex import PassageIndex, Sources
+    from llmw2.search import NoteSearch
+    from llmw2.searchindex import SearchIndex
+
+    wikis: list[Any] = []
+    others: list[Any] = []
+    journals: list[Any] = []
+
+    def track(cls: type, bucket: list[Any]) -> None:
+        init = cls.__init__
+
+        def tracked(self: Any, *args: Any, **kwargs: Any) -> None:
+            init(self, *args, **kwargs)
+            bucket.append(self)
+
+        monkeypatch.setattr(cls, "__init__", tracked)
+
+    track(Wiki, wikis)
+    for cls in (NoteSearch, SearchIndex, PassageIndex, Sources):
+        track(cls, others)
+    track(Journal, journals)
+    yield
+    for bucket in (wikis, others, journals):
+        for owner in reversed(bucket):
+            with contextlib.suppress(Exception):  # a test may leave one in a state close() refuses: what it opened goes all the same
+                owner.close()
+
+
+@pytest.fixture(autouse=True)
+def whole_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first search waits for the index's build: on a slow machine it can take more than `BUILD_WINDOW`, and the answer is then
+    partial (`test_search_background.py` covers that and sets its own window); the rest of the suite expects whole answers."""
+    from llmw2 import searchindex as si
+
+    monkeypatch.setattr(si, "BUILD_WINDOW", 30.0)
+
+
+@pytest.fixture(autouse=True)
+def no_disk_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip hardware disk barriers (`fsync`, `fdatasync`, `sync`) on ephemeral `tmp_path` test files while keeping every library call
+    path, spy hook and coverage line intact (`journal._SYNC` stays `_plain_fsync`, which calls `os.fsync`)."""
+    from llmw2.bundle import journal as J
+
+    def noop(_fd: int = 0) -> None:
+        return None
+
+    monkeypatch.setattr(os, "fsync", noop)
+    if hasattr(os, "fdatasync"):
+        monkeypatch.setattr(os, "fdatasync", noop)
+    if hasattr(os, "sync"):
+        monkeypatch.setattr(os, "sync", lambda: None)
+    monkeypatch.setattr(J, "_FLUSH", noop)
 
 
 @pytest.fixture
@@ -84,3 +148,20 @@ def client(classic_wiki: Wiki) -> TestClient:
     from llmw2.server import create_app
 
     return TestClient(create_app(classic_wiki))
+
+
+@pytest.fixture(autouse=True)
+def no_ollama_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A wiki on Ollama asks the model's window as it opens (`ollama_num_ctx`): not of an Ollama that may run on this computer."""
+    from llmw2 import wiki
+
+    monkeypatch.setattr(wiki, "ollama_num_ctx", lambda cfg: None)
+
+
+@pytest.fixture(autouse=True)
+def listing_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests edit notes by hand and search at once: a reader lists the wiki at every search here. The window a reader trusts its
+    last listing for (`LISTING_LOOK`) has a test of its own, which sets it back."""
+    from llmw2 import searchindex
+
+    monkeypatch.setattr(searchindex, "LISTING_LOOK", 0.0)
