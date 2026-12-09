@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [2.0.1] - 2026-12-09
 
-The new demo, with its voyage, after an upgrade from an earlier version.
+The new demo, with its voyage, after an upgrade from an earlier version, and the CLA action at a fixed commit.
 
 ### Fixed
 
@@ -16,6 +16,11 @@ The new demo, with its voyage, after an upgrade from an earlier version.
   before the earlier copy was reopened. A copy of the same demo is reopened with your changes, as before, and so is a folder
   whose version cannot be told (no note about the demo); a copy that cannot be moved (open in another program) is reopened,
   with a line that says to delete it.
+
+### Security
+
+- The CLA workflow runs its action at a fixed commit instead of a tag (`contributor-assistant/github-action`, v2.6.1, whose
+  repository is archived): it has write access to pull requests and to the `cla-signatures` branch, and a tag can be moved.
 
 ## [2.0.0] - 2026-12-07
 
