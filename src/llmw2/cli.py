@@ -34,6 +34,7 @@ from pathlib import Path
 
 from llmw2.audit import AUDIT_MIN, HEALTH_MAX_SHARE, HEALTH_MIN_FILED
 from llmw2.batch import deviation_line, deviations
+from llmw2.bundle.document import read_frontmatter
 from llmw2.bundle.files import extract_text
 from llmw2.bundle.proposals import notes_count
 from llmw2.config import CLASSIFIER_PROVIDERS, NAMES, PROVIDERS, WikiConfig
@@ -213,14 +214,40 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def copy_demo(to: Path) -> Path:
-    """The example wiki, copied to `to` the first time; later runs reopen that copy with your changes."""
-    if to.exists():
-        print(f"Demo wiki: {tilde(to)} (delete the folder to start it over)")
-    else:
-        with resources.as_file(resources.files("llmw2") / "demo") as source:
-            shutil.copytree(source, to)
-        print(f"Demo wiki copied to {tilde(to)}: a fictional water-monitoring company to browse and ask about")
+    """The example wiki, copied to `to` the first time; later runs reopen that copy with your changes. A copy of an earlier demo
+    (its note about the demo made by another release than the packaged one) is kept beside it, as `<to>-old`, and the packaged
+    demo is copied in its place: an upgrade shows the new demo. A copy whose release cannot be told is reopened as it is."""
+    with resources.as_file(resources.files("llmw2") / "demo") as source:
+        if to.exists():
+            made_by = demo_made_by(to)
+            if made_by is None or made_by == demo_made_by(source):
+                print(f"Demo wiki: {tilde(to)} (delete the folder to start it over)")
+                return to
+            kept = to.with_name(to.name + "-old")
+            n = 1
+            while kept.exists():
+                n += 1
+                kept = to.with_name(f"{to.name}-old-{n}")
+            try:
+                to.rename(kept)
+            except OSError as e:  # open in another program (a server of the old demo still running, on Windows)
+                print(f"Demo wiki: {tilde(to)} is the demo of an earlier version and could not be moved aside ({e.strerror or e}): "
+                      "delete the folder to get the new one")
+                return to
+            print(f"The demo changed since your copy: it is kept in {tilde(kept)}")
+        shutil.copytree(source, to)
+    print(f"Demo wiki copied to {tilde(to)}: a fictional water-monitoring company to browse and ask about")
     return to
+
+
+def demo_made_by(bundle: Path) -> str | None:
+    """The release that made a copy of the demo, from its note about the demo (`generated.by`); None when it cannot be told."""
+    try:
+        generated = read_frontmatter(bundle / "about-this-demo.md").get("generated")
+    except (OSError, ValueError):  # no such note, or not one that can be read
+        return None
+    by = generated.get("by") if isinstance(generated, dict) else None
+    return by if isinstance(by, str) else None
 
 
 USES = (

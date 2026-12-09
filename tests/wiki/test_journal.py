@@ -322,6 +322,8 @@ def test_recycle_refuses_the_segment_in_use_and_the_spare_and_gives_free_ones_ba
     j = new(tmp_path)
     for i in range(60):
         j.append_entry(f"e{i} " + "x" * 3000)
+    if j._preparer:  # the spare of the last rotation is made first, or it may claim the segment freed below
+        j._preparer.join()
     numbers = [n for n, _p, _h in j.segments()]
     used = j.read().segments[-1].number
     assert not j.recycle(used) and not j.recycle(used + 5) and not j.recycle(99)
