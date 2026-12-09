@@ -271,7 +271,10 @@ def test_the_models_are_asked_the_same_with_the_notes_read_from_their_files_as_w
         llm.add(ANSWER, "See [overview.md] and [legal/nda-template.md] and [finance/revenue-policy.md].")
         wiki = Wiki(WikiConfig(bundle=bundle, mode="crow"), llm=llm, classifier=classifier, steps=steps)
         answer = wiki.ask(question)
-        return llm.calls, classifier.calls, answer.text, answer.citations, answer.notes, answer.titles, answer.decisions
+        # the conflict question is asked on its own thread while the notes are reordered: in order apart from the others
+        ahead = [c for c in classifier.calls if c[0] == "ask/conflict"]
+        rest = [c for c in classifier.calls if c[0] != "ask/conflict"]
+        return llm.calls, rest, ahead, answer.text, answer.citations, answer.notes, answer.titles, answer.decisions
 
     tracker = UsageTracker()
     make_wiki(bundle, FakeLLM(tracker), FakeClassifier(tracker))
@@ -279,7 +282,7 @@ def test_the_models_are_asked_the_same_with_the_notes_read_from_their_files_as_w
     by_index, with_tree = run(None), run(replace(CROW, select=on_the_tree))
 
     assert by_index == with_tree
-    assert by_index[4]  # some notes were read
+    assert by_index[5]  # some notes were read
 
 
 def test_a_question_the_search_answers_reads_only_the_notes_found_and_does_not_load_the_tree(

@@ -432,6 +432,68 @@ def test_demo_copies_the_example_once_and_opens_it(
     assert (demo / "mine.md").read_text(encoding="utf-8") == "kept"  # a second run reopens the copy
 
 
+EARLIER_DEMO = "---\ntype: Note\ntitle: About this demo\ngenerated:\n  by: llmw2/0.2.0\n---\nA coffee roastery.\n"
+
+
+def test_demo_of_an_earlier_version_is_kept_aside_and_the_new_one_copied(
+    made: list[dict[str, Any]], home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2 import server
+
+    monkeypatch.setattr(server, "serve", lambda wiki, **kw: None)
+    demo, old = home / "llm-wiki-demo", home / "llm-wiki-demo-old"
+    for folder in (demo, old):  # an older copy already kept aside: the next one gets its own name
+        folder.mkdir()
+        (folder / "about-this-demo.md").write_text(EARLIER_DEMO, encoding="utf-8")
+    (demo / "mine.md").write_text("kept", encoding="utf-8")
+
+    assert cli.main(["demo"]) == 0
+
+    kept = home / "llm-wiki-demo-old-2"
+    assert (kept / "mine.md").read_text(encoding="utf-8") == "kept" and (old / "about-this-demo.md").is_file()
+    assert (demo / "products" / "wq-300-monitoring-station-product-sheet.md").is_file() and not (demo / "mine.md").exists()
+    assert cli.demo_made_by(demo) not in (None, "llmw2/0.2.0")
+    out = capsys.readouterr().out
+    assert "kept in ~/llm-wiki-demo-old-2" in out and "copied to ~/llm-wiki-demo:" in out
+
+
+def test_demo_whose_version_cannot_be_told_is_reopened_as_it_is(
+    made: list[dict[str, Any]], home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2 import server
+
+    monkeypatch.setattr(server, "serve", lambda wiki, **kw: None)
+    demo = home / "llm-wiki-demo"
+    demo.mkdir()
+    (demo / "mine.md").write_text("kept", encoding="utf-8")  # no note about the demo: maybe a wiki of the user's own
+
+    assert cli.main(["demo"]) == 0
+
+    assert sorted(p.name for p in home.iterdir() if p.name.startswith("llm-wiki-demo")) == ["llm-wiki-demo"]
+    assert (demo / "mine.md").is_file() and "delete the folder to start it over" in capsys.readouterr().out
+
+
+def test_demo_of_an_earlier_version_that_cannot_be_moved_is_reopened_with_a_hint(
+    made: list[dict[str, Any]], home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2 import server
+
+    monkeypatch.setattr(server, "serve", lambda wiki, **kw: None)
+    demo = home / "llm-wiki-demo"
+    demo.mkdir()
+    (demo / "about-this-demo.md").write_text(EARLIER_DEMO, encoding="utf-8")
+
+    def busy(self: Path, target: Path) -> Path:
+        raise PermissionError(13, "in use")
+
+    monkeypatch.setattr(Path, "rename", busy)
+
+    assert cli.main(["demo"]) == 0
+
+    assert cli.demo_made_by(demo) == "llmw2/0.2.0"
+    assert "could not be moved aside (in use): delete the folder" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("interrupt", [EOFError, KeyboardInterrupt])
 def test_setup_when_the_user_cancels_then_exits_2_and_saves_nothing(
     monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str], interrupt: type[BaseException]

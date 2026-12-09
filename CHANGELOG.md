@@ -5,6 +5,23 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-09
+
+The new demo, with its voyage, after an upgrade from an earlier version, and the CLA action at a fixed commit.
+
+### Fixed
+
+- `llmwiki2 demo` shows the new demo after an upgrade: a copy in `~/llm-wiki-demo` made by an earlier version (the coffee roastery
+  of 1.x, without the voyage) is kept beside it as `~/llm-wiki-demo-old` and the packaged demo is copied in its place, where
+  before the earlier copy was reopened. A copy of the same demo is reopened with your changes, as before, and so is a folder
+  whose version cannot be told (no note about the demo); a copy that cannot be moved (open in another program) is reopened,
+  with a line that says to delete it.
+
+### Security
+
+- The CLA workflow runs its action at a fixed commit instead of a tag (`contributor-assistant/github-action`, v2.6.1, whose
+  repository is archived): it has write access to pull requests and to the `cla-signatures` branch, and a tag can be moved.
+
 ## [2.0.0] - 2026-12-07
 
 ### Upgrading from 1.x
@@ -1316,6 +1333,7 @@ The first release of the `llm-wiki-v2` repository, built on Google's Open Knowle
 - The package and module are named `llmw2` and the command `llmwiki2`.
 - Dropped the OKF fork (own document parser, no viewer, no reference agent) and the Bifrost gateway.
 
+[2.0.1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.1
 [2.0.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.0
 [2.0.0rc1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.0rc1
 [1.0.5]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v1.0.5
