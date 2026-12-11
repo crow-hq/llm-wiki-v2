@@ -36,6 +36,10 @@ The search index changed format, and the index of the source passages (`.llmw2/c
 this step nothing breaks, but on a large wiki the first searches build them in the background: until then they can be slower
 and partial, and answers read the notes alone. It returns, with exit code 0, once the index is whole.
 
+You don't need an embedder: 2.x works with none, as 1.x did, and search then goes by words (BM25). If your wiki already has
+one, `llmwiki2 index` also embeds the notes that have no vector yet. To add one, see
+[The embedder (optional)](wiki/providers.md#the-embedder-optional).
+
 **3. Restart the client.** Each Claude Code or Codex session starts its own memory process: sessions already open keep
 running 1.x until you close them.
 

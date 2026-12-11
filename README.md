@@ -3,12 +3,12 @@
 <p align="center"><b>An LLM Wiki engine · 2.0 Metal Crow</b></p>
 
 <p align="center">
-  <b>Long-term memory for your documents and AI agents: an LLM Wiki of linked Markdown notes you can read, cited in every
-  answer.</b><br>
-  A brain engine for enterprises, professionals and individuals: start from this base and calibrate it to your needs.
-  A Python library, not a hosted product: a small classifier files every document and memory, and the LLM writes the notes.
-  It ships with an MCP server for Claude Code and Codex, a web page and a command line. Runs in the cloud or entirely on your
-  machine.
+  <b>Turns your documents and your AI agents' memories into an LLM wiki of linked Markdown notes. You can open and edit
+  every note, and every answer cites them.</b><br>
+  A small classifier decides where each thing goes and which note it merges into; the LLM only writes the notes and the
+  answers. Compared with this library letting the LLM decide, filing a document takes 63% fewer LLM tokens, and the note
+  ranked first for a question is the right one 92% of the time instead of 73%. When a document amends or withdraws an
+  earlier one, the two are linked and answers use the current version.
 </p>
 
 <p align="center">
@@ -27,6 +27,13 @@
 | A robot's memory that outlives its process | `llmwiki2 mcp` | [Robotic brain](#robotic-brain) <sub>preview</sub> |
 | To build and calibrate my own brain in Python | `pip install llmwiki2`, then `import llmw2` | [Build on it](#build-on-it) |
 | A personal brain, with no code | | [Crow, the desktop app](https://crowllmwiki.com/) |
+
+For agents, `remember` returns in about 8 ms, once the memory is in a journal on disk. A killed process doesn't lose what it
+already confirmed.
+
+It's a Python library you run yourself, the base for a brain for a company, a professional practice or one person, which you
+tune by changing the models, the folders or how many notes an answer reads. It comes with an MCP server for Claude Code and
+Codex, a web page and a CLI, and runs on any provider or fully local with Ollama.
 
 <p align="center"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-tested.jpg" width="100%" alt="Tested across public memory benchmarks and real-document corpora in English and Italian: nearly 46,000 document filings by live models (45,588), nearly 64,000 model answers (63,352) to 3,724 distinct questions, 14 LLMs (9 cloud and 5 local), and 0 confirmed writes lost across repeated crash-recovery kill campaigns. Documents: contracts, EU law, tax manuals, technical standards, scientific papers, company handbooks, email, news, chat histories."><br><sub>Contracts, EU law, tax manuals, technical standards, scientific papers, handbooks, email, news and chats: nearly 46,000 filings, nearly 64,000 answers, 14 LLMs, crash-recovery kill campaigns with 0 confirmed writes lost. <a href="https://github.com/crow-hq/llm-wiki-v2/blob/main/benchmarks/README.md#how-much-it-has-been-tested">What each number counts</a></sub></p>
 
@@ -56,7 +63,7 @@ recording of the guided voyage, which plays answers recorded beforehand and call
 <td width="33%" valign="top"><a href="#robotic-brain"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-robot-still.jpg" width="100%" alt="Robotic brain: a simulated robot arm beside CROW's panel, which reports 0 memories lost after its process was killed."></a></td>
 </tr>
 <tr>
-<td valign="top"><b><a href="#company-and-professional-brain">Company and professional brain</a></b><br>The documents of a team, a firm or a practice become a wiki that cites them in every answer and gives the version in force when they are revised.<br><b>99.5%</b>: the right note is among those it reads (79% when the LLM picks).</td>
+<td valign="top"><b><a href="#company-and-professional-brain">Company and professional brain</a></b><br>The documents of a team, a firm or a practice become a wiki that cites them in every answer and gives the version in force when they are revised.<br><b>99.5%</b>: the right note is among those it reads, up to 8 (79% when the LLM picks).</td>
 <td valign="top"><b><a href="#agentic-memory">Agentic memory</a></b><br>Claude Code, Codex or a hundred agents of your own share one memory; what it confirmed survives a killed process.<br><b>8 ms</b> to confirm a memory; <b>0 lost</b> with 100 agents.</td>
 <td valign="top"><b><a href="#robotic-brain">Robotic brain</a></b> <sub>preview</sub><br>A robot's memory that outlives its process: kill it, and a new one opens the same folder and carries on. Preview shown in simulation.<br><b>3 of 3</b> confirmed memories found after the kill in the simulated run.</td>
 </tr>
