@@ -21,8 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   time against 73%), the badges and the "I want…" table; then two lines for agents and for those who build on it, the tested
   corpora, the one-line demo and the three brains. The Metal Crow animation opens "New in 2.0". No section, image or figure
   is removed; the 99.5% of the three brains says it is among up to 8 notes read.
-- `docs/upgrading.md` says that 2.x needs no embedder, as 1.x did not, and that `llmwiki2 index` embeds the notes a wiki with
-  one has not embedded yet.
+- `docs/upgrading.md` says that 2.x needs no embedder, as 1.x did not, when one helps, and that `llmwiki2 index` embeds the
+  notes a wiki with one has not embedded yet. `docs/wiki/providers.md`, "The embedder (optional)", says when an embedder is
+  worth it and how to start with the recommended one: bge-m3 through Ollama (`ollama pull bge-m3`, the settings, then
+  `llmwiki2 index`), EmbeddingGemma on a small machine.
 
 ## [2.0.1] - 2026-12-09
 
