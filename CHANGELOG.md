@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `docs/upgrading.md`: upgrading from 1.x to 2.x, step by step. For Claude Code or Codex over MCP: how to find the install the
+  client starts (`claude mcp get llm-wiki`) and update it (`uv tool upgrade llmwiki2`, pip, or a `uvx` command), that `setup`
+  need not run again, `llmwiki2 index` once per wiki, and restarting the sessions; then the page, the HTTP API, Docker and the
+  library, what changes in use, and going back to 1.x. The README's note under "New in 2.0" and the memory guide link to it.
+
+### Changed
+
+- The README opens with what CROW is: the title, "An LLM Wiki engine", the line that says what it does, the badges and the
+  "I want…" table come first, then the tested corpora, the one-line demo and the three brains. The Metal Crow animation opens
+  "New in 2.0". No section, image or figure is removed.
+
 ## [2.0.1] - 2026-12-09
 
 The new demo, with its voyage, after an upgrade from an earlier version, and the CLA action at a fixed commit.

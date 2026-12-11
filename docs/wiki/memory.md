@@ -336,6 +336,10 @@ source, and prints each of these limits.
 
 ### Upgrading a wiki used over MCP from 1.x
 
+Step by step, for each way of installing it: [Upgrading from 1.x to 2.x](../upgrading.md). In short: update the package
+where the client starts it (`claude mcp get llm-wiki` shows the command; `setup` need not run again), restart the client's
+sessions, and build the new index.
+
 A 1.x wiki opens as it is. Run `llmwiki2 --bundle ./wiki index` once after upgrading: the search index changed format and
 the index of the source passages (`.llmw2/cache/passages-v1.sqlite`) is new. Update arcs are written when a document is
 filed: two documents both filed with 1.x have none between them, and a document filed now that changes a 1.x note marks
