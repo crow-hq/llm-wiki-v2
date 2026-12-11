@@ -1,20 +1,14 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/metal-crow-hero-still.jpg">
-    <img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/metal-crow-hero.webp" alt="The loop opens on the lit title; then a black robotic crow with red eyes perches on a metal chip with a glowing brain behind its glass, at night in the rain, beside the red neon title METAL CROW, CROW 2.0. Documents spiral down into the brain; lightning runs through the crow into the chip, the brain flares and the title lights again. An animation." width="100%">
-  </picture>
-</p>
-
 <h1 align="center">CROW</h1>
 
-<p align="center"><b>2.0 · Metal Crow</b></p>
+<p align="center"><b>An LLM Wiki engine · 2.0 Metal Crow</b></p>
 
 <p align="center">
-  <b>The brain engine for enterprises, professionals and individual users.<br>
-  It starts from this base and can be calibrated to your needs.</b><br>
-  A Python library, not a hosted product: a small classifier files every document and memory into linked Markdown notes you
-  can read, the LLM writes them, and every answer cites them. It ships with a web page, a command line and an MCP server to
-  start from. In the cloud, or entirely on your machine.
+  <b>Turns your documents and your AI agents' memories into an LLM wiki of linked Markdown notes. You can open and edit
+  every note, and every answer cites them.</b><br>
+  A small classifier decides where each thing goes and which note it merges into; the LLM only writes the notes and the
+  answers. Compared with this library letting the LLM decide, filing a document takes 63% fewer LLM tokens, and the note
+  ranked first for a question is the right one 92% of the time instead of 73%. When a document amends or withdraws an
+  earlier one, the two are linked and answers use the current version.
 </p>
 
 <p align="center">
@@ -34,22 +28,14 @@
 | To build and calibrate my own brain in Python | `pip install llmwiki2`, then `import llmw2` | [Build on it](#build-on-it) |
 | A personal brain, with no code | | [Crow, the desktop app](https://crowllmwiki.com/) |
 
+For agents, `remember` returns in about 8 ms, once the memory is in a journal on disk. A killed process doesn't lose what it
+already confirmed.
+
+It's a Python library you run yourself, the base for a brain for a company, a professional practice or one person, which you
+tune by changing the models, the folders or how many notes an answer reads. It comes with an MCP server for Claude Code and
+Codex, a web page and a CLI, and runs on any provider or fully local with Ollama.
+
 <p align="center"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-tested.jpg" width="100%" alt="Tested across public memory benchmarks and real-document corpora in English and Italian: nearly 46,000 document filings by live models (45,588), nearly 64,000 model answers (63,352) to 3,724 distinct questions, 14 LLMs (9 cloud and 5 local), and 0 confirmed writes lost across repeated crash-recovery kill campaigns. Documents: contracts, EU law, tax manuals, technical standards, scientific papers, company handbooks, email, news, chat histories."><br><sub>Contracts, EU law, tax manuals, technical standards, scientific papers, handbooks, email, news and chats: nearly 46,000 filings, nearly 64,000 answers, 14 LLMs, crash-recovery kill campaigns with 0 confirmed writes lost. <a href="https://github.com/crow-hq/llm-wiki-v2/blob/main/benchmarks/README.md#how-much-it-has-been-tested">What each number counts</a></sub></p>
-
-## Three brains to build with it
-
-<table>
-<tr>
-<td width="33%" valign="top"><a href="#company-and-professional-brain"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-company-still.jpg" width="100%" alt="Company and professional brain: six documents of different types, a contract (PDF), a test report (DOCX), a spreadsheet (XLSX), a note (MD), a mail and a slide (PPTX), each with its type tab, joined by glowing links."></a></td>
-<td width="33%" valign="top"><a href="#agentic-memory"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-agents-still.jpg" width="100%" alt="Agentic memory: robotic crows on the cables of one memory chip, with the totals of a run of 100 agents: 0 lost."></a></td>
-<td width="33%" valign="top"><a href="#robotic-brain"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-robot-still.jpg" width="100%" alt="Robotic brain: a simulated robot arm beside CROW's panel, which reports 0 memories lost after its process was killed."></a></td>
-</tr>
-<tr>
-<td valign="top"><b><a href="#company-and-professional-brain">Company and professional brain</a></b><br>The documents of a team, a firm or a practice become a wiki that cites them in every answer and gives the version in force when they are revised.<br><b>99.5%</b>: the right note is among those it reads (79% when the LLM picks).</td>
-<td valign="top"><b><a href="#agentic-memory">Agentic memory</a></b><br>Claude Code, Codex or a hundred agents of your own share one memory; what it confirmed survives a killed process.<br><b>8 ms</b> to confirm a memory; <b>0 lost</b> with 100 agents.</td>
-<td valign="top"><b><a href="#robotic-brain">Robotic brain</a></b> <sub>preview</sub><br>A robot's memory that outlives its process: kill it, and a new one opens the same folder and carries on. Preview shown in simulation.<br><b>3 of 3</b> confirmed memories found after the kill in the simulated run.</td>
-</tr>
-</table>
 
 ## Try it in one line
 
@@ -68,7 +54,29 @@ No `uv`? [Install it](https://docs.astral.sh/uv/getting-started/installation/), 
 <p align="center"><sub>A real screenshot of the demo page: the brain, the graph of the wiki's notes, here by kind of file. Click it for a
 recording of the guided voyage, which plays answers recorded beforehand and calls no model.</sub></p>
 
+## Three brains to build with it
+
+<table>
+<tr>
+<td width="33%" valign="top"><a href="#company-and-professional-brain"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-company-still.jpg" width="100%" alt="Company and professional brain: six documents of different types, a contract (PDF), a test report (DOCX), a spreadsheet (XLSX), a note (MD), a mail and a slide (PPTX), each with its type tab, joined by glowing links."></a></td>
+<td width="33%" valign="top"><a href="#agentic-memory"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-agents-still.jpg" width="100%" alt="Agentic memory: robotic crows on the cables of one memory chip, with the totals of a run of 100 agents: 0 lost."></a></td>
+<td width="33%" valign="top"><a href="#robotic-brain"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-robot-still.jpg" width="100%" alt="Robotic brain: a simulated robot arm beside CROW's panel, which reports 0 memories lost after its process was killed."></a></td>
+</tr>
+<tr>
+<td valign="top"><b><a href="#company-and-professional-brain">Company and professional brain</a></b><br>The documents of a team, a firm or a practice become a wiki that cites them in every answer and gives the version in force when they are revised.<br><b>99.5%</b>: the right note is among those it reads, up to 8 (79% when the LLM picks).</td>
+<td valign="top"><b><a href="#agentic-memory">Agentic memory</a></b><br>Claude Code, Codex or a hundred agents of your own share one memory; what it confirmed survives a killed process.<br><b>8 ms</b> to confirm a memory; <b>0 lost</b> with 100 agents.</td>
+<td valign="top"><b><a href="#robotic-brain">Robotic brain</a></b> <sub>preview</sub><br>A robot's memory that outlives its process: kill it, and a new one opens the same folder and carries on. Preview shown in simulation.<br><b>3 of 3</b> confirmed memories found after the kill in the simulated run.</td>
+</tr>
+</table>
+
 ## New in 2.0
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/metal-crow-hero-still.jpg">
+    <img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/metal-crow-hero.webp" alt="The loop opens on the lit title; then a black robotic crow with red eyes perches on a metal chip with a glowing brain behind its glass, at night in the rain, beside the red neon title METAL CROW, CROW 2.0. Documents spiral down into the brain; lightning runs through the crow into the chip, the brain flares and the title lights again. An animation." width="100%">
+  </picture>
+</p>
 
 <p align="center"><img src="https://raw.githubusercontent.com/crow-hq/llm-wiki-v2/main/docs/assets/crow-new-in-2.jpg" width="100%" alt="New in 2.0, what changed from 1.x: 8 ms to confirm a remember, was about 16 s in 1.0.5; 0 confirmed memories lost in 200 process kills, with a new journal on disk; 0.7 s for the first search on 50,000 notes, was about 28 s in 1.0.5; 0.6 s for the first delete on 50,000 notes, was about 26 s in 1.0.5."></p>
 
@@ -90,7 +98,8 @@ search and delete: a new process on a 50,000-note wiki (Enron mails) whose index
 1.0.5, model calls replaced by instant test fakes; building that index takes longer than in 1.0.5.
 [How it was measured](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/reliability.md) ·
 [everything that changed](https://github.com/crow-hq/llm-wiki-v2/blob/main/CHANGELOG.md). A 1.x wiki opens as it is: run
-`llmwiki2 index` once after upgrading, and go back to 1.x only with an empty queue.</sub>
+`llmwiki2 index` once after upgrading, and go back to 1.x only with an empty queue
+([how to upgrade](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/upgrading.md)).</sub>
 
 ## How it works
 

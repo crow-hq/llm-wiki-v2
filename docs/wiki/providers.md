@@ -150,6 +150,30 @@ endpoint rejects the `typesafe/` prefix, set the bare id in `OKF_CLASSIFIER_MODE
 
 `Wiki.search`, and `ask` in CROW mode, can also go by meaning. Without an embedder they use BM25 alone.
 
+**When it is worth it.** BM25 finds a note by its words, so it does well when questions use the words of the notes and on a
+small wiki. An embedder helps when questions use other words than the notes, and on large wikis. The MultiHop-RAG figures in
+the README were measured with one (bge-m3). A local one through Ollama costs nothing but the time to embed the notes once; a
+hosted one is paid per note, and again if you change its model or document prefix.
+
+**A recommended start: bge-m3 through Ollama.** Multilingual, it needs no prefixes, and it is the one the README's figures
+use. With [Ollama](https://ollama.com) installed:
+
+```bash
+ollama pull bge-m3
+```
+
+then add to the settings file (`~/.config/llm-wiki/config.json`; it is read by the page, the CLI and the memory an MCP client
+starts):
+
+```json
+"embedder": {"provider": "ollama", "model": "bge-m3"}
+```
+
+or set `OKF_EMBEDDER_PROVIDER=ollama` and `OKF_EMBEDDER_MODEL=bge-m3` in the environment (the environment wins). Then run
+`llmwiki2 index` once, so that the notes are embedded before the first search instead of during it. On a small machine,
+EmbeddingGemma (`ollama pull embeddinggemma`) is lighter; give it the prefixes of the table below. Any server with an
+OpenAI-style `/embeddings` endpoint works too, with `provider` `openai`.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `OKF_EMBEDDER_PROVIDER` | none | `openai`: any server with `POST {base_url}/embeddings` (OpenAI, a gateway, vLLM, LM Studio, llama.cpp); `ollama`: `POST {base_url}/api/embed` |

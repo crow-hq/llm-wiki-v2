@@ -5,6 +5,29 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.2] - 2026-12-11
+
+A README that opens with what CROW is and why, a guide to upgrading from 1.x, and when an embedder is worth it.
+
+### Added
+
+- `docs/upgrading.md`: upgrading from 1.x to 2.x, step by step. For Claude Code or Codex over MCP: how to find the install the
+  client starts (`claude mcp get llm-wiki`) and update it (`uv tool upgrade llmwiki2`, pip, or a `uvx` command), that `setup`
+  need not run again, `llmwiki2 index` once per wiki, and restarting the sessions; then the page, the HTTP API, Docker and the
+  library, what changes in use, and going back to 1.x. The README's note under "New in 2.0" and the memory guide link to it.
+
+### Changed
+
+- The README opens with what CROW is and why: the title, "An LLM Wiki engine", what it does, how the classifier decides and
+  what that gives against the LLM deciding (63% fewer LLM tokens to file a document, the right note ranked first 92% of the
+  time against 73%), the badges and the "I want…" table; then two lines for agents and for those who build on it, the tested
+  corpora, the one-line demo and the three brains. The Metal Crow animation opens "New in 2.0". No section, image or figure
+  is removed; the 99.5% of the three brains says it is among up to 8 notes read.
+- `docs/upgrading.md` says that 2.x needs no embedder, as 1.x did not, when one helps, and that `llmwiki2 index` embeds the
+  notes a wiki with one has not embedded yet. `docs/wiki/providers.md`, "The embedder (optional)", says when an embedder is
+  worth it and how to start with the recommended one: bge-m3 through Ollama (`ollama pull bge-m3`, the settings, then
+  `llmwiki2 index`), EmbeddingGemma on a small machine.
+
 ## [2.0.1] - 2026-12-09
 
 The new demo, with its voyage, after an upgrade from an earlier version, and the CLA action at a fixed commit.
@@ -1333,6 +1356,7 @@ The first release of the `llm-wiki-v2` repository, built on Google's Open Knowle
 - The package and module are named `llmw2` and the command `llmwiki2`.
 - Dropped the OKF fork (own document parser, no viewer, no reference agent) and the Bifrost gateway.
 
+[2.0.2]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.2
 [2.0.1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.1
 [2.0.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.0
 [2.0.0rc1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.0rc1
