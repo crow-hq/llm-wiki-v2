@@ -5,7 +5,9 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [2.0.2] - 2026-12-11
+
+A README that opens with what CROW is and why, a guide to upgrading from 1.x, and when an embedder is worth it.
 
 ### Added
 
@@ -1354,6 +1356,7 @@ The first release of the `llm-wiki-v2` repository, built on Google's Open Knowle
 - The package and module are named `llmw2` and the command `llmwiki2`.
 - Dropped the OKF fork (own document parser, no viewer, no reference agent) and the Bifrost gateway.
 
+[2.0.2]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.2
 [2.0.1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.1
 [2.0.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.0
 [2.0.0rc1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.0rc1

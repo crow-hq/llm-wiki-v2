@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://github.com/crow-hq/llm-wiki-v2#agentic-memory",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "llmwiki2",
-      "version": "2.0.1",
+      "version": "2.0.2",
       "runtimeHint": "uvx",
       "runtimeArguments": [
         {
