@@ -169,3 +169,45 @@ def test_a_filing_whose_f_record_failed_is_recovered_by_the_retry_and_says_creat
         w.drain(30)
     finally:
         w.close()
+
+
+# -- a done record that names where the note went ----------------------------------------------------------------------------------
+
+
+def done_receipt(tmp_path: Path, done: dict[str, Any]) -> tuple[F.Hub, F.Receipt]:
+    hub = F.Hub(tmp_path)
+    j = hub.journal
+    j.prepare()
+    e = j.append_entry("text of an entry", key="kd", hash="h", at=AT)
+    j.append(J.T_FILED, {"id": e.id, "note": "sales/note-12.md", "action": "created", "folder": "/sales"})
+    j.append(J.T_DONE, {"id": e.id, **done})
+    hub.refresh()
+    return hub, F.Receipt(e.id, "kd", AT, None, hub)
+
+
+def test_a_done_record_with_a_note_and_folder_moves_the_filed_note(tmp_path: Path) -> None:
+    # ARRANGE
+    hub, receipt = done_receipt(tmp_path, {"note": "sales/renewals/note-12.md", "folder": "/sales/renewals"})
+
+    # ACT
+    done = receipt.wait(5)
+
+    # ASSERT
+    assert done["note"] == "sales/renewals/note-12.md"
+    assert done["folder"] == "/sales/renewals"
+    assert receipt.note == "sales/renewals/note-12.md"
+    hub.journal.close()
+
+
+def test_a_done_record_with_only_an_id_leaves_the_filed_note_as_it_was(tmp_path: Path) -> None:
+    # ARRANGE
+    hub, receipt = done_receipt(tmp_path, {})
+
+    # ACT
+    done = receipt.wait(5)
+
+    # ASSERT
+    assert done["note"] == "sales/note-12.md"
+    assert done["folder"] == "/sales"
+    assert receipt.note == "sales/note-12.md"
+    hub.journal.close()

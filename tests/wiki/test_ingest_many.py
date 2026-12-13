@@ -89,7 +89,8 @@ def snapshot(bundle: Path) -> dict[str, str]:
 
 
 def outcome(result: IngestResult) -> dict[str, Any]:
-    return result.to_dict()
+    """The result as a dict, its note's id blanked (and its sheets'): each wiki draws its own ids, as `snapshot` says."""
+    return {**result.to_dict(), "note_id": "<id>" if result.note_id else "", "parts": [outcome(p) for p in result.parts]}
 
 
 class Probe:

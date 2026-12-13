@@ -375,6 +375,8 @@ class Hub:
         if rec.type == J.T_FILED:
             e.filed = {k: v for k, v in meta.items() if k != "id"}
         elif rec.type == J.T_DONE:
+            if e.filed is not None and isinstance(meta.get("note"), str) and isinstance(meta.get("folder"), str):
+                e.filed = {**e.filed, "note": meta["note"], "folder": meta["folder"]}  # the split after the filing moved the note
             e.done = True
         elif rec.type == J.T_ATTEMPT:
             n = meta.get("n")
@@ -835,7 +837,8 @@ class Receipt:
 
     def wait(self, timeout: float | None = None) -> dict[str, Any]:
         """The record of the filing (`action`, `note`, `folder`, `title`, `related`: the ids of the notes it links to, `deviations`, ...)
-        once the entry is filed.
+        once the entry is filed. While the filer of this process is still on it (the split of its folder, which may move the note), it
+        waits for that too, so `note` and `folder` say where the note is; past `timeout` it gives the record as it is.
 
         `FilerError` when an attempt to file it failed (the message is the first error), it was given up or forgotten, or nobody files;
         `TimeoutError` when `timeout` seconds pass first (the entry stays queued)."""
@@ -853,14 +856,18 @@ class Receipt:
                 if e is None:
                     self._unread()
                     return {"action": "unchanged"}
-                return dict(e.filed or {})
-            err = hub.errors.get(self.id)
-            if err is not None and err[0] > errors_at:
-                raise FilerError(f"filing entry {self.id} failed: {err[1]}")
-            if hub.filer is not None and hub.filer.stopping and hub.nobody_files():
-                raise FilerError("no filer is running: this wiki was closed or its filer stopped")
-            if time.monotonic() - quiet > 1.0 and hub.nobody_files():
-                raise FilerError("no filer is running: open the wiki with models and call drain()")
+                if e.done or hub.filing != self.id or (deadline is not None and time.monotonic() >= deadline):
+                    return dict(e.filed or {})
+                # filed, and the filer of this process is still on it: the split of its folder may move the note, and its `D` record
+                # then says where; wait for it (the filer clears `filing` and notifies when it is through, whatever happens)
+            else:
+                err = hub.errors.get(self.id)
+                if err is not None and err[0] > errors_at:
+                    raise FilerError(f"filing entry {self.id} failed: {err[1]}")
+                if hub.filer is not None and hub.filer.stopping and hub.nobody_files():
+                    raise FilerError("no filer is running: this wiki was closed or its filer stopped")
+                if time.monotonic() - quiet > 1.0 and hub.nobody_files():
+                    raise FilerError("no filer is running: open the wiki with models and call drain()")
             left = None if deadline is None else deadline - time.monotonic()
             if left is not None and left <= 0:
                 raise TimeoutError(f"entry {self.id} is not filed yet")
@@ -1186,8 +1193,9 @@ class Filer(threading.Thread):
                 hub.filing = None
             hub.notify()
 
-    def done(self, entry: Entry) -> None:
-        self.hub.journal.append(J.T_DONE, {"id": entry.id}, sync=False)
+    def done(self, entry: Entry, moved: dict[str, str] | None = None) -> None:
+        """The `D` record of an entry; `moved` ({"note", "folder"}) when the work after the filing moved its note."""
+        self.hub.journal.append(J.T_DONE, {"id": entry.id, **(moved or {})}, sync=False)
         self.hub.errors.pop(entry.id, None)
         self.dirty = True
         self.hub.refresh()
@@ -1368,6 +1376,7 @@ def frecord(result: IngestResult, filing: Filing, related: list[str]) -> dict[st
     record: dict[str, Any] = {
         "action": result.action,
         "note": result.note,
+        "note_id": result.note_id,
         "folder": result.folder,
         "title": result.title,
         "related": related,

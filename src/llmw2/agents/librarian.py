@@ -98,7 +98,7 @@ __all__ = ["Candidate", "IngestResult", "Librarian", "NoteDraft", "Prepared", "R
 @dataclass
 class IngestResult:
     action: Literal["created", "merged", "unchanged"]  # "unchanged": nothing was written
-    note: str  # bundle path of the note written ("" when unchanged and no note cites the source)
+    note: str  # bundle path of the note written, where it is when the ingest returns ("" when unchanged and no note cites the source)
     title: str
     folder: str  # "/" or "/finance/pricing"
     created_folders: list[str]
@@ -108,6 +108,8 @@ class IngestResult:
     parts: list[IngestResult] = field(default_factory=list)  # the other sheets of a spreadsheet, filed with this one
     # set when the limit on top-level folders sent this new note to the likeliest root: p_none and p_root (absent when BM25 chose)
     overflow: dict[str, float] | None = None
+    # the note's stable id (its frontmatter `id`): kept when the note moves later; "" for no note, or a note written before ids
+    note_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "usage": self.usage.to_dict(), "parts": [p.to_dict() for p in self.parts]}
@@ -391,6 +393,7 @@ class Librarian:
             ctx.decisions,
             total,
             overflow=deviated,
+            note_id=note.id or "",
         )
 
     def _route_and_match(

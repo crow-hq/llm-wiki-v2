@@ -180,13 +180,24 @@ def _follow(report: BatchReport, moved: list[tuple[str, str]]) -> None:
     """Point the results of `report` at where `_tidy` moved their notes: `moved` holds (path before, path after), of a
     note or of a folder with all it holds, in the order they moved."""
     for _, result in report.results:
-        if isinstance(result, Exception):
-            continue
-        for r in [result, *result.parts]:
-            for before, after in moved:
-                if r.note and (r.note == before or r.note.startswith(before + "/")):
-                    r.note = after + r.note[len(before) :]
-                    r.folder = "/" + r.note.rpartition("/")[0]
+        if not isinstance(result, Exception):
+            _repoint(result, moved)
+
+
+def _repoint(result: IngestResult, moved: list[tuple[str, str]]) -> None:
+    """Point `result` (and the sheets it holds) at where its note and the notes it links to went: `moved` holds (path before,
+    path after), of a note or of a folder with all it holds, in the order they moved."""
+
+    def follow(path: str) -> str:
+        for before, after in moved:
+            if path and (path == before or path.startswith(before + "/")):
+                path = after + path[len(before) :]
+        return path
+
+    for r in [result, *result.parts]:
+        if r.note and (note := follow(r.note)) != r.note:
+            r.note, r.folder = note, "/" + note.rpartition("/")[0]
+        r.related = [follow(p) for p in r.related]
 
 
 def _raw_item(fm: dict[str, Any], text: str) -> Item:
@@ -728,9 +739,16 @@ class Wiki:
                     list(f.get("created_folders") or []),
                     list(f.get("related") or []),
                     [],
+                    note_id=str(f.get("note_id") or ""),
                 )
+            filed_in = result.note
+            # a split that moved the note before a crash lost its `D` record: the id finds where the note went
+            gone = bool(filed_in and result.note_id and not (self.store.root / filed_in).is_file())
+            if gone and (found := self.find_note(result.note_id)) is not None:
+                result.note, result.folder = found.rel, found.folder.label if found.folder else "/"
             self._split(result)
-        filer.done(entry)
+        # the split may have moved the note: the `D` record says where it is now, as the receipt reads it
+        filer.done(entry, {"note": result.note, "folder": result.folder} if result.note != filed_in else None)
 
     def _file_entry(self, entry: _filer.Entry, hub: Hub) -> IngestResult:
         origin = Origin.from_dict(entry.origin) if entry.origin else None
@@ -762,8 +780,9 @@ class Wiki:
             return self._prepare(source)
 
     def _known(self, note_rel: str) -> IngestResult:
-        title = self.store.read(note_rel).title if note_rel else ""
-        return IngestResult("unchanged", note_rel, title, "/" + note_rel.rpartition("/")[0], [], [], [], UsageReport())
+        note = self.store.read(note_rel) if note_rel else None
+        title, note_id = (note.title, note.id or "") if note is not None else ("", "")
+        return IngestResult("unchanged", note_rel, title, "/" + note_rel.rpartition("/")[0], [], [], [], UsageReport(), note_id=note_id)
 
     def _raw_of(self, origin: Origin | None) -> str | None:
         record = self.store.find_origin(origin.key) if origin is not None else None
@@ -837,7 +856,9 @@ class Wiki:
         items = self._sheet_items(item)
         if items == [item]:
             return self._ingest(when(self._source_of(item)))
-        results = [self._ingest(when(self._source_of(one))) for one in items]
+        results: list[IngestResult] = []
+        for one in items:  # the split after a sheet may move the notes of the sheets before it
+            results.append(self._ingest(when(self._source_of(one)), results))
         self._after_sheets(item, items, results)
         first = results[0]
         first.parts = results[1:]
@@ -1187,7 +1208,7 @@ class Wiki:
                         report.not_done, report.stopped = window[i:], f"{item.filename}: {e}"
                         return False
                     if i == single and isinstance(result, IngestResult) and not fixed:
-                        self._split(result)
+                        _follow(report, self._split(result))  # it may move the notes of the windows before
                     report.results.append((item, result))
                     if on_result is not None:
                         on_result(item, result)
@@ -1258,13 +1279,17 @@ class Wiki:
                 for key in sorted(self.store.origin_keys(item.origin.key + "#") - present):
                     self.store.mark_origin_removed(key)
 
-    def _ingest(self, source: Callable[[StepContext], Source]) -> IngestResult:
+    def _ingest(self, source: Callable[[StepContext], Source], before: Sequence[IngestResult] = ()) -> IngestResult:
+        """Prepare and file one source, then the split of its folder; `before`: results given earlier in the same call (the sheets
+        before this one), pointed at where the split moved their notes too."""
         with holding(self._preparing):  # at most `cfg.concurrency` calls prepare at once; they wait here, not for the lock
             ready = self._prepare(source)
         if isinstance(ready, IngestResult):
             return ready
         result = self._file(ready)
-        self._split(result)
+        moved = self._split(result)
+        for earlier in before:
+            _repoint(earlier, moved)
         return result
 
     def _prepare(self, source: Callable[[StepContext], Source]) -> Prepared | IngestResult:
@@ -1406,9 +1431,10 @@ class Wiki:
         if record.hash != content_hash(text) and not (origin.version and origin.version == record.version):
             return None
         rel = record.notes[-1] if record.notes else ""
-        title = self.store.read(rel).title if rel else ""
+        note = self.store.read(rel) if rel else None
+        title, note_id = (note.title, note.id or "") if note is not None else ("", "")
         folder = "/" + rel.rpartition("/")[0]
-        return IngestResult("unchanged", rel, title, folder, [], [], [], UsageReport())
+        return IngestResult("unchanged", rel, title, folder, [], [], [], UsageReport(), note_id=note_id)
 
     def ask(self, question: str, where: dict[str, Any] | None = None, *, at: datetime | date | None = None) -> Answer:
         """Answer a question from the wiki. `where` (field -> value) restricts it to the notes whose `fields` hold all of
@@ -1800,7 +1826,7 @@ class Wiki:
                     placed[i] = label
         return placed
 
-    def _split(self, result: IngestResult) -> None:
+    def _split(self, result: IngestResult) -> list[tuple[str, str]]:
         """CROW: after one document filed alone, one attempt to split its folder when it holds too many notes directly.
 
         The folder is not the root, is above the depth `plan` lays out (`PLAN_DEPTH`, and `max_depth`), holds `SPLIT_AT`
@@ -1810,33 +1836,38 @@ class Wiki:
         multiple tried, also when it opens nothing or fails, so a new `Wiki` on the same bundle does not try again at
         that multiple, only at the next. A folder renamed or moved, or a deleted `log.md`, gets one more attempt. A
         failure never reaches the caller: it is logged as a warning and traced as the decision "split" of `result`.
+        `result` is pointed at where its note, and the notes it links to, went; the moves are returned, as (path before, path after),
+        for the results the caller gave before (none when nothing moved).
         """
         if self.cfg.mode != "crow" or result.action == "unchanged":
-            return
+            return []
         rel = result.folder.strip("/")
         if not rel or rel.count("/") + 1 >= min(PLAN_DEPTH, self.cfg.max_depth) or self.store.note_files(rel) < SPLIT_AT:
-            return  # what the folder's own listing says: the tree is loaded only when a split may be tried
+            return []  # what the folder's own listing says: the tree is loaded only when a split may be tried
         folder = self.store.load().find(result.folder)
         if folder is None or folder.is_root or folder.depth >= min(PLAN_DEPTH, self.cfg.max_depth) or len(folder.notes) < SPLIT_AT:
-            return
+            return []
         multiple = len(folder.notes) // SPLIT_AT
         if multiple <= self.store.last_split_at(folder.rel) // SPLIT_AT:
-            return
+            return []
         opened: list[str] = []
+        moved: list[tuple[str, str]] = []
         try:
             with self.tracker.filing():  # part of filing the document: the cap waits for it
                 plan = self._split_plan(folder)
                 # the moves and the "Split" line are one section: a failure in it undoes all, and the line then says nothing opened
                 with self.store.lock():
-                    self._split_folder(folder, plan, opened)
+                    self._split_folder(folder, plan, opened, moved)
                     self.store.append_log(SPLIT_VERB, self._split_text(folder, multiple, opened), f"{folder.rel}/index.md", folder.label)
+            _repoint(result, moved)  # the document's note, and the notes it links to, may be among the ones moved
             result.decisions.append(Decision("split", "llm", f"{folder.label}: {len(opened)} opened"))
-            return
+            return moved
         except Exception as e:
             log.warning("splitting %s failed: %s", folder.label, e)
             result.decisions.append(Decision("split", "llm", f"{folder.label}: error", fallback=True))
         with self.store.lock():
             self.store.append_log(SPLIT_VERB, self._split_text(folder, multiple, []), f"{folder.rel}/index.md", folder.label)
+        return []  # the section was undone: nothing moved
 
     @staticmethod
     def _split_text(folder: Folder, multiple: int, opened: list[str]) -> str:
@@ -1857,9 +1888,9 @@ class Wiki:
             reply_chars=SPLIT_REPLY_CHARS,
         )
 
-    def _split_folder(self, folder: Folder, plan: SplitPlan, opened: list[str]) -> None:
-        """Make the subfolders `plan` proposes for `folder` and move the notes; the labels made are appended to `opened`.
-        The caller holds the bundle's lock."""
+    def _split_folder(self, folder: Folder, plan: SplitPlan, opened: list[str], moved: list[tuple[str, str]]) -> None:
+        """Make the subfolders `plan` proposes for `folder` and move the notes; the labels made are appended to `opened`, the
+        moves to `moved` as (path before, path after). The caller holds the bundle's lock."""
         notes = list(folder.notes)
         listing = "\n".join(f"{i}. {n.title}: {' '.join((n.summary or '').split())[:200]}" for i, n in enumerate(notes, start=1))
         librarian = self.librarian()
@@ -1886,7 +1917,7 @@ class Wiki:
             taken.update(numbers)
             for i in numbers:
                 try:
-                    self.store.move_note(notes[i - 1].rel, sub.rel)
+                    moved.append((notes[i - 1].rel, self.store.move_note(notes[i - 1].rel, sub.rel).rel))
                 except InputError:  # the note went meanwhile: the others go on
                     continue
 
