@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.3] - 2026-12-13
+
+The path of a note that the split of its folder moved in the same run, and the note's stable id in the result of an ingest.
+
+### Added
+
+- `note_id` in the result of an ingest (`IngestResult`, `ingest --json`, the `remember_file` tool, the record `Receipt.wait()`
+  returns): the note's stable id, which a later move does not change; `Wiki.find_note` finds the note by it.
+
+### Fixed
+
+- An ingest gives the path where its note is when it returns (`Wiki.ingest`, `ingest --json`, `remember_file`): when the
+  document filled its folder and the split that follows moved the note into a new subfolder, `note` and `folder` named the place
+  it had left, and `related` could name notes the split had moved too. The same holds for the sheets of a spreadsheet, whose last
+  sheet could move the note of an earlier one (the link between the sheets then failed after they were filed), and for the
+  results of `ingest_many` before a window that splits. The receipt of `remember` follows the move as well: `wait()` gives the
+  record once the split is through, and `Receipt.note` and `read_note("pending:<id>")` read where the note went, also when the
+  filer takes the entry up again after a crash.
+
 ## [2.0.2] - 2026-12-11
 
 A README that opens with what CROW is and why, a guide to upgrading from 1.x, and when an embedder is worth it.
@@ -1356,6 +1375,7 @@ The first release of the `llm-wiki-v2` repository, built on Google's Open Knowle
 - The package and module are named `llmw2` and the command `llmwiki2`.
 - Dropped the OKF fork (own document parser, no viewer, no reference agent) and the Bifrost gateway.
 
+[2.0.3]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.3
 [2.0.2]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.2
 [2.0.1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.1
 [2.0.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.0

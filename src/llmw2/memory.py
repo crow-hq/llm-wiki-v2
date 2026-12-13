@@ -552,7 +552,7 @@ class Memory:
 
             Call it when the user asks to add, import or file a file; for a whole folder use `sync_folder`, for something said
             in chat `remember`. Its text is filed as `remember` files a text, a spreadsheet one note per sheet, and the file's
-            path is kept as the source. Returns {action, note, folder, related}. Adds or merges, never deletes. An unknown path
+            path is kept as the source. Returns {action, note, note_id, folder, related}. Adds or merges, never deletes. An unknown path
             returns an error.
             With your models, it returns a `job` with requests instead: answer them with `reply`.
             """
@@ -867,7 +867,9 @@ def listed(hits: Hits) -> list[dict[str, Any]] | CallToolResult:
 
 
 def filed(result: IngestResult) -> dict[str, Any]:
-    out: dict[str, Any] = {"action": result.action, "note": result.note, "folder": result.folder, "related": result.related}
+    out: dict[str, Any] = {
+        "action": result.action, "note": result.note, "note_id": result.note_id, "folder": result.folder, "related": result.related
+    }
     return {**out, **deviated([result])}
 
 

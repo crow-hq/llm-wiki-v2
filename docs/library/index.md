@@ -226,8 +226,9 @@ memory tools of the MCP server are in [the memory guide](../wiki/memory.md); `ex
 ### Results
 
 `IngestResult`: `action` (`"created"`, `"merged"` or `"unchanged"`), `note`
-(bundle path), `title`, `folder`, `created_folders`, `related` (paths of the
-See-also links), `decisions` (the trace of who decided what, and with what
+(bundle path, where the note is when the ingest returns, also when the split of its folder moved it), `note_id` (the
+note's stable id, which a later move does not change: `Wiki.find_note` finds it again), `title`, `folder`,
+`created_folders`, `related` (paths of the See-also links), `decisions` (the trace of who decided what, and with what
 confidence) and `usage` (the tokens spent by this ingest).
 
 `Answer`: `text`, `citations` (the notes cited in the text, as `[path.md]`),

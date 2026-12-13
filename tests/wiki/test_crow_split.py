@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -13,10 +14,12 @@ import pytest
 from pydantic import ValidationError
 
 from llmw2 import CROW, Item, ModelError, Origin, Route, Wiki, WikiConfig
+from llmw2.agents.librarian import IngestResult
 from llmw2.agents.prompts import Prompts
 from llmw2.bundle.tree import LOG, Note
 from llmw2.models.usage import UsageTracker
 from tests.wiki.fakes import ContentLLM, FakeClassifier, FakeLLM
+from tests.wiki.office_files import xlsx
 from tests.wiki.problems import errors
 
 HERE, NEW, NONE = "Here", "New subfolder", "None of these"
@@ -588,3 +591,281 @@ def test_the_last_window_of_one_document_splits_after_windows_that_never_did(bun
     assert llm.ops.count(SPLIT) == 1
     assert llm.ops.index(SPLIT) > max(i for i, op in enumerate(llm.ops) if op == SUMMARIZE)
     assert log_lines(wiki, "Split") == ["* **Split**: [/red](red/index.md) - at 48 notes, 0 opened"]
+
+
+# -- the result names where the note is after the split -----------------------------------------------------------------
+
+
+def test_the_result_names_the_new_path_and_folder_of_a_note_the_split_moved(sales: Wiki, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    # ARRANGE
+    seed(sales, 11)
+    llm.add(SPLIT, groups(("renewals", [11, 12])))
+
+    # ACT
+    result = file_note(sales, llm, classifier, 12)
+
+    # ASSERT
+    assert result.note == "sales/renewals/note-12.md"
+    assert (sales.cfg.bundle / result.note).is_file()
+    assert not (sales.cfg.bundle / "sales/note-12.md").exists()
+    assert result.folder == "/sales/renewals"
+    assert result.to_dict()["note"] == "sales/renewals/note-12.md"
+    assert result.to_dict()["folder"] == "/sales/renewals"
+
+
+def test_the_result_is_unchanged_when_the_split_leaves_the_new_note_where_it_was(
+    sales: Wiki, llm: FakeLLM, classifier: FakeClassifier
+) -> None:
+    # ARRANGE
+    seed(sales, 11)
+    llm.add(SPLIT, groups(("renewals", [1, 2])))
+
+    # ACT
+    result = file_note(sales, llm, classifier, 12)
+
+    # ASSERT
+    assert splits(llm) == 1
+    assert result.note == "sales/note-12.md"
+    assert result.folder == "/sales"
+    assert (sales.cfg.bundle / result.note).is_file()
+
+
+@pytest.mark.parametrize("failure", ["malformed", "error"])
+def test_the_result_keeps_the_original_path_when_the_split_fails(bundle: Path, failure: str) -> None:
+    # ARRANGE
+    tracker = UsageTracker()
+    llm = FakeLLM(tracker) if failure == "malformed" else SplitFailsLLM(tracker)
+    classifier = FakeClassifier(tracker)
+    wiki = Wiki(WikiConfig(bundle=bundle, mode="crow"), llm=llm, classifier=classifier)
+    wiki.init()
+    add_folder(wiki, "/", "sales", "Sales documents.")
+    seed(wiki, 11)
+    if failure == "malformed":
+        llm.add(SPLIT, {"folders": "bad"}, {"folders": "bad"})
+
+    # ACT
+    result = file_note(wiki, llm, classifier, 12)  # type: ignore[arg-type]
+
+    # ASSERT
+    assert result.note == "sales/note-12.md"
+    assert result.folder == "/sales"
+    assert (wiki.cfg.bundle / result.note).is_file()
+
+
+def test_the_related_paths_of_the_result_follow_a_related_note_the_split_moved(
+    sales: Wiki, llm: FakeLLM, classifier: FakeClassifier
+) -> None:
+    # ARRANGE
+    seed(sales, 11)
+    classifier.noul_scores["relate"] = {'"Note 01"': 0.9}
+    llm.add(SPLIT, groups(("renewals", [1, 2])))
+
+    # ACT
+    result = file_note(sales, llm, classifier, 12)
+
+    # ASSERT
+    assert result.note == "sales/note-12.md"
+    assert "renewals/note-01.md" in sales.store.read(result.note).body  # the link in the note itself points at the new place
+    assert result.related == ["sales/renewals/note-01.md"]
+    assert (sales.cfg.bundle / result.related[0]).is_file()
+
+
+def test_the_result_carries_the_stable_id_of_the_note_also_after_the_split_moved_it(
+    sales: Wiki, llm: FakeLLM, classifier: FakeClassifier
+) -> None:
+    # ARRANGE
+    seed(sales, 11)
+    llm.add(SPLIT, groups(("renewals", [11, 12])))
+
+    # ACT
+    result = file_note(sales, llm, classifier, 12)
+
+    # ASSERT
+    assert result.note == "sales/renewals/note-12.md"
+    assert result.note_id
+    assert result.note_id == sales.store.read(result.note).id
+    assert result.to_dict()["note_id"] == result.note_id
+    found = sales.find_note(result.note_id)
+    assert found is not None and found.rel == result.note
+
+
+def test_an_unchanged_ingest_gives_the_id_of_the_existing_note(sales: Wiki, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    # ARRANGE
+    seed(sales, 3)
+    origin = Origin("onedrive", "me", "item-4")
+    llm.add(SUMMARIZE, draft(title(4)))
+    classifier.add_choice("route", "/sales", {"/sales": 0.9, NONE: 0.1}, 0.9)
+    first = sales.ingest("Text of note 4.", origin=origin)
+
+    # ACT
+    again = sales.ingest("Text of note 4.", origin=origin)
+
+    # ASSERT
+    assert again.action == "unchanged"
+    assert first.note_id and again.note_id == first.note_id
+
+
+def test_note_id_defaults_to_empty() -> None:
+    from llmw2.agents.librarian import IngestResult
+
+    fields = IngestResult.__dataclass_fields__
+    assert fields["note_id"].default == ""
+
+
+def test_the_mcp_helper_filed_returns_the_note_id(sales: Wiki, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    from llmw2.memory import filed
+
+    # ARRANGE
+    result = file_note(sales, llm, classifier, 1)
+
+    # ACT
+    out = filed(result)
+
+    # ASSERT
+    assert out["note_id"] == result.note_id != ""
+    assert {"action", "note", "folder", "related"} <= set(out)
+
+
+def test_remember_reports_the_path_and_id_the_split_gave_the_note(sales: Wiki, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    # ARRANGE
+    seed(sales, 11)
+    llm.add(SUMMARIZE, draft(title(12)))
+    classifier.add_choice("route", "/sales", {"/sales": 0.9, NONE: 0.1}, 0.9)
+    llm.add(SPLIT, groups(("renewals", [11, 12])))
+
+    # ACT
+    r = sales.remember("Text of note 12.")
+    r.wait(30)
+    sales.drain(30)
+
+    # ASSERT
+    try:
+        assert r.note == "sales/renewals/note-12.md"
+        assert (sales.cfg.bundle / r.note).is_file()
+        assert r.wait(30)["note"] == r.note
+        assert r.wait(30)["note_id"] == sales.store.read(r.note).id != ""
+    finally:
+        sales.close()
+
+
+# -- where the notes are after the split, more cases ---
+
+
+def test_a_receipt_waited_right_away_names_the_place_the_split_gave_the_note(sales: Wiki, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    # ARRANGE
+    seed(sales, 11)
+    llm.add(SUMMARIZE, draft(title(12)))
+    classifier.add_choice("route", "/sales", {"/sales": 0.9, NONE: 0.1}, 0.9)
+    llm.add(SPLIT, groups(("renewals", [11, 12])))
+
+    # ACT
+    try:
+        r = sales.remember("Text of note 12.")
+        done = r.wait(30)  # no drain before it
+
+        # ASSERT
+        assert done["note"] == "sales/renewals/note-12.md"
+        assert (sales.cfg.bundle / done["note"]).is_file()
+        assert r.note == "sales/renewals/note-12.md"
+    finally:
+        sales.close()
+
+
+def test_the_result_of_an_earlier_sheet_names_the_place_a_later_split_gave_its_note(
+    sales: Wiki, llm: FakeLLM, classifier: FakeClassifier
+) -> None:
+    # ARRANGE: the workbook's two sheets file as notes 11 and 12; the split after the second moves the first with note 3
+    seed(sales, 10)
+    for n in (11, 12):
+        llm.add(SUMMARIZE, draft(title(n)))
+        classifier.add_choice("route", "/sales", {"/sales": 0.9, NONE: 0.1}, 0.9)
+    llm.add(SPLIT, groups(("renewals", [3, 11])))
+    data = xlsx({"North": [["Code"], ["n-1"]], "South": [["Code"], ["s-1"]]})
+
+    # ACT
+    result = sales.ingest_file(data, "sales.xlsx")
+
+    # ASSERT
+    assert [r.title for r in [result, *result.parts]] == [title(11), title(12)]
+    assert splits(llm) == 1
+    assert result.note == "sales/renewals/note-11.md"
+    assert result.folder == "/sales/renewals"
+    assert (sales.cfg.bundle / result.note).is_file()
+    assert not (sales.cfg.bundle / "sales/note-11.md").exists()
+    assert result.parts[0].note == "sales/note-12.md"
+    assert (sales.cfg.bundle / result.parts[0].note).is_file()
+
+
+class MovingLLM(BatchLLM):
+    """Answers a split by moving the notes whose title mentions `topic` (and a seeded one) into "renewals"."""
+
+    topic = ""
+
+    def _split(self, user: str) -> Any:
+        numbers = [int(m.group(1)) for m in re.finditer(r"^(\d+)\. .*" + re.escape(self.topic), user, re.MULTILINE)]
+        return groups(("renewals", [*numbers, 4])) if numbers else {"folders": []}
+
+
+def test_the_result_of_an_earlier_window_names_the_place_a_later_windows_split_gave_its_note(
+    bundle: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from llmw2 import wiki as W
+
+    # ARRANGE: windows of two documents: the first files documents 0 and 1 (11 notes), the second, of one document, makes the 12th
+    monkeypatch.setattr(W, "PLAN_BATCH", 2)
+    llm = MovingLLM(UsageTracker())
+    llm.topic = "red-0"
+    wiki = Wiki(WikiConfig(bundle=bundle, mode="crow", concurrency=1), llm=llm, classifier=RedClassifier(llm.usage))
+    wiki.init()
+    add_folder(wiki, "/", "red", "Red things.")
+    seed(wiki, 9, "/red")
+
+    # ACT
+    report = wiki.ingest_many([doc(n) for n in range(3)])
+
+    # ASSERT
+    assert report.stopped is None and len(report.results) == 3
+    assert llm.ops.count(SPLIT) == 1
+    first = report.results[0][1]
+    assert isinstance(first, IngestResult)
+    assert first.note.startswith("red/renewals/")
+    assert first.folder == "/red/renewals"
+    assert (wiki.cfg.bundle / first.note).is_file()
+    assert wiki.store.read(first.note).title == first.title
+
+
+def test_a_filed_entry_whose_note_a_split_moved_before_a_crash_is_done_at_the_new_place(
+    sales: Wiki, bundle: Path, llm: FakeLLM, classifier: FakeClassifier
+) -> None:
+    from llmw2 import filer as F
+    from llmw2.bundle import journal as J
+
+    # ARRANGE: an entry with its F record at "sales/note-12.md", the note moved by a split, and no D record
+    seed(sales, 11)
+    note = add_note(sales, "/sales", title(12))
+    assert note.rel == "sales/note-12.md"
+    add_folder(sales, "/sales", "renewals", "Renewals.")
+    sales.move_note("sales/note-12.md", "/sales/renewals")
+    at = "2026-01-01T00:00:00.000000+00:00"
+    hub = F.hub_for(bundle)
+    hub.journal.prepare()
+    entry = hub.journal.append_entry("Text of note 12.", key="k12", hash="h12", at=at)
+    hub.journal.append(
+        J.T_FILED, {"id": entry.id, "note": "sales/note-12.md", "note_id": note.id, "action": "created", "folder": "/sales"}
+    )
+    hub.refresh()
+    receipt = F.Receipt(entry.id, "k12", at, None, hub)
+    sales.close()
+
+    # ACT: a new process opens the bundle and files what is owed
+    again = Wiki(WikiConfig(bundle=bundle, mode="crow"), llm=llm, classifier=classifier)
+    try:
+        again.drain(30)
+        done = receipt.wait(30)
+
+        # ASSERT
+        assert done["note"] == "sales/renewals/note-12.md"
+        assert receipt.note == "sales/renewals/note-12.md"
+        assert (bundle / receipt.note).is_file()
+    finally:
+        again.close()
