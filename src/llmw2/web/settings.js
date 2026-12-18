@@ -189,7 +189,7 @@ export async function showSettings(onSaved, said = "", want = {}) {
     $("#f-classifier_api_key").style.display = preset.needs_key || local(cp) ? "" : "none";
     $("#classifier_api_key").placeholder = saved ? `saved: ${saved} · leave empty to keep`
       : shared ? "empty: the OpenRouter key above serves it too" : local(cp) ? "its key, if it wants one" : `your ${CLF_NAME[cp] || cp} key`;
-    $("#crow-hint").innerHTML = `Filled from the ${PRESET_NAME[preset.crow_preset] || preset.crow_preset} preset when you choose the classifier `
+    $("#crow-hint").innerHTML = `Filled from the ${esc(PRESET_NAME[preset.crow_preset] || preset.crow_preset)} preset when you choose the classifier `
       + `(Laya's for Custom, Jev's for OpenRouter and TypeSafe); change them when you need to. <a href="#" id="crow-reset">Reset to the preset</a>`;
     if (crow && preset.needs_key && !saved && !shared) $("#advanced").open = true; // CROW cannot start without it
   };

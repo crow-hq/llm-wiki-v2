@@ -7,15 +7,16 @@ from __future__ import annotations
 
 import ast
 import io
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
 import pytest
 
 from llmw2.bundle import formats
-from llmw2.bundle.files import SUFFIXES, extract_text
+from llmw2.bundle.files import SUFFIXES, extract_text, sheet_sources
 from llmw2.errors import InputError
-from tests.wiki.office_files import ODF, docx, odf, ods_table, p, pack, pptx, tbl, xlsx
+from tests.wiki.office_files import ODF, PRES, RELS, WMC, docx, odf, ods_table, p, pack, pptx, tbl, xlsx
 
 
 def test_docx_becomes_markdown_with_its_headings_lists_tables_and_footnotes() -> None:
@@ -366,3 +367,165 @@ def test_odt_headings_over_80_characters_or_with_a_blank_are_paragraphs_and_fill
         + ods_table("T", [["Data", "........"]])
     )
     assert formats.markdown(odf(body)) == f"# {'A' * 80}\n\n{'B' * 81}\n\nNome ___\n\nFirma ___\n\n| Data | ___ |\n| --- | --- |"
+
+# -- a document that is too big or too odd for its size ------------------------------------------------------------
+
+
+def _with_parts(data: bytes, **parts: str) -> bytes:
+    """`data` with these parts replaced (the key is the part name with "/" written as "__", "." as "_")."""
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        kept: dict[str, str | bytes] = {n: z.read(n) for n in z.namelist()}
+    for name, xml in parts.items():
+        kept[name.replace("__", "/").replace("_xml_rels", ".xml.rels").replace("_xml", ".xml")] = xml
+    return pack(kept)
+
+
+def _same_string_cells(count: int) -> str:
+    """A worksheet of `count` rows, each one cell that points to the first shared string."""
+    rows = "".join(f'<row r="{i}"><c r="A{i}" t="s"><v>0</v></c></row>' for i in range(1, count + 1))
+    return f'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>'
+
+
+def test_a_spreadsheet_whose_cells_hold_more_than_max_chars_is_cut_and_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
+    # ARRANGE: one long shared string, referenced by a hundred cells
+    monkeypatch.setattr(formats, "MAX_CHARS", 1000)
+    data = _with_parts(xlsx({"S": [["x" * 400]]}), xl__worksheets__sheet1_xml=_same_string_cells(100))
+
+    # ACT
+    [(name, rows)] = formats.sheets(data)
+
+    # ASSERT: two cells fit, the third does not, and the last row tells it
+    assert name == "S" and rows[:2] == [["x" * 400], ["x" * 400]]
+    assert len(rows) == 3 and rows[2][0].endswith("text cut at 1,000 characters]")
+
+
+def test_a_spreadsheet_within_max_chars_is_read_whole_and_a_cut_one_stays_small_as_a_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    # ARRANGE
+    whole = _with_parts(xlsx({"S": [["x" * 400]]}), xl__worksheets__sheet1_xml=_same_string_cells(2))
+
+    # ACT / ASSERT: it fits, nothing is added
+    assert formats.sheets(whole) == [("S", [["x" * 400], ["x" * 400]])]
+    monkeypatch.setattr(formats, "MAX_CHARS", 1000)
+    cut = _with_parts(xlsx({"S": [["x" * 400]]}), xl__worksheets__sheet1_xml=_same_string_cells(5000))
+    source = "\n".join(text for _, text in sheet_sources(cut, "big.xlsx"))
+    assert len(source) < 2000 and "text cut at 1,000 characters" in source
+
+
+def test_sheets_after_the_one_that_filled_the_budget_are_left_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(formats, "MAX_CHARS", 500)
+
+    names = [name for name, _ in formats.sheets(xlsx({"A": [["y" * 600]], "B": [["z"]]}))]
+
+    assert names == ["A"]
+
+
+def test_an_ods_row_of_repeated_long_cells_is_cut_by_the_same_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    # ARRANGE: a cell of 100 characters repeated 1024 times, in each of 50 rows
+    monkeypatch.setattr(formats, "MAX_CHARS", 5000)
+    cell = f'<table:table-cell table:number-columns-repeated="1024"><text:p>{"x" * 100}</text:p></table:table-cell>'
+    table = '<table:table table:name="T">' + f"<table:table-row>{cell}</table:table-row>" * 50 + "</table:table>"
+
+    # ACT
+    [(_, rows)] = formats.sheets(odf(table, "spreadsheet"))
+
+    # ASSERT: the first row (100k characters) is already past the budget: nothing but the note
+    assert rows == [["[… the data goes on: text cut at 5,000 characters]"]]
+
+
+def test_an_ods_cell_repeated_a_negative_number_of_times_does_not_enlarge_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(formats, "MAX_CHARS", 500)
+    grows = f'<table:table-cell table:number-columns-repeated="-1000000"><text:p>{"x" * 100}</text:p></table:table-cell>'
+    cell = f'<table:table-cell><text:p>{"y" * 600}</text:p></table:table-cell>'
+    table = f'<table:table table:name="T"><table:table-row>{grows}{cell}</table:table-row></table:table>'
+
+    assert formats.sheets(odf(table, "spreadsheet")) == [("T", [["[… the data goes on: text cut at 500 characters]"]])]
+
+
+def test_an_ods_within_the_budget_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(formats, "MAX_CHARS", 5000)
+    cell = '<table:table-cell table:number-columns-repeated="3"><text:p>ab</text:p></table:table-cell>'
+    table = f'<table:table table:name="T"><table:table-row>{cell}</table:table-row></table:table>'
+
+    assert formats.sheets(odf(table, "spreadsheet")) == [("T", [["ab", "ab", "ab"]])]
+
+
+DECK = [("One", [("a", 0)], "note one"), ("Two", [("b", 0)], "note two")]
+
+
+def test_a_slide_part_listed_again_is_read_once_and_the_deck_is_as_without_the_repeats() -> None:
+    # ARRANGE: the presentation lists the first slide three times
+    listed = (
+        f"<p:presentation {PRES}><p:sldIdLst>"
+        + '<p:sldId id="256" r:id="rId1"/>' * 3
+        + '<p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>'
+    )
+
+    # ACT / ASSERT
+    assert formats.markdown(_with_parts(pptx(DECK), ppt__presentation_xml=listed)) == formats.markdown(pptx(DECK))
+
+
+def test_a_notes_slide_shared_by_many_slides_is_parsed_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    # ARRANGE: the second slide points to the notes slide of the first, twice
+    data = _with_parts(
+        pptx(DECK),
+        ppt__slides___rels__slide2_xml_rels=(
+            f'<Relationships {RELS}><Relationship Id="rN" Type="notesSlide" Target="../notesSlides/notesSlide1.xml"/>'
+            '<Relationship Id="rM" Type="notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>'
+        ),
+    )
+    reads: list[str] = []
+    real = formats._xml
+
+    def counting(z: formats._Package, name: str) -> ET.Element:
+        reads.append(name)
+        return real(z, name)
+
+    monkeypatch.setattr(formats, "_xml", counting)
+
+    # ACT
+    text = formats.markdown(data)
+
+    # ASSERT
+    assert reads.count("ppt/notesSlides/notesSlide1.xml") == 1 and text.count("Notes: note one") == 2
+
+
+def test_the_xml_of_a_whole_package_is_bounded_not_only_each_part(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = docx(p("hello"), footnotes={1: "note"})
+    formats.markdown(data)  # fits as it is
+    monkeypatch.setattr(formats, "MAX_TOTAL", 1000)
+
+    with pytest.raises(InputError, match="package inflates past 1,000 bytes"):
+        formats.markdown(data)
+
+
+def _part_in(encoding: str, doctype: str, text: str = "a") -> bytes:
+    xml = f'<?xml version="1.0" encoding="{encoding}"?>{doctype}<w:document {WMC}><w:body>{p(text)}</w:body></w:document>'
+    return pack({"word/document.xml": xml.encode(encoding)})
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-8", "iso-8859-1"])
+def test_a_document_type_is_refused_in_any_encoding_of_the_part(encoding: str) -> None:
+    with pytest.raises(InputError, match="document type"):
+        formats.markdown(_part_in(encoding, '<!DOCTYPE d [<!ENTITY e "x">]>'))
+
+
+def test_a_part_in_an_encoding_the_parser_cannot_read_is_an_input_error() -> None:
+    with pytest.raises(InputError):
+        formats.markdown(_part_in("utf-32", '<!DOCTYPE d [<!ENTITY e "x">]>'))
+
+
+def test_a_document_type_far_into_a_part_is_refused() -> None:
+    xml = f'<!-- {"x" * 10_000} --><!DOCTYPE d [<!ENTITY e "x">]><w:document {WMC}><w:body>{p("a")}</w:body></w:document>'
+
+    with pytest.raises(InputError, match="document type"):
+        formats.markdown(pack({"word/document.xml": xml}))
+
+
+def test_text_that_shows_a_document_type_escaped_as_xml_requires_is_read() -> None:
+    text = "write <!DOCTYPE html> first and <!ENTITY x> never"
+
+    assert formats.markdown(docx(p(text))) == text
+
+
+def test_a_utf_16_part_without_a_document_type_is_still_read() -> None:
+    assert formats.markdown(_part_in("utf-16", "", "caffè")) == "caffè"

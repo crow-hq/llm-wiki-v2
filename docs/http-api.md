@@ -16,6 +16,20 @@ To find notes with no model call: `llmwiki2 search "burner service" -k 5` (`--wh
 `llmwiki2 rebuild [folder] --yes` deletes every note, raw copy and archived version and files the documents again on the folders the wiki has (the documents of `folder`, or with no folder the wiki's own raw copies), with no plan and no new folder; without `--yes` it only says what it would do and exits with 2. A note the limit on top-level folders sent to the likeliest existing folder instead of a new one is marked `overflow` in its frontmatter, logged in `log.md` as "Deviated note", and listed with the root it went to and its probabilities by `sync`, `ingest` and `rebuild`.
 In CROW mode, `llmwiki2 audit [--min-confidence 0.7] [--apply]` lists the notes the classifier would file in another branch today (it asks the same single choice among every folder, and proposes only a move to another branch, never deeper into the note's own folder and never up; no LLM call; it moves them only with `--apply`; `--min-confidence` is compared with that choice's top probability, a scale that has not been recalibrated), and `llmwiki2 health [--min-filed 5] [--max-share 0.3]` shows, from `log.md`, the folders that keep needing new subfolders or the LLM fallback (folders laid out by a plan or a split are not counted as new subfolders). Every new note carries a stable `id` in its frontmatter (`wiki.find_note(id)`).
 
+**Who may reach it.** The wiki has no login: anyone who can reach the port can read, change and empty it. A server started
+on `localhost` (the default) answers only requests naming a loopback `Host`, and `docker compose` publishes its port on
+`127.0.0.1` only (`OKF_HOST=0.0.0.0` in `.env` opens it). A server open to a network answers any `Host` until you list the
+names it answers to in `OKF_ALLOWED_HOSTS` (or `create_app(..., allowed_hosts=[...])`; loopback names and IP addresses always
+work), so a hostile domain re-pointed at it cannot read it from your browser; `serve` says in one line when none is listed.
+To open it to other people, put a reverse proxy that asks for a login in front of it, and have the proxy set `X-Author`. A
+request a browser marks `Sec-Fetch-Site: cross-site` is refused on every route but `/` and `/web` (a link from another site
+opens the page), and the settings can be changed only from this machine: a request with a `Forwarded`, `X-Forwarded-For`,
+`X-Forwarded-Host` or `X-Real-IP` header counts as coming through a proxy and never changes them. A proxy on the same
+machine needs more: nginx's default `proxy_pass http://127.0.0.1:8000` sends no forwarding header and rewrites `Host`, so a request through it looks local. Behind one, set `OKF_LOCK_SETTINGS=1` (or `create_app(..., lock_settings=True)`), which makes the
+settings read-only for everybody, and have the proxy send the original `Host` and `X-Forwarded-For` (nginx:
+`proxy_set_header Host $host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`). Every answer carries a Content-Security-Policy that lets the page load only from
+the server itself.
+
 | Endpoint | What it does |
 |---|---|
 | `GET /` | the web UI |

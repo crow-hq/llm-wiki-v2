@@ -13,6 +13,7 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import bisect
 import os
 import posixpath
 import re
@@ -42,20 +43,51 @@ def same_stamp(a: Stamp, b: Stamp) -> bool:
     """Whether two stamps are of the same file content. A listing gives no inode on Windows (0): it then says nothing."""
     return a[:2] == b[:2] and (a[2] == b[2] or 0 in (a[2], b[2]))
 
+# The parts of a link have a size limit (a title, a path, a name: none is longer in a real text), so that a run of "[" costs time in
+# proportion to its length, not to its square.
 _ENTRY = re.compile(r"^[*-]\s+\[(?P<title>[^\]]*)\]\((?P<link>[^)\s]+)\)\s*(?:-\s*(?P<text>.*))?$")
-_LINK = re.compile(r"\[(?P<text>[^\]]*)\]\((?P<link>[^)\s]+)\)")
-_MD_LINK = re.compile(r"\[(?P<text>[^\]]*)\]\((?P<link>[^)\s#:]+\.md(?:#[^)\s]*)?)\)")
-_WIKI_LINK = re.compile(r"!?\[\[(?P<name>[^\]|]+)(?:\|(?P<label>[^\]]*))?\]\]")
+_LINK = re.compile(r"\[(?P<text>[^\]]{0,500})\]\((?P<link>[^)\s]{1,500})\)")
+_MD_LINK = re.compile(r"\[(?P<text>[^\]]{0,500})\]\((?P<link>[^)\s#:]{1,500}\.md(?:#[^)\s]{0,200})?)\)")
+_WIKI_LINK = re.compile(r"!?\[\[(?P<name>[^\][|]{1,250})(?:\|(?P<label>[^\]]{0,250}))?\]\]")
 # a fenced block (``` or ~~~, to its closing fence or the end) or an inline code span (not across a blank line)
 CODE = re.compile(
     r"^ {0,3}(?P<fence>`{3,}|~{3,}).*?(?:^ {0,3}(?P=fence)[`~]*[ \t]*$|\Z)"
-    r"|(?P<ticks>`+)(?!`)(?:[^\n]|\n(?!\s*\n))*?(?<!`)(?P=ticks)(?!`)",
+    r"|(?<!`)(?P<ticks>`+)(?!`)(?:[^\n]|\n(?!\s*\n))*?(?<!`)(?P=ticks)(?!`)",
     re.MULTILINE | re.DOTALL,
 )
 
 
-def slugify(text: str, *, max_len: int = 60, fallback: str = "note") -> str:
-    """Lowercase ASCII words joined by '-', cut at a word boundary."""
+# the names Windows keeps for devices: a file or a folder of one of them (with or without an extension) cannot be made there
+WINDOWS_DEVICES = frozenset({"nul", "con", "prn", "aux", *(f"com{n}" for n in range(1, 10)), *(f"lpt{n}" for n in range(1, 10))})
+DEVICE_SUFFIX = "-1"
+_WINDOWS = os.name == "nt"  # tests set it to run the other rules
+
+
+def device_safe(slug: str) -> str:
+    """`slug`, with a suffix if Windows would take it for a device. On every system, so a wiki can be copied between them."""
+    return slug + DEVICE_SUFFIX if slug in WINDOWS_DEVICES else slug
+
+
+def is_remote(path: str) -> bool:
+    """Whether a path that comes from a text (a link, a request) could name a file on another machine, or on another drive, when
+    Windows resolves it: two separators in a row (a UNC path, whatever its first character) or a colon. Windows takes a backslash
+    for a separator, so it is turned into one first (`finance\\pricing.md` is still a path of the wiki). Decided on the text alone,
+    before any file is looked at: asking for a UNC path makes the machine send the user's credentials to its host. Elsewhere a
+    backslash and a colon are ordinary characters, and nothing is remote."""
+    if not _WINDOWS:
+        return False
+    return "//" in (path.replace("\\", "/")) or ":" in path
+
+
+def is_raw(resource: object) -> bool:
+    """Whether the `resource` of a note's source is a raw copy of the bundle ("/raw/x.md"). One that climbs out of the folder is not:
+    a note made elsewhere could have any file of this computer read as its source, or deleted with it."""
+    return isinstance(resource, str) and resource.startswith(f"/{RAW}/") and ".." not in re.split(r"[/\\]", resource)
+
+
+def slugify(text: str, *, max_len: int = 60, fallback: str = "note", filename: bool = True) -> str:
+    """Lowercase ASCII words joined by '-', cut at a word boundary; as a `filename`, a Windows device name gets a suffix
+    (`device_safe`)."""
     ascii_text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
     slug = re.sub(r"[^a-z0-9]+", "-", ascii_text.lower()).strip("-")
     if len(slug) > max_len:
@@ -63,7 +95,7 @@ def slugify(text: str, *, max_len: int = 60, fallback: str = "note") -> str:
         slug = (cut if slug[max_len] == "-" else cut.rsplit("-", 1)[0] or cut).strip("-")
     if slug in {"index", "log"}:
         slug = f"{slug}-{fallback}"
-    return slug or fallback
+    return device_safe(slug or fallback) if filename else slug or fallback
 
 
 def rel_link(from_dir: str, to_rel: str) -> str:
@@ -167,7 +199,11 @@ class Folder:
         return next((f for f in self.walk() if f.rel == rel), None)
 
     def subfolder(self, name: str) -> Folder | None:
-        return next((f for f in self.subfolders if f.name == name), None)
+        """The subfolder called `name`; for a name that `device_safe` made, the folder of the plain name a wiki written elsewhere has."""
+        found = next((f for f in self.subfolders if f.name == name), None)
+        if found is None and name.endswith(DEVICE_SUFFIX) and (plain := name.removesuffix(DEVICE_SUFFIX)) in WINDOWS_DEVICES:
+            found = next((f for f in self.subfolders if f.name == plain), None)
+        return found
 
     def note(self, slug: str) -> Note | None:
         return next((n for n in self.notes if n.slug == slug), None)
@@ -358,7 +394,7 @@ def refresh_entries(body: str, from_rel: str, target: str, entry: Callable[[str]
 def link_target(from_rel: str, link: str) -> str | None:
     """The bundle path a link in the document at `from_rel` points to ("/x.md" from the root); None off the bundle."""
     link = link.split("#")[0]
-    if not link or ":" in link:  # a web or mail link, or only an anchor
+    if not link or ":" in link or is_remote(link):  # a web or mail link, only an anchor, or a path off this machine
         return None
     return posixpath.normpath(link.lstrip("/") if link.startswith("/") else posixpath.join(note_dir(from_rel), link))
 
@@ -431,8 +467,14 @@ def dead_links_to_text(body: str, from_rel: str, exists: Callable[[str], bool]) 
 
     def convert(text: str, pattern: re.Pattern[str], fix: Callable[[re.Match[str]], str]) -> str:
         """Fix the matches of `pattern` unless one lies wholly in code: code inside a link's text does not protect it."""
-        spans = [(c.start(), c.end()) for c in CODE.finditer(text)]
-        return pattern.sub(lambda m: m[0] if any(a <= m.start() and m.end() <= b for a, b in spans) else fix(m), text)
+        spans = [(c.start(), c.end()) for c in CODE.finditer(text)]  # in order, none inside another
+        starts = [a for a, _ in spans]
+
+        def in_code(m: re.Match[str]) -> bool:
+            i = bisect.bisect_right(starts, m.start()) - 1
+            return i >= 0 and m.end() <= spans[i][1]
+
+        return pattern.sub(lambda m: m[0] if in_code(m) else fix(m), text)
 
     body = convert(body, _WIKI_LINK, lambda m: m["label"] or m["name"])
     return convert(body, _MD_LINK, md)

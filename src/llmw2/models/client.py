@@ -66,6 +66,10 @@ class HttpModel:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
+    def _without_key(self, text: object) -> str:
+        """What a server or the HTTP client says of a request, for a message: a key it repeats is left out."""
+        return str(text).replace(self.api_key, "[key]") if self.api_key else str(text)
+
     def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         if self.needs_key and not self.api_key:  # fail here, not with the provider's 401 after a round trip
             raise ModelError(f"no API key for the {self.kind}: add one in the settings (the gear) or run llmwiki2 setup")
@@ -78,7 +82,7 @@ class HttpModel:
                 response = self.client.post(url, json=payload, headers=headers)
             except httpx.TransportError as e:
                 if attempt == self.attempts:
-                    raise ModelError(f"{self.kind} request to {url} failed: {e}") from e
+                    raise ModelError(f"{self.kind} request to {url} failed: {self._without_key(e)}") from e
             else:
                 if response.status_code < 400:
                     try:
@@ -89,7 +93,8 @@ class HttpModel:
                         raise ModelError(f"{self.kind} answered a non-object from {url}")
                     return data
                 if response.status_code not in self.retry_status or attempt == self.attempts:
-                    raise ModelError(f"{self.kind} {response.status_code} from {url}: {response.text[:300]}", status=response.status_code)
+                    said = self._without_key(response.text)[:300]
+                    raise ModelError(f"{self.kind} {response.status_code} from {url}: {said}", status=response.status_code)
                 wait = max(wait, _retry_after(response))
                 if wait > self.max_retry_after:
                     raise ModelError(f"{self.kind} {response.status_code} from {url}: busy for {wait:.0f}s, try again later")

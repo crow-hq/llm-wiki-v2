@@ -23,7 +23,9 @@ library, comes from the environment; it wins over the settings file. A commented
 | `OKF_CLASSIFIER_BASE_URL` | the classifier provider's | System One endpoint (required for `custom`) |
 | `OKF_CONFIG` | `~/.config/llm-wiki/config.json` | the settings file |
 | `OKF_PROMPTS_DIR` | — | folder whose prompt files replace the packaged ones |
-| `OKF_UPLOAD_MB` | `25` | largest file or text the server accepts (413 above it) |
+| `OKF_UPLOAD_MB` | `25` | largest file or text the server accepts (413 above it), counted as the body arrives whether or not the request says its length |
+| `OKF_LOCK_SETTINGS` | `false` | `1/0`, `true/false`, `yes/no` or `on/off`: `true` makes the settings read-only for everybody. Set it behind a reverse proxy on the same machine, which makes every request look local |
+| `OKF_ALLOWED_HOSTS` | — | comma-separated host names a server open to a network answers to (`wiki.example.com,wiki.lan`; a port or a URL is reduced to its host, `*` is refused and stops the start); any other `Host` is refused with 403. Loopback names and IP addresses always work. Not set: any name is accepted, and `llmwiki2 serve` says so when it starts. `docker-compose.yml` sets it to `localhost` unless `.env` says otherwise |
 | `OKF_MCP` | `false` | `true` serves the wiki as an MCP memory at `/mcp`, as **Memory** → **Start** does on the page |
 | `OKF_MCP_MODELS` | `wiki` | whose models do the memory's work: `wiki` (the ones above), `client` (the MCP client's, on its own plan) or `hybrid` (the client writes, this wiki's classifier decides) |
 | `OKF_CONCURRENCY` | `8` | documents read and summarized at once by `sync`, the web page, `Wiki.ingest_many` and the filer of `remember` (1 to 16); filing stays one at a time |

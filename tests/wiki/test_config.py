@@ -303,3 +303,16 @@ def test_paths_starting_with_a_tilde_are_in_the_home_folder(home: Path) -> None:
     cfg = WikiConfig.from_env({"OKF_BUNDLE": "~/my-wiki", "OKF_USAGE_LOG": "~/logs/usage.jsonl", "OKF_PROMPTS_DIR": "~/prompts"})
 
     assert (cfg.bundle, cfg.usage_log, cfg.prompts_dir) == (home / "my-wiki", home / "logs" / "usage.jsonl", home / "prompts")
+
+
+def test_from_env_when_a_key_is_broken_then_the_error_does_not_repeat_it(tmp_path: Path) -> None:
+    for variable in ("OKF_LLM_API_KEY", "OKF_CLASSIFIER_API_KEY", "OKF_EMBEDDER_API_KEY"):
+        with pytest.raises(ValidationError) as caught:
+            WikiConfig.from_env(env_for(tmp_path, **{variable: "sk-secret\nvalue"}))
+        assert "copy it again" in str(caught.value) and "sk-secret" not in str(caught.value)
+
+
+def test_from_env_when_another_setting_is_wrong_then_the_error_does_not_show_the_key(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError) as caught:
+        WikiConfig.from_env(env_for(tmp_path, OKF_LLM_API_KEY="sk-secret", OKF_LLM_PROVIDER="nowhere"))
+    assert "nowhere" in str(caught.value) and "sk-secret" not in str(caught.value)

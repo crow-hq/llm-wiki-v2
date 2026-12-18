@@ -235,7 +235,7 @@ function makeBeacons(v) {
   }).filter((b) => b.anchor.length);
   if (v.why) stage.beacons.push({ ...v.why, id: "why", core: true, name: v.why.name || "Why", caption: v.why.caption || plain(v.why.title), anchor: [], frame: [] });
   const host = stage.ui.querySelector(".vy-beacons");
-  host.innerHTML = stage.beacons.map((b) => `<button type="button" class="vy-beacon${b.core ? " core" : ""}" data-id="${b.id}" aria-label="${esc(b.name)}: ${esc(plain(b.caption || b.title))}">
+  host.innerHTML = stage.beacons.map((b) => `<button type="button" class="vy-beacon${b.core ? " core" : ""}" data-id="${esc(b.id)}" aria-label="${esc(b.name)}: ${esc(plain(b.caption || b.title))}">
       <i class="halo"></i><i class="ring"></i><i class="core-dot"></i>
       <span class="lab">${esc(b.name)}</span><span class="cap">${esc(plain(b.caption || b.title))}</span></button>`).join("");
   stage.beacons.forEach((b) => { b.el = host.querySelector(`[data-id="${b.id}"]`); b.el.onclick = () => (stage.guide ? guideTo(guidePath().indexOf(b)) : flyTo(b)); b.el.classList.toggle("seen", stage.found.has(b.id)); });
@@ -516,7 +516,7 @@ function whyHtml(w) {
 }
 function connectHtml(c, ctx) {
   const can = ctx.settings && ctx.settings.editable;
-  const choice = (x, provider) => x ? `<a class="vy-choice${can ? "" : " off"}" ${can ? `href="#/settings?provider=${provider}&then=voyage"` : 'aria-disabled="true"'}>
+  const choice = (x, provider) => x ? `<a class="vy-choice${can ? "" : " off"}" ${can ? `href="#/settings?provider=${encodeURIComponent(provider)}&then=voyage"` : 'aria-disabled="true"'}>
       <span class="df-eyebrow">${esc(x.label)}</span><b>${esc(x.title)}</b>
       <ul>${list(x.pros).map((p) => `<li class="up">${esc(p)}</li>`).join("")}${list(x.warn).map((p) => `<li class="warn">${esc(p)}</li>`).join("")}</ul>
       <span class="go">${esc(x.action || "Choose")} →</span></a>` : "";

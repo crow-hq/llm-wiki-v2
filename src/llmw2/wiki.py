@@ -238,6 +238,14 @@ class Purged:
     refiled: list[str] = field(default_factory=list)  # the other documents of the notes deleted, filed again from their raw copies
     filed: list[str] = field(default_factory=list)  # the notes those made or merged into
     log_lines: int = 0  # lines of log.md now saying "[purged]"
+    folders: list[str] = field(default_factory=list)  # folders deleted with them ("/…"): made by filing the document, holding nothing else
+    # folders that stay although a note of the document was in them: other notes are there, or a person made or described the folder, or an
+    # earlier version made it (nothing says it was not a person). Their name or description may have been written from the document:
+    # `describe_folder` replaces the description
+    described: list[str] = field(default_factory=list)
+    # folders that should have gone and could not (another program holds one open, or the system refuses): their files are deleted and
+    # they are in no index, but the empty folder stays, and its name may be words of the document: delete it by hand
+    left: list[str] = field(default_factory=list)
     errors: list[tuple[str, str]] = field(default_factory=list)  # (document, message) of those that could not be filed again
     stopped: str | None = None  # why filing them again ended before the last (a model failing); None when it ran to the end
     log_rewritten: bool = False  # log.md was written whole: a line was too short to be overwritten in place (it costs the whole file)
@@ -2489,6 +2497,8 @@ class Wiki:
                 if dry_run:
                     went = {n.rel for n in notes}
                     report.notes, report.sources = sorted(went), raws
+                    report.folders = [f"/{rel}" for rel in self.store.vacated(notes)]
+                    report.described = self._described(notes, report.folders)
                     went_archived = self.store.archived_of(went.__contains__, raws)
                     report.archived = [f"/{p.relative_to(self.store.root).as_posix()}" for p in went_archived]
                     return report
@@ -2496,9 +2506,16 @@ class Wiki:
                 deleted = self.store.purge_notes(root, notes, raws, keep=kept, kept=kept_near)
                 report.notes, report.sources = deleted.notes, deleted.sources
                 report.archived, report.unlinked = deleted.archived, deleted.unlinked
+                report.folders, report.left = deleted.folders, deleted.left
+                report.described = self._described(notes, [*deleted.folders, *deleted.left])
                 # a link is written "[title](path)", and a raw copy's file name holds the title: all are names of the note
                 report.log_lines = self.store.scrub_log(
-                    [*deleted.notes, *(f"[{n.title}](" for n in notes), *(PurePath(r).name for r in deleted.sources)],
+                    [
+                        *deleted.notes,
+                        *(f"[{n.title}](" for n in notes),
+                        *(PurePath(r).name for r in deleted.sources),
+                        *(f"({label.strip('/')}/{INDEX})" for label in [*deleted.folders, *deleted.left]),  # "Created folder" and the like
+                    ],
                     spare={rel for rel in listed if rel not in gone_rels},  # a note that stays keeps its lines
                 )
         filed: set[int] = set()
@@ -2518,6 +2535,11 @@ class Wiki:
         except LockBusy as e:  # the purge's wait is over: the raw copies those had before stay, no note cites them
             report.stopped = report.stopped or str(e)
         return report
+
+    @staticmethod
+    def _described(notes: list[Note], gone: list[str]) -> list[str]:
+        """The folders of `notes` that are not in `gone` (labels): they stay, and may carry words written from the notes."""
+        return sorted({f"/{where}" for n in notes if (where := n.rel.rpartition("/")[0]) and f"/{where}" not in gone})
 
     def _purged(self, key: str, report: Purged, others: list[tuple[Item, list[str]]], filed: set[int], elsewhere: set[str]) -> None:
         """The last section of a purge: the old raw copies of what was filed again go, and the log says it."""

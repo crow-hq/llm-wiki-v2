@@ -38,7 +38,7 @@ from llmw2.agents.reading import MOST_PASSAGES, PASSAGE, PASSAGE_STEP, Copy
 from llmw2.bundle.document import OKFDocumentError
 from llmw2.bundle.sheets import parse as parse_sheet
 from llmw2.bundle.store import RACY_NS, Stamp, tree_key
-from llmw2.bundle.tree import RAW, Note, same_stamp
+from llmw2.bundle.tree import RAW, Note, is_raw, same_stamp
 from llmw2.config import BUILD_WINDOW
 from llmw2.errors import InputError
 
@@ -947,7 +947,7 @@ def latest_raws(note: Note) -> list[str]:
     seen: set[object] = set()
     out = []
     for source in reversed(note.frontmatter.get("sources") or []):
-        if not isinstance(source, dict) or not str(source.get("resource", "")).startswith("/raw/"):
+        if not isinstance(source, dict) or not is_raw(source.get("resource")):
             continue
         origin = source.get("origin")
         key = (origin.get("source"), origin.get("account"), origin.get("id")) if isinstance(origin, dict) else source["resource"]

@@ -56,12 +56,14 @@ EXACT_KEPT = 512  # texts of candidates a process keeps for the exact expression
 RRF_K = 60  # the constant of Reciprocal Rank Fusion (Cormack, Clarke and Buettcher, SIGIR 2009), as most search engines use it
 RRF_DEPTH = 100  # how far down the list by words and the list by meaning the fusion "rrf" reads
 _QUOTED = re.compile(r'"([^"\n]{3,60})"|«([^»\n]{3,60})»|“([^”\n]{3,60})”|`([^`\n]{3,60})`')
-_CODELIKE = re.compile(r"\b(?=[\w./:-]*(?:\d|[a-z][A-Z]|[\w][-_./:][\w]))[\w][\w./:-]{3,}\b")
+EXACT_QUERY_CHARS = 20_000  # characters of a query the exact expressions are looked for in: they are a few words, not a document
+_CODELIKE = re.compile(r"\b(?=[\w./:-]{0,128}?(?:\d|[a-z][A-Z]|[\w][-_./:][\w]))[\w][\w./:-]{3,}\b")
 
 
 def exact_expressions(query: str) -> list[str]:
     """What a query quotes ("...", «...», “...”, `...`) and its code-like tokens (a digit, a capital inside, or - _ . / :
     between word characters; four characters or more), each once, in order."""
+    query = query[:EXACT_QUERY_CHARS]
     found = [next(g for g in m.groups() if g).strip() for m in _QUOTED.finditer(query)]
     rest = _QUOTED.sub(" ", query)
     found += _CODELIKE.findall(rest)

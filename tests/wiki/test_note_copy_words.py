@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import re
+import time
 from pathlib import Path
 
 import pytest
@@ -152,3 +154,57 @@ def test_without_note_copy_parts_a_long_source_goes_by_parts() -> None:
 def test_note_copy_parts_is_off_by_default_and_read_from_the_environment() -> None:
     assert LLMConfig(model="fake/llm").note_copy_parts is False
     assert WikiConfig.from_env({"OKF_LLM_NOTE_COPY_PARTS": "1"}, bundle=Path("w")).llm.note_copy_parts is True
+
+
+_OLD_DASHES = "-\u2014\u2013:"
+_OLD_PART_WORDS = re.compile(rf"(?i)\s*[{_OLD_DASHES}(]*\s*\bpart \d+ of \d+\b\)?\s*[{_OLD_DASHES}]?\s*")  # as it was: cubic
+
+TITLES = [
+    "Spelling - Part 2 of 2",
+    "Part 1 of 2: Local setup for dbt",
+    "Local setup for dbt (Part 3 of 4)",
+    "Local setup (part 3 of 4) - basics",
+    "Local setup \u2014 PART 10 OF 12 \u2013 basics",
+    "Local setup: part 1 of 3: basics",
+    "Setup  -  part 2 of 3  -  basics",
+    "Setup\tpart 2 of 3\nbasics",
+    "Setup ( - part 2 of 3 ) basics",
+    "Setup (\u2014 part 2 of 3)",
+    "Notes on part 2 of 3 of the plan",
+    "Compartment 2 of 3",
+    "part 12 of 30",
+    "No label here",
+    "Part two of three",
+    "Part 1 of",
+    "Report on parts 1 of 2 and 2 of 2",
+    "Q3 - Part 1 of 2 - Q3 - Part 2 of 2",
+    "",
+]
+
+
+@pytest.mark.parametrize("title", TITLES)
+def test_part_labels_come_out_of_a_title_as_with_the_unbounded_pattern(title: str) -> None:
+    old = _OLD_PART_WORDS.sub(" ", title).strip(" " + _OLD_DASHES)
+
+    assert classic._without_part_labels(title, "A source with no such words.", line=False) == old
+
+
+@pytest.mark.parametrize("source", ["Part 1 of 2", "see part 3 of 4.", "PART 10 OF 12", "Apart 1 of 2", "part 1 of", ""])
+def test_a_source_with_the_words_is_found_as_with_the_unbounded_pattern(source: str) -> None:
+    title = "Module 3 - Part 2 of 2"
+    kept = classic._without_part_labels(title, source, line=False) == title
+
+    assert kept == bool(_OLD_PART_WORDS.search(source))
+
+
+@pytest.mark.parametrize("filler", [" ", "-", " - ", "( ", "\t", "#> "])
+def test_long_runs_of_blanks_and_dashes_cost_bounded_time(filler: str) -> None:
+    text = filler * 30_000
+    started = time.perf_counter()
+
+    for line in (False, True):
+        classic._without_part_labels(text, text, line=line)
+        classic._without_part_labels(text + "part 1 of 2", "no words", line=line)
+        classic._without_part_labels("x\n" + text + "x", "no words", line=line)
+
+    assert time.perf_counter() - started < 5

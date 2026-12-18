@@ -310,10 +310,15 @@ More on connectors, the classifier cache, areas and custom steps: [docs/library-
 ```bash
 git clone https://github.com/crow-hq/llm-wiki-v2 && cd llm-wiki-v2
 cp .env.example .env          # choose OKF_LLM_PROVIDER and set its key
-docker compose up -d --build  # the wiki on :8000 (OKF_PORT to change)
+docker compose up -d --build  # the wiki on http://localhost:8000 (OKF_PORT to change)
 ```
 
 With Docker the settings come from `.env`; the page shows them but cannot change them.
+
+The wiki has no login, so the port is published on this machine only. To open it to a network on purpose, set
+`OKF_HOST=0.0.0.0` and `OKF_ALLOWED_HOSTS` (the host names people type, comma separated: the wiki refuses any other name)
+in `.env`, and put a reverse proxy that asks for a login in front of it. Anyone who reaches the port can read, change and
+empty the wiki.
 
 </details>
 
@@ -330,7 +335,7 @@ curl -X POST localhost:8000/ask -H 'content-type: application/json' \
      -d '{"question": "How long do customers have to ask for a refund?"}'
 ```
 
-Every request that changes the wiki may carry an `X-Author` header: the lines it adds to `log.md` end with ` · by <author>`. The author is declared, not verified: there is no authentication, so behind a reverse proxy that authenticates your users, have the proxy set the header. The CLI declares your login name.
+Every request that changes the wiki may carry an `X-Author` header: the lines it adds to `log.md` end with ` · by <author>`. The author is declared, not verified: there is no authentication, so behind a reverse proxy that authenticates your users, have the proxy set the header. A request that carries a `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` header never changes the settings, but nginx's default `proxy_pass http://127.0.0.1:8000` sends no forwarding header and rewrites `Host`, so a request through it looks local: behind a proxy on the same machine set `OKF_LOCK_SETTINGS=1` (the settings are then read-only for everybody) and have the proxy send the original `Host` and `X-Forwarded-For` (nginx: `proxy_set_header Host $host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`). The CLI declares your login name.
 
 The web UI, the CLI commands (`search`, `move`, `describe` and `health` need no model; `index` builds the search and passage indexes locally and calls an embedder only if configured; `rebuild` and `audit` use configured models) and the table of every endpoint: [docs/http-api.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/http-api.md).
 
@@ -413,7 +418,7 @@ library, comes from the environment; it wins over the settings file. A commented
 | `OPENROUTER_API_KEY` · `OPENAI_API_KEY` · `GEMINI_API_KEY` | — | the provider's key (`OKF_LLM_API_KEY` wins); OpenRouter's also serves the classifier |
 | `OKF_CLASSIFIER_PROVIDER` | `openrouter` | where the CROW classifier runs, apart from the LLM: `openrouter`, `typesafe` (both Jev) or `custom` (any System One server, such as Laya on this computer; starts from the Laya thresholds preset) |
 
-The main variables (32): [docs/configuration.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/configuration.md); the thresholds: [docs/wiki/crow.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/crow.md#thresholds). Providers, the settings file and the classifier route: [docs/wiki/providers.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/providers.md).
+The main variables (34): [docs/configuration.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/configuration.md); the thresholds: [docs/wiki/crow.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/crow.md#thresholds). Providers, the settings file and the classifier route: [docs/wiki/providers.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/providers.md).
 
 </details>
 

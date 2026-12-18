@@ -11,15 +11,23 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import os
+import stat
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
 from llmw2 import Item, LocalFolderSource, Origin, Wiki, cli, sync
+from llmw2.bundle import txn
+from llmw2.bundle.store import FILED
 from llmw2.bundle.tree import LOG
 from llmw2.errors import ModelError
 from tests.wiki.fakes import ContentLLM
 from tests.wiki.problems import errors
+from tests.wiki.test_delete_by_index import complete
 from tests.wiki.test_ingest_many import make_wiki
 from tests.wiki.test_sheets import workbook
 
@@ -414,3 +422,390 @@ def test_the_command_says_what_is_pending_and_exits_with_3(
     code = cli.main(["--bundle", str(bundle), "purge", KEY_A, "--yes"])
     seen = capsys.readouterr()
     assert code == 3 and "2 entry(ies) of the journal forgotten" in seen.out and "still in: index" in seen.err
+
+
+# -- the folders the document made -----------------------------------------------------------------------------------
+
+MARKER = "zorblax"
+
+
+def holding(wiki: Wiki, word: str) -> list[str]:
+    """The files under the bundle (the model's cache and the hidden folders included) with `word`, in any case, in a byte of them. The
+    lock files are left out: they hold no text, and on Windows one cannot be read while a thread of the wiki holds it."""
+    found = word.encode()
+    return [
+        p.relative_to(wiki.cfg.bundle).as_posix()
+        for p in sorted(wiki.cfg.bundle.rglob("*"))
+        if p.suffix != ".lock" and p.is_file() and found in p.read_bytes().lower()
+    ]
+
+
+def folders_of(wiki: Wiki) -> list[str]:
+    return [f.label for f in wiki.store.load().walk() if not f.is_root]
+
+
+@pytest.mark.parametrize("indexed", [False, True], ids=["tree", "index"])
+def test_no_word_the_model_wrote_for_a_purged_document_is_left_in_any_file_of_the_bundle(wiki: Wiki, indexed: bool) -> None:
+    # ARRANGE: the folder's name and description, the note's title, summary and tags are all made of the marker
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    assert holding(wiki, MARKER) and (wiki.cfg.bundle / MARKER).is_dir()
+    if indexed:
+        complete(wiki)
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [f"/{MARKER}"] and report.described == []
+    assert holding(wiki, MARKER) == [] and not (wiki.cfg.bundle / MARKER).exists()
+    assert OTHER in everything(wiki) and folders_of(wiki) == ["/blue"] and errors(wiki.check()) == []
+
+
+def test_a_dry_run_names_the_folders_that_a_purge_removes(wiki: Wiki) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    before = everything(wiki)
+
+    # ACT
+    dry = wiki.purge(KEY_A, dry_run=True)
+    assert everything(wiki) == before and (wiki.cfg.bundle / MARKER).is_dir()
+    real = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert dry is not None and real is not None and dry.folders == real.folders == [f"/{MARKER}"]
+    assert dry.described == real.described
+
+
+def test_the_log_lines_of_the_folder_removed_say_purged_with_their_author_and_those_of_other_folders_stay(bundle: Path) -> None:
+    # ARRANGE
+    wiki = make_wiki(bundle)
+    wiki.author = "bob"
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    created = [line for line in log_lines(wiki) if line.startswith("* **Created folder**")]
+    assert len(created) == 2
+
+    # ACT
+    report = wiki.purge(KEY_A, author="ada")
+
+    # ASSERT
+    lines = log_lines(wiki)
+    assert report is not None and not any(MARKER in line for line in lines)
+    assert any(" ".join(line.split()) == "* **Created folder**: [purged] · by bob" for line in lines)
+    assert sum(1 for line in lines if line.startswith("* **Created folder**") and "blue" in line) == 1
+
+
+def test_a_folder_made_by_filing_with_a_note_of_another_document_stays_and_the_report_says_its_description_may_be_the_documents(
+    wiki: Wiki,
+) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", f"{MARKER}-2", OTHER)])
+    assert folders_of(wiki) == [f"/{MARKER}"] and len(wiki.store.load().all_notes()) == 2
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [] and report.described == [f"/{MARKER}"]
+    assert folders_of(wiki) == [f"/{MARKER}"] and len(wiki.store.load().all_notes()) == 1 and OTHER in everything(wiki)
+    assert errors(wiki.check()) == []
+
+
+def test_a_folder_a_person_made_stays_when_the_note_filed_in_it_is_purged(wiki: Wiki) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET)])
+    wiki.create_folder("/", "mine", "Kept by hand.")
+    wiki.move_note(wiki.store.load().all_notes()[0].rel, "/mine")
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [] and report.described == ["/mine"]
+    assert "/mine" in folders_of(wiki) and "Kept by hand." in everything(wiki)
+
+
+def test_a_folder_made_by_filing_that_a_person_described_stays(wiki: Wiki) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET)])
+    wiki.describe_folder(f"/{MARKER}", "My own words.")
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [] and report.described == [f"/{MARKER}"]
+    assert folders_of(wiki) == [f"/{MARKER}"] and "My own words." in everything(wiki)
+
+
+def test_a_folder_an_earlier_version_made_stays_because_nothing_says_a_person_did_not(wiki: Wiki) -> None:
+    # ARRANGE: the marker is what the version that made the folder did not write
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET)])
+    (wiki.cfg.bundle / MARKER / FILED).unlink()
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [] and report.described == [f"/{MARKER}"]
+    assert folders_of(wiki) == [f"/{MARKER}"]
+
+
+def test_a_folder_that_holds_a_file_that_is_not_a_note_stays(wiki: Wiki) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET)])
+    (wiki.cfg.bundle / MARKER / "figure.png").write_bytes(b"png")
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [] and (wiki.cfg.bundle / MARKER / "figure.png").exists()
+
+
+def test_the_folders_made_by_filing_that_hold_only_the_notes_deleted_go_together_with_the_ones_below(wiki: Wiki) -> None:
+    # ARRANGE: a chain of folders, each made by filing, with the note at the bottom
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    note = wiki.store.load().find(MARKER).all_notes()[0]  # type: ignore[union-attr]
+    with wiki.store.lock():
+        top = wiki.store.load().find(MARKER)
+        assert top is not None
+        low, _ = wiki.store.create_folder(top, "deeper", "Under it.", filed=True)
+        wiki.store.move_note(note.rel, f"/{low.rel}")
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [f"/{MARKER}", f"/{MARKER}/deeper"]
+    assert folders_of(wiki) == ["/blue"] and holding(wiki, MARKER) == [] and errors(wiki.check()) == []
+
+
+def test_a_folder_a_person_made_inside_one_made_by_filing_keeps_both(wiki: Wiki) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET)])
+    wiki.create_folder(f"/{MARKER}", "mine", "Kept by hand.")
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [] and folders_of(wiki) == [f"/{MARKER}", f"/{MARKER}/mine"]
+
+
+def test_the_other_documents_of_a_fused_note_are_filed_again_after_its_folder_went(wiki: Wiki) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", f"{MARKER}-1", OTHER)])
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [f"/{MARKER}"] and report.refiled == [KEY_B] and report.errors == []
+    assert OTHER in everything(wiki) and SECRET not in everything(wiki) and errors(wiki.check()) == []
+
+
+# -- a folder that cannot go, and a folder a person changed -------------------------------------------------------------------
+
+
+def refuse_rmdir(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """The system refuses to delete the folder called `name` (a program holds it open), as Windows does."""
+    real = os.rmdir
+
+    def rmdir(path: str | os.PathLike[str], *args: object, **kwargs: object) -> None:
+        if Path(path).name == name:
+            raise PermissionError(32, "in use by another process")
+        real(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "rmdir", rmdir)
+
+
+def test_a_folder_the_system_will_not_delete_does_not_stop_the_purge_and_is_reported_as_left(
+    wiki: Wiki, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    refuse_rmdir(monkeypatch, MARKER)
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT: the text is gone, in every file and in the index and the log; what is left is an empty folder
+    assert report is not None and report.left == [f"/{MARKER}"] and report.folders == [] and report.described == []
+    assert holding(wiki, MARKER) == [] and list((wiki.cfg.bundle / MARKER).iterdir()) == []
+    assert SECRET not in everything(wiki) and not any(MARKER in line for line in log_lines(wiki))
+    assert raw_keys(wiki) == [KEY_B] and OTHER in everything(wiki)
+
+
+def test_a_system_file_whose_image_cannot_be_kept_does_not_stop_the_purge(wiki: Wiki, monkeypatch: pytest.MonkeyPatch) -> None:
+    # ARRANGE: another program holds Thumbs.db and lets nobody read it
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    held = wiki.cfg.bundle / MARKER / "Thumbs.db"
+    held.write_bytes(b"thumbnails")
+    read = txn._read
+
+    def refuse(path: Path) -> bytes | None:
+        if Path(path).name == held.name:
+            raise PermissionError(13, "the file is used by another process", str(path))
+        return read(path)
+
+    monkeypatch.setattr(txn, "_read", refuse)
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.left == [f"/{MARKER}"] and [p.name for p in held.parent.iterdir()] == [held.name]
+    assert SECRET not in everything(wiki) and not any(MARKER in line for line in log_lines(wiki))
+
+
+def test_a_folder_that_cannot_go_is_dry_run_as_one_that_goes_and_a_folder_beside_it_goes_all_the_same(
+    wiki: Wiki, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ARRANGE: two documents about two topics, the purge of the first meets a folder it cannot delete
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    refuse_rmdir(monkeypatch, "blue")
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT: the folder it can delete goes, the other is not its business
+    assert report is not None and report.folders == [f"/{MARKER}"] and report.left == []
+    assert (wiki.cfg.bundle / "blue").is_dir() and not (wiki.cfg.bundle / MARKER).exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the read-only mark of a folder and a file blocks their deletion on Windows only")
+def test_a_read_only_folder_and_file_are_deleted_all_the_same(wiki: Wiki) -> None:
+    # ARRANGE: as a synchronisation client may leave them
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    folder = wiki.cfg.bundle / MARKER
+    os.chmod(folder / "index.md", stat.S_IREAD)
+    os.chmod(folder, stat.S_IREAD)
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [f"/{MARKER}"] and report.left == [] and not folder.exists()
+    assert holding(wiki, MARKER) == [] and errors(wiki.check()) == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a program's current folder blocks its deletion on Windows only")
+def test_a_folder_that_a_process_has_as_its_current_folder_is_left_and_the_text_is_gone(wiki: Wiki) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], cwd=wiki.cfg.bundle / MARKER)
+    try:
+        time.sleep(0.5)
+
+        # ACT
+        report = wiki.purge(KEY_A)
+    finally:
+        holder.kill()
+        holder.wait()
+
+    # ASSERT
+    assert report is not None and report.left == [f"/{MARKER}"] and holding(wiki, MARKER) == []
+    assert SECRET not in everything(wiki) and raw_keys(wiki) == [KEY_B]
+
+
+def test_a_folder_whose_description_a_person_edited_in_the_index_stays(wiki: Wiki) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET)])
+    index = wiki.cfg.bundle / "index.md"
+    index.write_text(index.read_text(encoding="utf-8").replace(f"Notes on {MARKER}.", "Mine now."), encoding="utf-8")
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [] and report.described == [f"/{MARKER}"] and "Mine now." in everything(wiki)
+
+
+def test_the_mark_of_a_folder_holds_no_word_of_it(wiki: Wiki) -> None:
+    # ARRANGE / ACT
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET)])
+
+    # ASSERT
+    mark = (wiki.cfg.bundle / MARKER / FILED).read_bytes()
+    assert mark and MARKER.encode() not in mark.lower() and b"Notes" not in mark
+
+
+def test_a_mark_with_no_content_still_lets_the_folder_go(wiki: Wiki) -> None:
+    # ARRANGE: no hash to compare
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET)])
+    (wiki.cfg.bundle / MARKER / FILED).write_bytes(b"")
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [f"/{MARKER}"]
+
+
+@pytest.mark.parametrize("change", ["rename", "close", "reopen", "merge", "move"])
+def test_a_folder_a_person_renamed_closed_moved_or_merged_into_is_hers_and_stays(wiki: Wiki, change: str) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET)])
+    where = f"/{MARKER}"
+    if change == "rename":
+        where = wiki.rename_root(where, "mine").label
+    elif change == "close":
+        wiki.set_routable(where, False)
+    elif change == "reopen":
+        wiki.set_routable(where, False)
+        wiki.set_routable(where, True)
+    elif change == "merge":
+        wiki.create_folder("/", "other", "Another one.")
+        wiki.merge_roots("/other", where)
+    else:
+        wiki.create_folder("/", "box", "A box.")
+        wiki.store.move_folder(MARKER, "box/inner")
+        where = "/box/inner"
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [] and where in folders_of(wiki)
+
+
+@pytest.mark.parametrize("name", [".DS_Store", "Thumbs.db", "desktop.ini", "._figure"])
+def test_the_files_of_the_system_in_a_folder_do_not_keep_it(wiki: Wiki, name: str) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET)])
+    (wiki.cfg.bundle / MARKER / name).write_bytes(b"x")
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    assert report is not None and report.folders == [f"/{MARKER}"] and not (wiki.cfg.bundle / MARKER).exists()
+
+
+def test_the_command_prints_the_folders_deleted_kept_and_left_without_yes_and_with_it(
+    bundle: Path, wiki: Wiki, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # ARRANGE: one folder goes, one stays (another note in it), one cannot be deleted
+    monkeypatch.setattr(cli, "make_wiki", lambda **_: wiki)
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", f"{MARKER}-2", OTHER)])
+    wiki.ingest_many([doc("c.md", "gone-1", "the pink owl")])
+    wiki.create_folder("/", "stuck", "Held open.")
+    capsys.readouterr()
+
+    # ACT / ASSERT: the dry run
+    assert cli.main(["--bundle", str(bundle), "purge", KEY_A]) == 2
+    err = capsys.readouterr().err
+    assert f"folder kept, its description may come from the document: /{MARKER}" in err and f'llmwiki2 describe /{MARKER} "..."' in err
+    assert cli.main(["--bundle", str(bundle), "purge", KEY_C]) == 2
+    assert "folder would delete: /gone" in capsys.readouterr().out
+
+    # ACT / ASSERT: the real one, with the folder refused
+    refuse_rmdir(monkeypatch, "gone")
+    assert cli.main(["--bundle", str(bundle), "purge", KEY_C, "--yes"]) == 0
+    captured = capsys.readouterr()
+    assert "folder left, empty, delete it by hand" in captured.err and "/gone" in captured.err
+    monkeypatch.undo()
+    monkeypatch.setattr(cli, "make_wiki", lambda **_: wiki)
+    assert cli.main(["--bundle", str(bundle), "purge", KEY_A, "--yes"]) == 0
+    captured = capsys.readouterr()
+    assert f"folder kept, its description may come from the document: /{MARKER}" in captured.err

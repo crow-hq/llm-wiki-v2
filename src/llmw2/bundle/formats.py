@@ -8,9 +8,10 @@ become their sheets, each a list of rows of the values as shown (dates as dates,
 binary float noise). Charts, SmartArt, headers and footers, image alt text, tables of contents and slide number
 and date placeholders are left out; fill-in lines ("______") become "___". The type is read from the content.
 
-The files come from anywhere, so every read is bounded: an XML part may not inflate past MAX_PART, the text stops
-at MAX_CHARS and says so, a sheet keeps at most MAX_CELLS cells, and any failure is an InputError, so that one bad
-file never stops a batch. Pure functions of the bytes: this module imports nothing of llmw2 but the error type.
+The files come from anywhere, so every read is bounded: an XML part may not inflate past MAX_PART, nor the package past
+MAX_TOTAL, the text stops at MAX_CHARS and says so, the cells of a spreadsheet stop there too, a sheet keeps at most
+MAX_CELLS cells, and any failure is an InputError, so that one bad file never stops a batch.
+Pure functions of the bytes: this module imports nothing of llmw2 but the error type.
 """
 
 from __future__ import annotations
@@ -32,8 +33,9 @@ from typing import TypeVar
 from llmw2.errors import InputError
 
 MAX_PART = 64 * 2**20  # bytes of one XML part once inflated
+MAX_TOTAL = 512 * 2**20  # bytes of all the XML parts read from one package, a part read again counted again
 MAX_RATIO = 100  # inflated / compressed, past which a part over 1 MB is taken for a zip bomb
-MAX_CHARS = 20_000_000  # characters of Markdown out of one document
+MAX_CHARS = 20_000_000  # characters of Markdown out of one document, and of cells out of one spreadsheet
 MAX_CELLS = 2_000_000  # cells of one sheet (rows x used columns): past it the sparsest columns are left out
 MAX_REPEAT = 1024  # copies of one repeated ODF cell
 
@@ -56,6 +58,36 @@ _BAD_REF = re.compile(rb"&#(?:[xX]0*(?:[0-8bBcCeEfF]|1[0-9a-fA-F])|0*(?:[0-8]|1[
 
 Rows = list[list[str]]
 T = TypeVar("T")
+
+
+class _Package(zipfile.ZipFile):
+    """A zip package that counts the bytes of XML read out of it."""
+
+    inflated: int = 0
+
+
+class _Budget:
+    """The characters the cells of a spreadsheet package may still hold; `cut` once a cell did not fit."""
+
+    def __init__(self) -> None:
+        self.left = MAX_CHARS
+        self.cut = False
+
+    def take(self, size: int) -> bool:
+        """Charge `size` characters: False (and `cut`) when they do not fit."""
+        if size > self.left:
+            self.left, self.cut = 0, True
+            return False
+        self.left -= size
+        return True
+
+    def spend(self, size: int) -> None:
+        """Charge what already exists (the empty cells that pad a sheet), without ever refusing."""
+        self.left = max(self.left - size, 0)
+
+    def note(self) -> list[str]:
+        """The row that ends what was cut."""
+        return [f"[… the data goes on: text cut at {MAX_CHARS:,} characters]"]
 
 
 class _Full(Exception):
@@ -149,14 +181,14 @@ def _reading(read: Callable[[], T]) -> T:
         raise InputError(f"cannot read the document: {type(e).__name__}: {str(e)[:120]}") from e
 
 
-def _open(data: bytes) -> zipfile.ZipFile:
+def _open(data: bytes) -> _Package:
     try:
-        return zipfile.ZipFile(io.BytesIO(data))
+        return _Package(io.BytesIO(data))
     except (zipfile.BadZipFile, ValueError) as e:
         raise InputError(f"not a valid document (broken zip): {e}") from e
 
 
-def _kind(z: zipfile.ZipFile) -> str:
+def _kind(z: _Package) -> str:
     names = set(z.namelist())
     for part, k in (("word/document.xml", "docx"), ("ppt/presentation.xml", "pptx"), ("xl/workbook.xml", "xlsx")):
         if part in names:
@@ -170,20 +202,29 @@ def _kind(z: zipfile.ZipFile) -> str:
     raise InputError("not a Word, PowerPoint, Excel or OpenDocument text or spreadsheet file")
 
 
-def _xml(z: zipfile.ZipFile, name: str) -> ET.Element:
+def _xml(z: _Package, name: str) -> ET.Element:
     """A part parsed within limits, with forbidden character references and Word's fallback copies removed."""
     info = z.getinfo(name)
     if info.file_size > MAX_PART or (info.file_size > 2**20 and info.file_size > MAX_RATIO * max(info.compress_size, 1)):
         raise InputError(f"{name} inflates to {info.file_size:,} bytes: too large to read")
-    raw = z.read(name)
-    if b"<!DOCTYPE" in raw[:4096] or b"<!ENTITY" in raw[:4096]:  # never in Office or ODF parts: entity tricks
-        raise InputError(f"{name} declares a document type: not an Office or OpenDocument part")
-    root = ET.fromstring(_BAD_REF.sub(b"", raw))
+    if z.inflated + info.file_size > MAX_TOTAL:
+        raise InputError(f"the package inflates past {MAX_TOTAL:,} bytes: too large to read")
+    z.inflated += info.file_size
+    parser = ET.XMLParser(target=_Tree())  # whatever the encoding of the part: the parser sees every declaration
+    parser.feed(_BAD_REF.sub(b"", z.read(name)))
+    root = parser.close()
     for parent in list(root.iter()):
         for child in list(parent):
             if child.tag == MC_FALLBACK:  # the same text box or drawing, saved again for old readers
                 parent.remove(child)
     return root
+
+
+class _Tree(ET.TreeBuilder):
+    """A tree builder that refuses a part with a document type: never in Office or ODF parts, only entity tricks."""
+
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise InputError("a part declares a document type: not an Office or OpenDocument part")
 
 
 def _clean(text: str) -> str:
@@ -198,7 +239,7 @@ def _num(value: str | None, default: int = 0) -> int:
         return default
 
 
-def _rels(z: zipfile.ZipFile, part: str) -> dict[str, str]:
+def _rels(z: _Package, part: str) -> dict[str, str]:
     """Relationship id -> part name, for the internal relationships of `part`."""
     folder, name = posixpath.split(part)
     rels = f"{folder}/_rels/{name}.rels"
@@ -247,7 +288,7 @@ def _contents(sdt: ET.Element, content: ET.Element) -> bool:
     return content.find(f".//{W}docPartGallery") is not None or (gallery is not None and "Contents" in (gallery.get(W + "val") or ""))
 
 
-def _docx(z: zipfile.ZipFile, out: _Out) -> None:
+def _docx(z: _Package, out: _Out) -> None:
     names = set(z.namelist())
     styles: dict[str | None, str] = {}
     style_list: dict[str | None, ET.Element | None] = {}
@@ -320,14 +361,25 @@ def _atext(p: ET.Element) -> str:
     return "".join(r.text or "" for r in p.iter(A + "t")).strip()
 
 
-def _pptx(z: zipfile.ZipFile, out: _Out) -> None:
+def _speaker_notes(z: _Package, part: str) -> str:
+    """The text of the body placeholder of a notes slide."""
+    notes = []
+    for sp in _xml(z, part).iter(P + "sp"):
+        ph = sp.find(f"{P}nvSpPr/{P}nvPr/{P}ph")
+        if ph is not None and ph.get("type") == "body":
+            notes += [_atext(p) for p in sp.iter(A + "p")]
+    return " ".join(n for n in notes if n)
+
+
+def _pptx(z: _Package, out: _Out) -> None:
     """A heading per slide, "## Title (slide N)", so that a deck's own summary slide reads as one; a title repeated
     from the slide before as "(slide N)" alone; slide numbers and dates left out, the footers once at the end."""
     names = set(z.namelist())
     order = _rels(z, "ppt/presentation.xml")
     slides = [order.get(s.get(R + "id") or "") for s in _xml(z, "ppt/presentation.xml").iter(P + "sldId")]
     previous, footers = "", []
-    for i, part in enumerate((s for s in slides if s in names), 1):
+    speaker: dict[str, str] = {}  # the notes of each notes slide, read once however many slides point to it
+    for i, part in enumerate((s for s in dict.fromkeys(slides) if s in names), 1):  # a slide part listed again is the same slide
         assert part is not None
         title, lines = "", []
         for el in _xml(z, part).iter():
@@ -351,15 +403,12 @@ def _pptx(z: zipfile.ZipFile, out: _Out) -> None:
             elif el.tag == A + "tbl":
                 rows = [[" ".join(_atext(p) for p in c.iter(A + "p")).strip() for c in tr.findall(A + "tc")] for tr in el.findall(A + "tr")]
                 lines.append(table(rows))
-        for target in _rels(z, part).values():
+        for target in dict.fromkeys(_rels(z, part).values()):
             if "notesSlide" in target and target in names:
-                notes = []
-                for sp in _xml(z, target).iter(P + "sp"):
-                    ph = sp.find(f"{P}nvSpPr/{P}nvPr/{P}ph")
-                    if ph is not None and ph.get("type") == "body":
-                        notes += [_atext(p) for p in sp.iter(A + "p")]
-                if text := " ".join(n for n in notes if n):
-                    lines.append("Notes: " + text)
+                if target not in speaker:
+                    speaker[target] = _speaker_notes(z, target)
+                if speaker[target]:
+                    lines.append("Notes: " + speaker[target])
         head = f"## {title} (slide {i})" if title else f"## Slide {i}"
         if title and title == previous:
             head = f"(slide {i})"
@@ -372,7 +421,7 @@ def _pptx(z: zipfile.ZipFile, out: _Out) -> None:
 # -- XLSX ---------------------------------------------------------------------------------------------------------
 
 
-def _date_styles(z: zipfile.ZipFile) -> dict[int, str]:
+def _date_styles(z: _Package) -> dict[int, str]:
     """Cell style index -> "date", "time" or "percent", for the styles that show a number as one."""
     if "xl/styles.xml" not in z.namelist():
         return {}
@@ -432,8 +481,9 @@ def _column(ref: str | None) -> int:
     return n - 1
 
 
-def _dense(sparse: list[dict[int, str]]) -> Rows:
-    """Sparse rows as a table over the columns in use; a sheet too sparse for MAX_CELLS keeps its fullest columns."""
+def _dense(sparse: list[dict[int, str]], budget: _Budget) -> Rows:
+    """Sparse rows as a table over the columns in use; a sheet too sparse for MAX_CELLS keeps its fullest columns.
+    The empty cells that pad it are charged to `budget`."""
     fill: dict[int, int] = {}
     for row in sparse:
         for c in row:
@@ -441,10 +491,11 @@ def _dense(sparse: list[dict[int, str]]) -> Rows:
     used = sorted(fill)
     if sparse and len(used) * len(sparse) > MAX_CELLS:
         used = sorted(sorted(fill, key=lambda c: (-fill[c], c))[: max(1, MAX_CELLS // len(sparse))])
+    budget.spend(len(used) * len(sparse) - sum(fill.values()))
     return [[row.get(c, "") for c in used] for row in sparse]
 
 
-def _xlsx(z: zipfile.ZipFile) -> list[tuple[str, Rows]]:
+def _xlsx(z: _Package) -> list[tuple[str, Rows]]:
     names = set(z.namelist())
     shared = []
     if "xl/sharedStrings.xml" in names:
@@ -454,12 +505,15 @@ def _xlsx(z: zipfile.ZipFile) -> list[tuple[str, Rows]]:
     pr = wb.find(S + "workbookPr")
     epoch = datetime.datetime(1904, 1, 1) if pr is not None and pr.get("date1904") in ("1", "true") else datetime.datetime(1899, 12, 30)
     where = _rels(z, "xl/workbook.xml")
+    budget = _Budget()
     out = []
     for sh in wb.iter(S + "sheet"):
         part = where.get(sh.get(R + "id") or "")
         if part not in names:
             continue
         assert part is not None
+        if budget.cut:
+            break
         sparse = []
         for r in _xml(z, part).iter(S + "row"):
             values: dict[int, str] = {}
@@ -468,10 +522,15 @@ def _xlsx(z: zipfile.ZipFile) -> list[tuple[str, Rows]]:
                 col = _column(c.get("r")) if c.get("r") else nxt
                 nxt = col + 1
                 if (text := _cell(c, shared, dates, epoch).strip()) and 0 <= col < 16384:
+                    if not budget.take(len(text) + 1):
+                        break
                     values[col] = text
             if values:
                 sparse.append(values)
-        out.append((sh.get("name") or "", _dense(sparse)))
+            if budget.cut:
+                break
+        rows = _dense(sparse, budget)
+        out.append((sh.get("name") or "", [*rows, budget.note()] if budget.cut else rows))
     return out
 
 
@@ -501,24 +560,31 @@ def _otext(el: ET.Element, notes: list[str]) -> str:
     return "".join(out)
 
 
-def _orows(table_el: ET.Element, notes: list[str]) -> Rows:
-    """An ODF table's rows as shown: a repeated row is one row marked with its count, not that many copies."""
+def _orows(table_el: ET.Element, notes: list[str], budget: _Budget) -> Rows:
+    """An ODF table's rows as shown: a repeated row is one row marked with its count, not that many copies.
+    The cells, repeated ones counted each time, are charged to `budget`; the rows stop where it runs out, and say so."""
     rows = []
     for r in table_el.iter(TABLE + "table-row"):
         cells: list[str] = []
         for c in r:
             if c.tag in (TABLE + "table-cell", TABLE + "covered-table-cell"):
                 text = " ".join(_otext(p, notes).strip() for p in c.iter() if p.tag in (TEXT + "p", TEXT + "h")).strip()
-                cells += [text] * min(_num(c.get(TABLE + "number-columns-repeated"), 1), MAX_REPEAT if text else 64)
+                copies = max(min(_num(c.get(TABLE + "number-columns-repeated"), 1), MAX_REPEAT if text else 64), 0)
+                if not budget.take((len(text) + 1) * copies):
+                    break
+                cells += [text] * copies
         if any(cells):
             repeat = _num(r.get(TABLE + "number-rows-repeated"), 1)
             rows.append([f"{cells[0]} (row repeated {repeat} times)", *cells[1:]] if repeat > 1 else cells)
+        if budget.cut:
+            return [*rows, budget.note()]
     return rows
 
 
-def _odt(z: zipfile.ZipFile, out: _Out) -> None:
+def _odt(z: _Package, out: _Out) -> None:
     body = _xml(z, "content.xml").find(f"{OFFICE}body/{OFFICE}text")
     notes: list[str] = []
+    budget = _Budget()
 
     def text(el: ET.Element) -> str:
         return _clean(_otext(el, notes).strip())
@@ -542,7 +608,7 @@ def _odt(z: zipfile.ZipFile, out: _Out) -> None:
                         elif c.tag == TEXT + "list":
                             block([c], depth + 1)
             elif el.tag == TABLE + "table":
-                out.add(table([[_clean(c) for c in r] for r in _orows(el, notes)]))
+                out.add(table([[_clean(c) for c in r] for r in _orows(el, notes, budget)]))
             elif el.tag in (TEXT + "section", TEXT + "index-body"):  # text:table-of-content and the other indexes left out
                 block(el, depth)
 
@@ -552,11 +618,17 @@ def _odt(z: zipfile.ZipFile, out: _Out) -> None:
         out.add(n)
 
 
-def _ods(z: zipfile.ZipFile) -> list[tuple[str, Rows]]:
+def _ods(z: _Package) -> list[tuple[str, Rows]]:
     body = _xml(z, "content.xml").find(f"{OFFICE}body/{OFFICE}spreadsheet")
     notes: list[str] = []
-    return [(t.get(TABLE + "name") or "", _orows(t, notes)) for t in (body.findall(TABLE + "table") if body is not None else [])]
+    budget = _Budget()
+    out = []
+    for t in body.findall(TABLE + "table") if body is not None else []:
+        if budget.cut:
+            break
+        out.append((t.get(TABLE + "name") or "", _orows(t, notes, budget)))
+    return out
 
 
-def _sheets(z: zipfile.ZipFile, k: str) -> list[tuple[str, Rows]]:
+def _sheets(z: _Package, k: str) -> list[tuple[str, Rows]]:
     return _xlsx(z) if k == "xlsx" else _ods(z)

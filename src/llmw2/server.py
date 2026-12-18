@@ -19,7 +19,11 @@ Two guards for a wiki on your machine, where any web page you visit can send req
   (another site's page cannot file, ask or upload through your browser);
 - a server bound to localhost (the default) answers only requests naming a loopback
   Host, so a hostile domain re-pointed at 127.0.0.1 (DNS rebinding) cannot read it.
-Settings can be changed only from this machine: from a loopback address, to a loopback Host.
+A server open to a network answers any Host unless `allowed_hosts` (the `OKF_ALLOWED_HOSTS` variable) lists the names it
+answers to; loopback names and IP addresses are always accepted. A browser's request marked cross-site is refused on the
+API routes too, not only when it writes. No request body may exceed the upload limit, whether or not it declares its length.
+Settings can be changed only from this machine: from a loopback address, to a loopback Host, with no proxy header; with
+`lock_settings` (the `OKF_LOCK_SETTINGS` variable) they cannot be changed at all, which a reverse proxy on this machine needs.
 """
 
 from __future__ import annotations
@@ -30,8 +34,11 @@ __copyright__ = (
 )
 
 import importlib.util
+import ipaddress
+import os
+import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from importlib import resources
 from pathlib import PurePath
 from typing import Any
@@ -43,7 +50,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
-from starlette.types import ASGIApp, Lifespan
+from starlette.types import ASGIApp, Lifespan, Message, Receive, Scope, Send
 
 from llmw2 import __version__
 from llmw2.audit import AUDIT_MIN, HEALTH_MAX_SHARE, HEALTH_MIN_FILED
@@ -51,7 +58,7 @@ from llmw2.bundle.files import READABLE, SUFFIXES
 from llmw2.bundle.origin import Origin
 from llmw2.bundle.store import authored
 from llmw2.bundle.tree import graph
-from llmw2.config import WikiConfig, missing_keys
+from llmw2.config import _BOOL_ENV, WikiConfig, missing_keys
 from llmw2.errors import ConfigError, InputError, ModelError
 from llmw2.models.classifier import probe as probe_classifier
 from llmw2.models.classifier import probe_config
@@ -61,6 +68,22 @@ from llmw2.wiki import Wiki
 
 LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost"})
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+ALLOWED_HOSTS_VARIABLE = "OKF_ALLOWED_HOSTS"
+LOCK_SETTINGS_VARIABLE = "OKF_LOCK_SETTINGS"
+HOST_NAME = re.compile(r"[a-z0-9_]([a-z0-9._-]*[a-z0-9_])?|[0-9a-f:.]+")  # a DNS name, or an IPv4 or IPv6 address
+# What a reverse proxy adds: a request that carries one did not come straight from the machine it seems to come from.
+PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip")
+# The page (and what it loads) may be opened from a link on another site; the API answers may not.
+PAGE_PATHS = ("/web/",)
+# Everything the page loads comes from this server; no script is inline.
+SECURITY_HEADERS = {
+    "content-security-policy": (
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; "
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    ),
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+}
 NO_MCP = "the memory needs the mcp extra: pip install 'llmwiki2[mcp]' (or uv tool install 'llmwiki2[mcp]'), then start llmwiki2 again"
 
 
@@ -191,7 +214,7 @@ class MemoryChanges(BaseModel):
 
 def hostname(request: Request) -> str:
     """The name the request was sent to, without the port."""
-    return urlsplit(f"//{request.headers.get('host', '')}").hostname or ""
+    return (urlsplit(f"//{request.headers.get('host', '')}").hostname or "").removesuffix(".")  # "wiki.lan." is "wiki.lan"
 
 
 def same_origin(request: Request) -> bool:
@@ -201,13 +224,98 @@ def same_origin(request: Request) -> bool:
 
 
 def is_local(request: Request) -> bool:
-    """Sent from this machine, to a loopback name, and same-origin."""
+    """Sent from this machine, to a loopback name, same-origin, and not through a reverse proxy."""
     return (
         request.client is not None
         and request.client.host in LOOPBACK
         and hostname(request) in LOOPBACK
         and same_origin(request)
+        and not forwarded(request)
     )
+
+
+def forwarded(request: Request) -> bool:
+    """A reverse proxy handled the request (it sent one of its headers), so its address and Host say nothing about the sender."""
+    return any(name in request.headers for name in PROXY_HEADERS)
+
+
+def host_name(item: str) -> str:
+    """The host name in one entry: a name, `name:port` or a URL (the port and the path are dropped); a ConfigError otherwise."""
+    entry = item.strip()
+    if entry == "*":
+        raise ConfigError(f"{ALLOWED_HOSTS_VARIABLE}: '*' is not accepted: list the names people type in the browser")
+    try:
+        parts = urlsplit(entry if "//" in entry else f"//{entry}")
+        parts.port  # noqa: B018 - a port that is not a number raises here
+        name = (parts.hostname or "").removesuffix(".")
+    except ValueError:
+        name = ""
+    if not HOST_NAME.fullmatch(name):
+        raise ConfigError(f"{ALLOWED_HOSTS_VARIABLE}: {item!r} is not a host name")
+    return name
+
+
+def parse_hosts(names: str | Iterable[str] | None) -> frozenset[str] | None:
+    """The host names a comma-separated string or a list gives, lower case, a `# comment` after them dropped; None when it names
+    none (any host is accepted). An entry that is not a host name is a ConfigError."""
+    parts = names.split("#")[0].split(",") if isinstance(names, str) else [p.split("#")[0] for p in names or ()]
+    found = frozenset(host_name(p) for p in parts if p.strip())
+    return found or None
+
+
+def lock_from(value: str | None) -> bool:
+    """The `OKF_LOCK_SETTINGS` value as on or off, as the other boolean variables are read; unset is off."""
+    if not value or not value.strip():
+        return False
+    if value.strip().lower() not in _BOOL_ENV:
+        raise ConfigError(f"{LOCK_SETTINGS_VARIABLE} must be one of 1/0, true/false, yes/no, on/off, not {value!r}")
+    return _BOOL_ENV[value.strip().lower()]
+
+
+def host_allowed(name: str, allowed: frozenset[str]) -> bool:
+    """A loopback name, an IP address (it cannot be rebound) or one of the `allowed` names."""
+    if name in LOOPBACK or name in allowed:
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+def too_large(upload_mb: int) -> str:
+    return f"too large: the limit is {upload_mb} MB"
+
+
+class BodyLimit:
+    """ASGI middleware: no request body may exceed the upload limit, counted as it arrives (a chunked body has no length)."""
+
+    def __init__(self, app: ASGIApp, upload_mb: Callable[[], int]) -> None:
+        self.app = app
+        self.upload_mb = upload_mb
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        mb = self.upload_mb()
+        limit = mb * 1_000_000
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > limit:  # refused before any of it is read
+            await JSONResponse({"detail": too_large(mb)}, status_code=413)(scope, receive, send)
+            return
+        seen = 0
+
+        async def counted() -> Message:
+            nonlocal seen
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > limit:
+                    raise HTTPException(413, too_large(mb))
+            return message
+
+        await self.app(scope, counted, send)
 
 
 def mcp_installed() -> bool:
@@ -231,11 +339,17 @@ def create_app(
     settings: Settings | None = None,
     make_wiki: Callable[[WikiConfig], Wiki] = Wiki,
     local_only: bool = False,
+    allowed_hosts: Iterable[str] | None = None,
+    lock_settings: bool = False,
 ) -> FastAPI:
     """The API over `wiki`; with `settings`, the page can also change them (the wiki is rebuilt from `make_wiki`).
 
-    `local_only` (a server bound to localhost) refuses requests naming any other Host.
+    `local_only` (a server bound to localhost) refuses requests naming any other Host. `allowed_hosts` (a server open to a
+    network) refuses those naming a Host that is neither one of them, nor a loopback name, nor an IP address; none, any Host.
+    `lock_settings` makes the settings read-only for everybody (for a reverse proxy on this machine, which makes every request
+    look local).
     """
+    names = parse_hosts(allowed_hosts)
 
     def current() -> Wiki:
         wiki: Wiki = app.state.wiki
@@ -245,18 +359,32 @@ def create_app(
     # No /docs, /redoc or /openapi.json: a local service, and the schema would map it for any page that can reach it.
     app = FastAPI(title="llmwiki2", version=__version__, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
-    @app.middleware("http")
-    async def guard(request: Request, call_next: Callable[[Request], Any]) -> Any:
+    def refusal(request: Request) -> JSONResponse | None:
+        """The answer to a request that may not be served at all, or None."""
         if local_only and hostname(request) not in LOOPBACK:
             return JSONResponse({"detail": "this wiki answers only at http://localhost"}, status_code=403)
+        if names is not None and not host_allowed(hostname(request), names):
+            return JSONResponse({"detail": f"this host name is not allowed: list it in {ALLOWED_HOSTS_VARIABLE}"}, status_code=403)
+        path = request.url.path
+        page = path == "/" or path.startswith(PAGE_PATHS)
         if request.method not in SAFE_METHODS and not same_origin(request):
             return JSONResponse({"detail": "cross-site request refused"}, status_code=403)
-        size = request.headers.get("content-length", "")
-        if size.isdigit() and int(size) > max_bytes():
-            return JSONResponse({"detail": f"too large: the limit is {current().cfg.upload_mb} MB"}, status_code=413)
-        # who a change is made for, by the header a reverse proxy sets after it has authenticated: declared, not verified
-        with authored(None if request.method in SAFE_METHODS else request.headers.get("x-author")):
-            return await call_next(request)
+        if not page and request.headers.get("sec-fetch-site") == "cross-site":  # a browser says another site sent it
+            return JSONResponse({"detail": "cross-site request refused"}, status_code=403)
+        return None
+
+    # Added before the guard, so it runs inside it: a refused request is not read at all.
+    app.add_middleware(BodyLimit, upload_mb=lambda: current().cfg.upload_mb)
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next: Callable[[Request], Any]) -> Any:
+        response = refusal(request)
+        if response is None:
+            # who a change is made for, by the header a reverse proxy sets after it has authenticated: declared, not verified
+            with authored(None if request.method in SAFE_METHODS else request.headers.get("x-author")):
+                response = await call_next(request)
+        response.headers.update(SECURITY_HEADERS)
+        return response
 
     # The two failures every model-backed route shares: bad input is the caller's (422), a failing model is upstream (502).
     @app.exception_handler(InputError)
@@ -289,9 +417,6 @@ def create_app(
     # above still runs first, so /mcp too answers only at a loopback Host when bound to localhost, and never cross-site.
     app.add_route("/mcp", memory)  # type: ignore[arg-type]
 
-    def max_bytes() -> int:
-        return current().cfg.upload_mb * 1_000_000
-
     @app.get("/", response_class=HTMLResponse)
     def home() -> str:
         return (web / "index.html").read_text(encoding="utf-8")
@@ -313,13 +438,8 @@ def create_app(
         """Catalogue one file sent as the raw request body (?filename=notes.pdf)."""
         if PurePath(filename).suffix.lower() not in SUFFIXES:
             raise HTTPException(415, f"{filename}: not a file the wiki reads ({READABLE})")
-        data = bytearray()
-        async for chunk in request.stream():  # a body sent without Content-Length is capped while it arrives
-            data += chunk
-            if len(data) > max_bytes():
-                raise HTTPException(413, f"too large: the limit is {current().cfg.upload_mb} MB")
-
-        return await run_in_threadpool(lambda: current().ingest_file(bytes(data), filename).to_dict())
+        data = await request.body()  # BodyLimit caps it while it arrives
+        return await run_in_threadpool(lambda: current().ingest_file(data, filename).to_dict())
 
     @app.post("/ask")
     def ask(req: AskRequest) -> dict[str, Any]:
@@ -465,9 +585,14 @@ def create_app(
     def check() -> list[str]:
         return [str(p) if p.severity == "error" else f"warning: {p}" for p in current().check()]
 
+    def may_change(request: Request) -> bool:
+        return not lock_settings and is_local(request)
+
     def editable(request: Request) -> Settings:
         if settings is None:
             raise HTTPException(404, "settings are managed by whoever built this app")
+        if lock_settings:
+            raise HTTPException(403, f"settings are locked here ({LOCK_SETTINGS_VARIABLE})")
         if not is_local(request):
             raise HTTPException(403, "settings can be changed only from this machine (http://localhost)")
         return settings
@@ -477,7 +602,7 @@ def create_app(
         if settings is None:
             raise HTTPException(404, "settings are managed by whoever built this app")
         try:
-            return {**settings.view(), "editable": is_local(request), "mcp_installed": mcp_installed()}
+            return {**settings.view(), "editable": may_change(request), "mcp_installed": mcp_installed()}
         except ValueError as e:
             raise HTTPException(500, str(e)) from e
 
@@ -574,14 +699,23 @@ def serve(
     settings: Settings | None = None,
     make_wiki: Callable[[WikiConfig], Wiki] = Wiki,
     open_browser: bool = False,
+    allowed_hosts: Iterable[str] | None = None,
+    lock_settings: bool | None = None,
 ) -> None:
+    """Serve `wiki` until stopped. `allowed_hosts` defaults to the comma-separated `OKF_ALLOWED_HOSTS`, `lock_settings` to
+    `OKF_LOCK_SETTINGS`. A value of either that is not valid stops it before it starts."""
     import time
     import webbrowser
 
     import uvicorn
 
+    local = host in LOOPBACK
+    names = parse_hosts(allowed_hosts if allowed_hosts is not None else os.environ.get(ALLOWED_HOSTS_VARIABLE))
+    lock = lock_from(os.environ.get(LOCK_SETTINGS_VARIABLE)) if lock_settings is None else lock_settings
     wiki.init()
-    app = create_app(wiki, settings=settings, make_wiki=make_wiki, local_only=host in LOOPBACK)
+    if not local and names is None:
+        print(f"Answering to any host name; to answer only to some, set {ALLOWED_HOSTS_VARIABLE}=name1,name2 (a wiki has no login).")
+    app = create_app(wiki, settings=settings, make_wiki=make_wiki, local_only=local, allowed_hosts=names, lock_settings=lock)
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port))
     if open_browser:
 

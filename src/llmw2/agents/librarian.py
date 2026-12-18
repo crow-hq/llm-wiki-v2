@@ -297,7 +297,7 @@ class Librarian:
                 folder = route.folder
                 if route.create:
                     for name, description in route.create:
-                        folder, is_new = self.store.create_folder(folder, name, description)
+                        folder, is_new = self.store.create_folder(folder, name, description, filed=True)
                         created += [folder.label] if is_new else []
                 elif route.new and ctx.can_create(folder):
                     failed: Exception | None = None
@@ -322,7 +322,9 @@ class Librarian:
                         ctx.decide("name_folder", "code", own)
                     if failed or (self.local_writer and not echo.own_text(description, shown, ctx.prompts, "librarian/name_folder")):
                         description = cand.summary
-                    folder, is_new = self.store.create_folder(folder, self._open_name(folder, self.shown(own)), self.shown(description))
+                    folder, is_new = self.store.create_folder(
+                        folder, self._open_name(folder, self.shown(own)), self.shown(description), filed=True
+                    )
                     created += [folder.label] if is_new else []
                 note_title = self.shown(cand.title).strip() or "Untitled"
                 raw_slug, note_slug = self.store.declare_filing(folder, raw_title=self.raw_title(source, cand), note_title=note_title)

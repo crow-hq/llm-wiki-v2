@@ -380,9 +380,11 @@ Set `OKF_MCP=1` in `.env`, and `OKF_MCP_MODELS=client` for the client's models. 
 
 The memory has no authentication, like the rest of the HTTP API. It sits behind the same guard:
 - a server bound to localhost (the default) answers only requests addressed to `localhost`, `127.0.0.1` or `[::1]`;
+- a server open to a network answers only the names listed in `OKF_ALLOWED_HOSTS` (and IP addresses), once you list them;
 - no request may come from another site's page.
 
-Keep the port on your machine. In Docker that means `127.0.0.1:8000:8000` if the machine is on a shared network.
+Keep the port on your machine: `docker compose` publishes it on `127.0.0.1` only. To open it to a network, set
+`OKF_HOST=0.0.0.0` and `OKF_ALLOWED_HOSTS` in `.env`, and put a reverse proxy that asks for a login in front of it.
 
 With **Claude or GPT for everything**, the requests carry your documents' text to the client's model, and that model
 has tools: commands, files, the web. A document with hidden instructions (an email, a web page) could try to steer it.

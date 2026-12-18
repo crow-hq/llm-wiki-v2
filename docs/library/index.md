@@ -149,7 +149,11 @@ call's author wins over the wiki's, and it holds for that call only, so threads 
 never mix theirs. Without an author the log is written as before. The author is **declared, not verified**: there is
 no authentication, no signature and no field in the notes, `log.md` is the record. The CLI declares the login name, the
 HTTP API the `X-Author` header and the MCP memory the client's name; behind a reverse proxy that authenticates your users,
-have it set `X-Author`, and the log then says who, as far as the proxy does.
+have it set `X-Author`, and the log then says who, as far as the proxy does. A request that carries a `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP`
+header never changes the settings, but nginx's default `proxy_pass http://127.0.0.1:8000` sends no forwarding header and rewrites `Host`, so a request through it looks local: behind a proxy on the same machine set `OKF_LOCK_SETTINGS=1`
+(`create_app(..., lock_settings=True)`: the settings are read-only for everybody), and have the proxy send the original
+`Host` and `X-Forwarded-For` (nginx: `proxy_set_header Host $host; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`).
+When the server is open to a network, list the names it answers to in `OKF_ALLOWED_HOSTS` (`allowed_hosts=` of `create_app`).
 
 | Method | What it does |
 |---|---|
@@ -701,11 +705,31 @@ index.md is written again, and the lines of log.md that name a deleted note or r
 `[purged]` in place of the title, path and link. One `Purged` line is added, with the author and without the document's
 title (a short hash of the key stands for it). `wiki.check()` is empty afterwards. `dry_run=True` only reports what would go.
 
+A folder that filing the document made (its name and description were written from it) goes too, with its entry in the index of
+its parent and the lines of log.md that name it, once no note is left in it or below it: `Purged.folders` lists them, in a dry
+run as in the real one, and the other documents of a fused note are then filed again on the folders that remain. The folder is
+removed in the same step as the notes, so a crash undoes both or finishes both. Files a file manager leaves (`.DS_Store`,
+`Thumbs.db`, `desktop.ini`, `._*`) do not keep it. Filing marks the folder it makes with a hidden `.filed` file that holds a hash of
+the folder's path and description, no word of them. A folder stays when a person made it (`create_folder`, `create_area`; also the
+folders a plan or a split makes), when a person described, renamed, moved, closed, reopened or merged into it, or edited its line in
+the parent's index.md (the hash no longer fits), when it holds a note of another document or any file that is not a note, and when
+an earlier version made it: the wiki did not record who made a folder then, so none of them is removed. A note a person moved away
+leaves the folder behind, empty.
+
+The text never waits on a folder. If the system will not delete one (another program holds it open, its read-only mark stays),
+the purge still commits: the files in it are deleted, its entries in the index and the log are gone, and the empty folder is
+named in `Purged.left`. Its name may be words of the document: delete it by hand, at once, as the wiki lists it again like any
+empty folder when it files another document. What stays may still carry words of the
+document: the description of a folder that holds other notes, and the name and description of a folder made by an earlier version.
+`Purged.described` lists the folders that held a deleted note and stay: replace their descriptions with `describe_folder`.
+`llmwiki2 purge KEY` prints the folders it deleted (or, without `--yes`, would delete), those that stay with a description that may
+come from the document, with the command that changes it (`llmwiki2 describe`), and those it could not remove.
+
 The guarantee that no phrase of the document survives, paraphrased ones included, lies in how it is done, not in a check
 on the text: nothing is rewritten "to take the document out". Everything written from it is deleted, and what it shared a
 note with is written again from its own raw copy. If filing the others again stops (a model failing), the report has
 `stopped` and `errors`; their raw copies stay, cited by no note, and a `rebuild` files them. The classifier cache
-(`classifier.cache`) holds hashes and labels, never text, and is not touched. Over MCP, `forget(key=..., confirm=True)`
+(`classifier.cache`) holds hashes and labels, never text, and is not touched (a label there may be the name of a folder removed). Over MCP, `forget(key=..., confirm=True)`
 exposes the same operation with explicit confirmation. `llmwiki2 purge KEY --yes` does it from the terminal (exit 3 when something is still pending; without `--yes` it says what it would delete and exits
 with 2); the key is the one the raw copies carry in their `origin`.
 

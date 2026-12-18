@@ -21,13 +21,13 @@ from typing import Any
 from llmw2.bundle import journal, txn
 from llmw2.bundle.document import OKFDocument, OKFDocumentError
 from llmw2.bundle.logfile import TITLE
-from llmw2.bundle.tree import CODE, INDEX, LOG, RAW, SEE_ALSO, parse_index, see_also_targets, subfolder_of
+from llmw2.bundle.tree import CODE, INDEX, LOG, RAW, SEE_ALSO, is_raw, is_remote, parse_index, see_also_targets, subfolder_of
 
-_LINK = re.compile(r"\]\(([^)\s#]+\.md)(?:#[^)]*)?\)")
+_LINK = re.compile(r"\]\(([^)\s#]{1,500}\.md)(?:#[^)]{0,200})?\)")
 _DAY = re.compile(r"^## (\d{4}-\d{2}-\d{2})$")
 SEE_ALSO_SHOWN = 10  # one-sided See-also entries said one by one; the others in one warning that counts them
 _SEE_ALSO_HEADING = re.compile(r"^#{2,6}[ \t]+see also[ \t]*$", re.IGNORECASE | re.MULTILINE)
-_LOG_LINK = re.compile(r"\]\(([^)\s]+)\)")
+_LOG_LINK = re.compile(r"\]\(([^)\s]{1,500})\)")
 
 
 ERROR, WARNING = "error", "warning"
@@ -109,7 +109,7 @@ def _check_doc(root: Path, path: Path, rel: str, ids: dict[str, str], *, links: 
     problems = [
         Problem(rel, f"broken link to {link}")
         for link in _LINK.findall(CODE.sub(" ", doc.body))
-        if "://" not in link and not _resolve(root, path, link).exists()
+        if "://" not in link and not _exists(root, path, link)
     ]
     if (note_id := doc.frontmatter.get("id")) is not None:
         first = ids.setdefault(str(note_id), rel)
@@ -124,7 +124,7 @@ def _cited(frontmatter: dict[str, Any]) -> list[str]:
     return [
         str(s["resource"]).lstrip("/")
         for s in (sources if isinstance(sources, list) else [])
-        if isinstance(s, dict) and str(s.get("resource", "")).startswith(f"/{RAW}/")
+        if isinstance(s, dict) and is_raw(s.get("resource"))
     ]
 
 
@@ -216,7 +216,7 @@ def _check_index(root: Path, path: Path, rel: str) -> list[Problem]:
             problems.append(Problem(rel, str(e)))
     listed: set[str] = set()
     for _, link, description in parse_index(text):
-        if not _resolve(root, path, link).exists():
+        if not _exists(root, path, link):
             problems.append(Problem(rel, f"lists missing {link}"))
         if name := subfolder_of(link):
             listed.add(name)
@@ -257,5 +257,14 @@ def _check_log(path: Path, rel: str) -> list[Problem]:
     return problems
 
 
-def _resolve(root: Path, from_file: Path, link: str) -> Path:
+def _resolve(root: Path, from_file: Path, link: str) -> Path | None:
+    """Where a link of `from_file` points; None for one that could name a file on another machine (see `is_remote`)."""
+    if is_remote(link):
+        return None
     return (root / link.lstrip("/")) if link.startswith("/") else (from_file.parent / link)
+
+
+def _exists(root: Path, from_file: Path, link: str) -> bool:
+    """Whether the link leads to a file or folder of the wiki; a link off this machine is never looked at, and is broken."""
+    target = _resolve(root, from_file, link)
+    return target is not None and target.exists()

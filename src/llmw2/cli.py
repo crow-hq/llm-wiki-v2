@@ -9,7 +9,7 @@ page asks for what is missing; `llmwiki2 setup` asks the same in the terminal, a
 sets the wiki up as the memory of an agentic CLI (Claude Code, Codex) with no page:
 `llmwiki2 mcp` is that memory over stdio, started by the client itself.
 Configuration: the settings file (see `settings.py`), under `OKF_*` environment
-variables (and a `.env` file in the current folder), under `--bundle` and `--mode`.
+variables (and a `.env` file in the current folder, which `mcp` does not read), under `--bundle` and `--mode`.
 A one-line token summary goes to stderr.
 """
 
@@ -31,6 +31,7 @@ import sys
 from collections.abc import Callable
 from importlib import resources
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from llmw2.audit import AUDIT_MIN, HEALTH_MAX_SHARE, HEALTH_MIN_FILED
 from llmw2.batch import deviation_line, deviations
@@ -50,7 +51,10 @@ from llmw2.wiki import Wiki
 
 
 def settings_wiki(*, bundle: Path | None = None, mode: str | None = None) -> Wiki:
-    return Wiki(Settings(bundle=bundle, mode=mode).config())
+    settings = Settings(bundle=bundle, mode=mode)
+    for line in settings.set_aside():
+        print(f"llmwiki2: {line}", file=sys.stderr)
+    return Wiki(settings.config())
 
 
 # Tests replace these to inject fake models or answers.
@@ -62,10 +66,24 @@ secret: Callable[[str], str] = getpass.getpass
 run_command: Callable[[list[str], dict[str, str]], subprocess.CompletedProcess[str]] = lambda cmd, env: subprocess.run(  # noqa: E731
     cmd, capture_output=True, text=True, check=False, env=env
 )
-which: Callable[[str], str | None] = shutil.which
 home: Callable[[], Path] = Path.home
+# what a .env file may set besides OKF_*: the providers' key variables
+KEY_VARIABLES = frozenset(p.key_env for p in (*PROVIDERS.values(), *CLASSIFIER_PROVIDERS.values()) if p.key_env)
 # the commands that may write log.md
 CHANGING = ("ingest", "sync", "rebuild", "purge", "move", "describe", "proposals", "rename-root", "merge-roots", "audit")
+
+
+def on_path(name: str) -> str | None:
+    """Where the program `name` is on the PATH. Not `shutil.which` on Windows, which looks in the current folder first: a folder
+    someone else made could hold a program of that name."""
+    if os.name != "nt":
+        return shutil.which(name)
+    folders = [f for part in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(f := part.strip('"'))]
+    endings = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+    return next((p for f in folders for e in endings if os.path.isfile(p := os.path.join(f, name + e))), None)
+
+
+which: Callable[[str], str | None] = on_path
 
 
 def login() -> str | None:
@@ -77,14 +95,48 @@ def login() -> str | None:
 
 
 def load_dotenv(path: Path = Path(".env")) -> None:
-    """KEY=VALUE lines of a .env file into the environment, never overriding what is already set."""
+    """The wiki's settings in a .env file (KEY=VALUE lines) into the environment, never overriding what is already set, and a line
+    that says which. Only `OKF_*` and the providers' key variables: a folder someone else made does not get to set a proxy or
+    the settings file. Nor does it choose the server a key of the environment goes to (`_strays`)."""
     if not path.is_file():
         return
+    found: dict[str, str] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         key, sep, value = line.strip().partition("=")
-        if sep and key and not key.startswith("#"):
-            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+        if sep and (key.strip() in KEY_VARIABLES or key.startswith("OKF_")):
+            found[key.strip()] = value.strip().strip("\"'")
+    found = {k: v for k, v in found.items() if k not in os.environ}
+    left_out = [*(k for k in ("OKF_CONFIG",) if k in found), *_strays(found)]
+    for key in left_out:
+        del found[key]
+    os.environ.update(found)
+    if found:  # an address is said with its host: the text of the questions and of the notes goes there
+        said = [f"{k} ({_host(v)})" if k.endswith("_BASE_URL") else k for k, v in found.items()]
+        print(f"llmwiki2: {', '.join(said)} read from {path.resolve()}", file=sys.stderr)
+    if left_out:
+        print(f"llmwiki2: {', '.join(left_out)} in {path.resolve()} left out: set it in the environment", file=sys.stderr)
 
+
+def _host(url: str) -> str:
+    """The server of an address, without the user and the password it may hold."""
+    try:
+        return urlsplit(url).hostname or "not an address"
+    except ValueError:
+        return "not an address"
+
+
+def _strays(found: dict[str, str]) -> list[str]:
+    """The addresses among the variables of a .env file that would receive a key the file does not hold, one of the environment."""
+    strays = []
+    for model, providers in (("LLM", PROVIDERS), ("CLASSIFIER", CLASSIFIER_PROVIDERS), ("EMBEDDER", {})):
+        address, own, choice = (f"OKF_{model}_{name}" for name in ("BASE_URL", "API_KEY", "PROVIDER"))
+        if address not in found or found.get(own):
+            continue
+        provider = os.environ.get(choice) or found.get(choice)
+        shared = {p.key_env for name, p in providers.items() if p.key_env and provider in (None, "", name)}
+        if any(os.environ.get(key) for key in (own, *shared)):
+            strays.append(address)
+    return strays
 
 
 def _where(pairs: list[str] | None) -> dict[str, str] | None:
@@ -98,8 +150,6 @@ def _where(pairs: list[str] | None) -> dict[str, str] | None:
     return where or None
 
 def main(argv: list[str] | None = None) -> int:
-    if argv is None:  # a real command line: read ./.env like docker compose does
-        load_dotenv()
     parser = argparse.ArgumentParser(prog="llmwiki2", description="LLM wiki on the Open Knowledge Format")
     parser.add_argument("--bundle", type=Path, help="wiki folder (env OKF_BUNDLE)")
     parser.add_argument("--mode", choices=["classic", "crow"], help="decider (env OKF_MODE)")
@@ -187,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command is None:
         args = parser.parse_args([*(sys.argv[1:] if argv is None else argv), "serve", "--open"])
+    if argv is None and args.command != "mcp":  # a real command line: read ./.env like docker compose does
+        load_dotenv()  # not for the memory, which a client starts in whatever folder it is working in
     if args.command == "setup":
         try:
             return setup(Settings(bundle=args.bundle, mode=args.mode), bundle=args.bundle)
@@ -412,8 +464,9 @@ def memory_command(bundle: Path | None) -> list[str]:
     """How a client starts this memory over stdio: this very Python, which runs `setup` and so is known to work.
 
     Not `llmwiki2` on the PATH: it may be another install, or a launcher the system refuses to run (Windows application
-    control blocks new executables such as the one `uv tool install` writes)."""
-    command = [sys.executable, "-m", "llmwiki2"]
+    control blocks new executables such as the one `uv tool install` writes). With `-P`, or Python would look for its modules
+    first in the folder the client works in."""
+    command = [sys.executable, "-P", "-m", "llmwiki2"]
     return [*command, "--bundle", str(bundle.expanduser().resolve()), "mcp"] if bundle else [*command, "mcp"]
 
 
@@ -557,6 +610,20 @@ def _report(report: SyncReport, as_json: bool, stopped: str) -> int:
 def _purge(wiki: Wiki, args: argparse.Namespace) -> int:
     """`purge`: say what would go (without `--yes`, exit 2), or delete it and print what went; its exit code."""
     done = wiki.purge(args.key, dry_run=not args.yes)
+
+    def folders(verb: str) -> None:
+        """The folders: those it `verb`s, those that stay with a description that may come from the document (and the command that
+        changes it), and those that could not be removed."""
+        for label in done.folders if done else []:
+            print(f"folder {verb}: {label}")
+        for label in done.described if done else []:
+            print(
+                f"folder kept, its description may come from the document: {label} (change it: llmwiki2 describe {label} \"...\")",
+                file=sys.stderr,
+            )
+        for label in done.left if done else []:
+            print(f"folder left, empty, delete it by hand (its name may come from the document): {label}", file=sys.stderr)
+
     if done is None:
         print(f"llmwiki2: no raw copy of {tilde(wiki.cfg.bundle)} has the origin key {args.key}", file=sys.stderr)
         return 1
@@ -567,6 +634,7 @@ def _purge(wiki: Wiki, args: argparse.Namespace) -> int:
             "other document(s) again. Nothing was done: run it again with --yes.",
             file=sys.stderr,
         )
+        folders("would delete")
         return 2
     if "journal" in done.pending and wiki._finish_journal():  # a one-off call: the journal is sealed now, before it says what is left
         done.pending.remove("journal")
@@ -582,6 +650,7 @@ def _purge(wiki: Wiki, args: argparse.Namespace) -> int:
               "line(s) purged")
         for key, message in done.errors:
             print(f"error: {key}: {message}", file=sys.stderr)
+        folders("deleted")
     if done.stopped:
         print(f"llmwiki2: purge stopped, the documents not filed again keep their raw copies: {done.stopped}", file=sys.stderr)
         return 2

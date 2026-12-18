@@ -26,7 +26,7 @@ from llmw2.agents.data import NoteDraft, Source
 from llmw2.agents.steps_classic import _paragraphs, _sentence_changes, _sentences, _shingles, _units, incoming_values
 from llmw2.bundle.document import OKFDocument
 from llmw2.bundle.store import ARCHIVE_DIR, body_hash
-from llmw2.bundle.tree import Note
+from llmw2.bundle.tree import Note, is_raw
 from llmw2.errors import ModelError
 
 if TYPE_CHECKING:
@@ -153,7 +153,7 @@ def same_document(ctx: StepContext, note: Note, source: Source) -> tuple[str, st
     cited = note.frontmatter.get("sources")
     refs = [r for r in cited if isinstance(r, dict)] if isinstance(cited, list) else []
     paths = [ctx.cfg.bundle / str(r.get("resource") or "").lstrip("/") for r in refs]
-    if not refs or any(not str(r.get("resource") or "").startswith("/raw/") or not p.is_file() for r, p in zip(refs, paths, strict=True)):
+    if not refs or any(not is_raw(r.get("resource")) or not p.is_file() for r, p in zip(refs, paths, strict=True)):
         no("a source of the note is not a raw copy in the bundle")
         return None
     for ref in refs:

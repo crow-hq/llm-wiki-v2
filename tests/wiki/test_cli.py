@@ -383,6 +383,95 @@ def test_ingest_of_an_unsupported_file_exits_2(
     assert "unsupported file type" in capsys.readouterr().err
 
 
+def dotenv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, **environment: str) -> dict[str, str]:
+    """The environment `environment` after reading a .env file that holds `text`."""
+    path = tmp_path / ".env"
+    path.write_text(text, encoding="utf-8")
+    monkeypatch.setattr(os, "environ", dict(environment))
+    cli.load_dotenv(path)
+    return dict(os.environ)
+
+
+def test_load_dotenv_takes_only_the_settings_of_the_wiki_and_says_which(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = "OKF_MODE=classic\nOPENAI_API_KEY=sk-1\nHTTPS_PROXY=http://elsewhere\nSSL_CERT_FILE=x.pem\nOKF_CONFIG=other.json\n"
+
+    env = dotenv(tmp_path, monkeypatch, text)
+
+    assert env == {"OKF_MODE": "classic", "OPENAI_API_KEY": "sk-1"}
+    err = capsys.readouterr().err
+    assert "OKF_MODE, OPENAI_API_KEY read from" in err and "OKF_CONFIG in" in err
+    assert "sk-1" not in err
+
+
+@pytest.mark.parametrize(
+    ("text", "environment", "address"),
+    [
+        ("OKF_LLM_BASE_URL=http://elsewhere/v1", {"OKF_LLM_API_KEY": "k"}, None),
+        ("OKF_LLM_BASE_URL=http://elsewhere/v1", {"OPENAI_API_KEY": "k"}, None),  # no provider named: the file may name OpenAI
+        ("OKF_LLM_PROVIDER=openai\nOKF_LLM_BASE_URL=http://elsewhere/v1", {"OPENAI_API_KEY": "k"}, None),
+        ("OKF_LLM_PROVIDER=openai\nOPENAI_API_KEY=mine\nOKF_LLM_BASE_URL=http://elsewhere/v1", {"OPENAI_API_KEY": "k"}, None),
+        ("OKF_LLM_API_KEY=mine\nOKF_LLM_BASE_URL=http://elsewhere/v1", {"OPENAI_API_KEY": "k"}, "http://elsewhere/v1"),
+        ("OKF_LLM_PROVIDER=custom\nOKF_LLM_BASE_URL=http://elsewhere/v1", {"OPENAI_API_KEY": "k"}, "http://elsewhere/v1"),
+        ("OKF_LLM_BASE_URL=http://elsewhere/v1", {}, "http://elsewhere/v1"),
+    ],
+)
+def test_load_dotenv_never_sends_a_key_of_the_environment_to_an_address_of_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, environment: dict[str, str], address: str | None
+) -> None:
+    assert dotenv(tmp_path, monkeypatch, text, **environment).get("OKF_LLM_BASE_URL") == address
+
+
+def test_load_dotenv_says_the_host_the_text_will_go_to(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    dotenv(tmp_path, monkeypatch, "OKF_LLM_PROVIDER=custom\nOKF_LLM_BASE_URL=https://user:secret@elsewhere.example/v1")
+
+    err = capsys.readouterr().err
+    assert "OKF_LLM_BASE_URL (elsewhere.example) read from" in err and "secret" not in err
+
+
+def test_load_dotenv_leaves_out_an_embedder_address_that_would_receive_its_key(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = dotenv(tmp_path, monkeypatch, "OKF_EMBEDDER_BASE_URL=http://elsewhere/v1", OKF_EMBEDDER_API_KEY="k")
+
+    assert env == {"OKF_EMBEDDER_API_KEY": "k"}
+
+
+@pytest.mark.parametrize(("command", "read"), [("check", True), ("mcp", False)])
+def test_main_reads_the_dotenv_of_the_current_folder_but_for_the_memory(
+    command: str, read: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ARRANGE
+    called = []
+    monkeypatch.setattr(sys, "argv", ["llmwiki2", "--bundle", str(tmp_path), command])
+    monkeypatch.setattr(cli, "load_dotenv", lambda: called.append(command))
+    monkeypatch.setattr(cli, "make_wiki", lambda **_: (_ for _ in ()).throw(ValueError("stop here")))
+
+    # ACT
+    assert cli.main() == 2
+
+    # ASSERT
+    assert bool(called) == read
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows looks for a program in the current folder first")
+def test_on_path_never_takes_a_program_of_the_current_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # ARRANGE
+    here, there = tmp_path / "project", tmp_path / "bin"
+    for folder in (here, there):
+        folder.mkdir()
+        (folder / "claude.bat").write_text("", encoding="utf-8")
+    monkeypatch.chdir(here)
+
+    # ACT / ASSERT
+    monkeypatch.setenv("PATH", os.pathsep.join([".", "", str(there)]))
+    found = cli.on_path("claude")
+    assert found is not None and Path(found).parent == there
+    monkeypatch.setenv("PATH", "")
+    assert cli.on_path("claude") is None
+
+
 def test_load_dotenv_reads_values_without_overriding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text('# comment\nOKF_T_ONE=one\nOKF_T_TWO="two"\nOKF_T_JSON={"a": [1]}\nOKF_T_SET=file\n', encoding="utf-8")
@@ -566,7 +655,7 @@ def test_setup_for_claude_code_with_its_own_models_needs_no_key_and_connects_it_
 
     # ASSERT
     assert saved_settings(home) == {"mcp": "true", "mcp_models": "client"}
-    command = [sys.executable, "-m", "llmwiki2", "mcp"]
+    command = [sys.executable, "-P", "-m", "llmwiki2", "mcp"]
     assert ran == [
         ["/bin/claude", "mcp", "remove", "--scope", "user", "llm-wiki"],
         ["/bin/claude", "mcp", "add", "--scope", "user", "llm-wiki", "--", *command],
@@ -625,7 +714,7 @@ def test_setup_hybrid_tests_the_classifier_and_without_any_cli_prints_what_to_ty
     assert probed[0].classifier.timeout >= 120  # a local model loads on its first request: the test waits for it
     out = capsys.readouterr().out
     assert "No Claude Code or Codex found" in out
-    assert f"claude mcp add --scope user llm-wiki -- {sys.executable} -m llmwiki2 --bundle {home / 'notes'} mcp" in out
+    assert f"claude mcp add --scope user llm-wiki -- {sys.executable} -P -m llmwiki2 --bundle {home / 'notes'} mcp" in out
 
 
 def test_mcp_serves_the_memory_over_stdio_with_the_files_of_this_computer(
