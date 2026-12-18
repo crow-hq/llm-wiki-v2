@@ -38,8 +38,8 @@ from llmw2.batch import deviation_line, deviations
 from llmw2.bundle.document import read_frontmatter
 from llmw2.bundle.files import extract_text
 from llmw2.bundle.proposals import notes_count
-from llmw2.config import CLASSIFIER_PROVIDERS, NAMES, PROVIDERS, WikiConfig
-from llmw2.errors import InputError, ModelError
+from llmw2.config import CLASSIFIER_PROVIDERS, NAMES, PROVIDERS, ROUTERS, ClassifierConfig, WikiConfig
+from llmw2.errors import ConfigError, InputError, ModelError
 from llmw2.logo import show_logo
 from llmw2.models.classifier import Classifier, probe_config
 from llmw2.models.classifier import probe as probe_classifier
@@ -308,7 +308,7 @@ USES = (
 )
 WORKERS = (
     ("client", "The CLI's own models, on its plan, with no key. Slower: a memory takes about a minute"),
-    ("hybrid", "Hybrid: the CLI writes, and a small classifier (Jev through OpenRouter, or a local Laya or Ollama) decides "
+    ("hybrid", "Hybrid: the CLI writes, and a small classifier (Jev through a router, or a local Laya or Ollama) decides "
                "where things go. Quicker, and on the CLI's plan but for the classifier"),
     ("wiki", "A model provider for everything (OpenRouter, Ollama, …): the CLI only calls the memory"),
 )
@@ -398,8 +398,11 @@ def _models(settings: Settings, now: dict[str, str], managed: set[str], changes:
                            now["model"] if same else next(iter(preset.models), ""))
 
     _, cfg = settings.apply(changes)
+    if cfg.mode == "crow" and not cfg.classifier.ready and "classifier_provider" not in managed and _follows(settings, changes, cfg):
+        changes["classifier_provider"] = provider
+        _, cfg = settings.apply(changes)
     if cfg.mode == "crow" and not cfg.classifier.ready and "classifier_api_key" not in managed:
-        # CROW asks its classifier at its own provider (OpenRouter unless set otherwise): only OpenRouter's LLM key serves it too.
+        # CROW asks its classifier at its own provider (OpenRouter unless set otherwise): only a router's LLM key serves it too.
         key = secret(f"CROW classifier key ({cfg.classifier.provider}; Enter to use classic mode instead): ").strip()
         if key:
             changes["classifier_api_key"] = key
@@ -415,7 +418,20 @@ def _models(settings: Settings, now: dict[str, str], managed: set[str], changes:
     except ModelError as e:
         print(f"failed: {e}")
         return prompt("Save anyway? [y/N]: ").strip().lower() == "y"
-    return True
+    return "classifier_provider" not in changes or _classifier_answers(cfg)
+
+
+def _follows(settings: Settings, changes: dict[str, str], cfg: WikiConfig) -> bool:
+    """Whether the CROW classifier goes to the router chosen for the LLM: asked only when the classifier is still where it
+    starts, without a key there, and the router's key would serve it (not when either is at another address)."""
+    router = cfg.llm.provider
+    if router not in ROUTERS or router == cfg.classifier.provider or cfg.classifier.provider != ClassifierConfig().provider:
+        return False
+    _, there = settings.apply({**changes, "classifier_provider": router})
+    if not there.classifier.ready:
+        return False
+    question = f"CROW's classifier (Jev) runs on {NAMES[router]} too, with the same key. Use it there? [Y/n]: "
+    return prompt(question).strip().lower() not in ("n", "no")
 
 
 def _classifier(settings: Settings, now: dict[str, str], managed: set[str], changes: dict[str, str]) -> bool:
@@ -425,6 +441,7 @@ def _classifier(settings: Settings, now: dict[str, str], managed: set[str], chan
         ("openrouter", "Jev through OpenRouter (an OpenRouter key)"),
         ("typesafe", "Jev through TypeSafe (a TypeSafe key)"),
         (local, "A System One server on this computer: Ollama 0.35 or later, or Laya"),
+        ("orcarouter", "Jev through OrcaRouter (an OrcaRouter key)"),
     )
     keys = [key for key, _ in options]
     if "classifier_provider" in managed:
@@ -445,7 +462,12 @@ def _classifier(settings: Settings, now: dict[str, str], managed: set[str], chan
         kept = f"Enter keeps {now['classifier_api_key']}" if now["classifier_api_key"] else "Enter for none"
         changes["classifier_api_key"] = secret(f"{NAMES[provider]} API key ({kept}): ").strip()
     _, cfg = settings.apply(changes)
-    slow = " (a model on this computer may take a minute to load)" if provider == local else ""
+    return _classifier_answers(cfg)
+
+
+def _classifier_answers(cfg: WikiConfig) -> bool:
+    """Test the CROW classifier with one request; False when it fails and the user gives up."""
+    slow = " (a model on this computer may take a minute to load)" if cfg.classifier.provider == "custom" else ""
     print(f"Testing {cfg.classifier.model} at {cfg.classifier.base_url}{slow} … ", end="", flush=True)
     try:
         classifier = build_classifier(probe_config(cfg))
@@ -454,7 +476,7 @@ def _classifier(settings: Settings, now: dict[str, str], managed: set[str], chan
         finally:
             classifier.close()
         print("OK")
-    except ModelError as e:
+    except (ConfigError, ModelError) as e:  # a ConfigError: the server refused the key
         print(f"failed: {e}")
         return prompt("Save anyway? [y/N]: ").strip().lower() == "y"
     return True

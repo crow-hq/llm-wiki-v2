@@ -40,7 +40,7 @@ ROUTED = '{"reasoning": "Alpha fits.", "action": "select", "folder": "/alpha"}'
 CAND = Candidate("Q3 revenue", "Revenue.", [], "# Overview\n\nFacts.")
 DECIDE = reply_tokens(classic.DECIDE_CHARS)
 CAP = 400
-PROVIDERS = ["ollama", "openrouter", "openai", "gemini", "custom"]
+PROVIDERS = ["ollama", "openrouter", "orcarouter", "openai", "gemini", "custom"]
 NO_SWITCH = ("openai", "gemini", "custom")  # presets with no reasoning off switch: the model may think
 
 

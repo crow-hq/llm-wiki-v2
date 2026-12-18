@@ -15,6 +15,7 @@ import os
 import warnings
 from collections.abc import Collection, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
@@ -37,7 +38,10 @@ class Provider(NamedTuple):
     # source) are made at once. False for a server that may run one at a time and queue the rest without a byte: they go in turn
     # there, so none waits in its queue behind its siblings past `timeout`
     parallel: bool = True
+    headers: Mapping[str, str] = MappingProxyType({})  # sent with every request, beside the key
 
+
+ORCAROUTER_COST = MappingProxyType({"X-OrcaRouter-Include-Cost": "true"})  # without it a reply does not say what it cost
 
 # seconds a search or passage index waits for a build before answering from what is built so far
 BUILD_WINDOW = 4.75
@@ -51,6 +55,14 @@ PROVIDERS: dict[str, Provider] = {
         {"reasoning": {"enabled": False}},  # deepseek-v4.1-flash: 35 output tokens to name a folder, 2722 with effort minimal
         {"reasoning": {"effort": "minimal"}},  # gemini-3.8-flash must think: 400 to the off switch, this one it takes
         read_chars=100_000,
+    ),
+    "orcarouter": Provider(
+        "https://api.orcarouter.ai/v1", "ORCAROUTER_API_KEY",
+        # the default is the same writer as on OpenRouter; "orcarouter/auto" picks a model for each request
+        ("deepseek/deepseek-v4.1-flash", "openai/gpt-6-luna", "anthropic/claude-sonnet-5", "orcarouter/auto"),
+        {"reasoning_effort": "none"},  # "reasoning": {"enabled": false} is taken without an error, and deepseek thinks all the same
+        {"reasoning_effort": "low"},
+        read_chars=100_000, headers=ORCAROUTER_COST,
     ),
     "openai": Provider(
         "https://api.openai.com/v1", "OPENAI_API_KEY", ("gpt-6-luna", "gpt-6-sol"),
@@ -82,6 +94,7 @@ JEV = "typesafe/jev-1.13"  # pinned: thresholds are calibrated per model version
 # Where the CROW classifier runs, apart from the LLM: every route speaks the System One API.
 CLASSIFIER_PROVIDERS: dict[str, Provider] = {
     "openrouter": Provider("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY", (JEV,)),
+    "orcarouter": Provider("https://api.orcarouter.ai/v1", "ORCAROUTER_API_KEY", (JEV,), headers=ORCAROUTER_COST),
     "typesafe": Provider("https://api.typesafe.ai/v1", "TYPESAFE_API_KEY", (JEV,)),
     # Any System One server, such as Laya on this computer (`LAYA_PORT=8001 laya-serve`: the wiki takes 8000): set
     # base_url, and api_key if it wants one. It starts from the Laya thresholds preset and from "typed-decisions", the
@@ -89,9 +102,13 @@ CLASSIFIER_PROVIDERS: dict[str, Provider] = {
     "custom": Provider("", "", ("typed-decisions", "auto", "english", "multilingual")),
 }
 
+# The providers that run both models, each with one key for the two.
+ROUTERS = tuple(name for name, preset in PROVIDERS.items() if preset.key_env and name in CLASSIFIER_PROVIDERS)
+
 # How the settings page and the errors name each provider.
 NAMES = {
-    "openrouter": "OpenRouter", "openai": "OpenAI", "gemini": "Gemini", "ollama": "Ollama", "typesafe": "TypeSafe", "custom": "your server",
+    "openrouter": "OpenRouter", "orcarouter": "OrcaRouter", "openai": "OpenAI", "gemini": "Gemini", "ollama": "Ollama",
+    "typesafe": "TypeSafe", "custom": "your server",
 }
 
 
@@ -303,7 +320,7 @@ class CrowConfig(BaseModel):
         return data
 
 
-# CROW thresholds per classifier: Jev's (OpenRouter, TypeSafe) are CrowConfig's defaults; a custom
+# CROW thresholds per classifier: Jev's (OpenRouter, OrcaRouter, TypeSafe) are CrowConfig's defaults; a custom
 # classifier starts from Laya's, and one that is not a Laya checkpoint (a small local model)
 # merges at tau_cons 0.7 (SMALL_CLASSIFIER), where Laya's merge confidence stays below it.
 # Laya's typed-decisions checkpoint answers with flatter probabilities: below 0.65 the LLM routes,
@@ -426,12 +443,12 @@ class WikiConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _share_the_openrouter_key(self) -> WikiConfig:
-        """One OpenRouter key serves both models when the classifier has none of its own."""
-        openrouter = PROVIDERS["openrouter"].base_url
-        # Both at OpenRouter's own address: a key for a gateway named "openrouter" must not travel to the real one.
-        on_openrouter = self.llm.provider == "openrouter" and self.llm.base_url == openrouter and self.classifier.base_url == openrouter
-        if not self.classifier.api_key and on_openrouter:
+    def _share_the_router_key(self) -> WikiConfig:
+        """One key of a router (ROUTERS) serves both models when the classifier has none of its own."""
+        # Both at the router's own address: a key for a gateway named "openrouter" must not travel to the real one.
+        home = PROVIDERS[self.llm.provider].base_url
+        at_home = self.llm.provider in ROUTERS and self.llm.base_url == home and self.classifier.base_url == home
+        if not self.classifier.api_key and at_home:
             self.classifier.api_key = self.llm.api_key
         return self
 
@@ -519,15 +536,21 @@ class WikiConfig(BaseModel):
 def missing_keys(cfg: WikiConfig) -> list[str]:
     """What stops the wiki from working, in the words of the settings page; [] when every model the mode needs has its key."""
     problems: list[str] = []
-    shared = cfg.llm.provider == cfg.classifier.provider == "openrouter"
+    shared = cfg.llm.provider == cfg.classifier.provider and cfg.llm.provider in ROUTERS
     if not cfg.llm.ready:
         too = " (it serves the CROW classifier too)" if shared and cfg.mode == "crow" else ""
         problems.append(f"{NAMES[cfg.llm.provider]} needs an API key{too}: paste it in Settings → API key, or run llmwiki2 setup.")
     if cfg.mode == "crow" and not cfg.classifier.ready and not (shared and not cfg.llm.ready):
-        problems.append(
+        problem = (
             f"CROW mode needs a key for its classifier on {NAMES[cfg.classifier.provider]}: "
             "paste it in Settings → Advanced → Classifier key, or choose classic mode there."
         )
+        name = cfg.llm.provider
+        at_home = cfg.llm.base_url == PROVIDERS[name].base_url
+        classifier_at_home = cfg.classifier.base_url == CLASSIFIER_PROVIDERS[cfg.classifier.provider].base_url
+        if name in ROUTERS and name != cfg.classifier.provider and cfg.llm.ready and at_home and classifier_at_home:
+            problem += f" Or choose {NAMES[name]} there (OKF_CLASSIFIER_PROVIDER={name}), where the key you have serves it too."
+        problems.append(problem)
     return problems
 
 

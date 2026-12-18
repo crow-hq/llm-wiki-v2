@@ -22,9 +22,9 @@ llmwiki2 setup
 [Which models do the work](#which-models-do-the-work)):
 
 1. **The CLI's own models**, with no key: Claude Code or Codex do everything on their plan.
-2. **Hybrid**: the CLI writes, and a small classifier (Jev through OpenRouter, or Ollama or Laya on your computer)
+2. **Hybrid**: the CLI writes, and a small classifier (Jev through OpenRouter, OrcaRouter or TypeSafe, or Ollama or Laya on your computer)
    decides where things go. It asks for that classifier's key or address and tests it.
-3. **A model provider for everything** (OpenRouter, Ollama, …), as for the page: it asks for the provider, key and model.
+3. **A model provider for everything** (OpenRouter, OrcaRouter, Ollama, …), as for the page: it asks for the provider, key and model.
 
 Then, for each of Claude Code and Codex it finds, it offers to connect it (`claude mcp add --scope user llm-wiki --
 llmwiki2 mcp`) and to add a few lines to `~/.claude/CLAUDE.md` (Codex: `~/.codex/AGENTS.md`) that tell it to use the
@@ -132,7 +132,7 @@ Three setups, chosen under **Memory** in **Which models do the work**, or in `ll
   Jev or Laya decides. The client only calls the memory, and spends nothing on filing.
 - **Claude or GPT for everything** (`client`): the client's own models do the memory's model work, on its plan, with no
   key in the wiki.
-- **Hybrid** (`hybrid`): the client's model writes, and this wiki's classifier decides (Jev through OpenRouter or
+- **Hybrid** (`hybrid`): the client's model writes, and this wiki's classifier decides (Jev through OpenRouter, OrcaRouter or
   TypeSafe, or a System One server on your computer: Ollama 0.35 or later, or Laya). Only the writing goes to the client
   (typically one or two writing replies per memory instead of handling every routing and linking decision too), and the client
   takes no decision; the writing stays on the client's plan.

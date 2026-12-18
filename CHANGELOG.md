@@ -5,6 +5,26 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-18
+
+OrcaRouter as a provider, with one key for the writer and for the CROW classifier.
+
+### Added
+
+- OrcaRouter as a provider, for the writer and for the CROW classifier, with one key for both: `OKF_LLM_PROVIDER=orcarouter`,
+  `OKF_CLASSIFIER_PROVIDER=orcarouter` and `ORCAROUTER_API_KEY`, or in `llmwiki2 setup` and on the settings page, which put the
+  classifier there too when it has no key where it is. What each call costs is asked for and counted, so `--max-cost` works.
+- With `orcarouter/auto`, which picks a model for each request, the usage log says which one answered (`answered_by`).
+
+### Changed
+
+- When CROW's classifier has no key and the writer's provider could run it with the key it has, the error says so.
+- Reading a large `.xlsx` does less work for each cell, within the same limits.
+
+### Fixed
+
+- In `llmwiki2 setup`, a classifier that refuses its key no longer ends the setup with nothing saved: it asks whether to save anyway.
+
 ## [2.0.4] - 2026-12-18
 
 Keys that stay where they belong, and wikis, documents and folders made by someone else that cannot reach outside the wiki.
@@ -1459,6 +1479,7 @@ The first release of the `llm-wiki-v2` repository, built on Google's Open Knowle
 - The package and module are named `llmw2` and the command `llmwiki2`.
 - Dropped the OKF fork (own document parser, no viewer, no reference agent) and the Bifrost gateway.
 
+[2.1.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.1.0
 [2.0.4]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.4
 [2.0.3]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.3
 [2.0.2]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.2

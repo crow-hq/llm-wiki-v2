@@ -208,7 +208,7 @@ class StepContext:
         """
         slots = _slots.get()
         preset = PROVIDERS[self.cfg.llm.provider]
-        hosted = preset.parallel and self.cfg.llm.base_url == preset.base_url  # as `on_openrouter` in config: its own address
+        hosted = preset.parallel and self.cfg.llm.base_url == preset.base_url  # as `_share_the_router_key` in config: its own address
         if slots is None or n < 2 or not hosted:
             return [ask(k) for k in range(n)]
         results: list[Any] = [None] * n

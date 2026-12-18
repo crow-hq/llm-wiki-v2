@@ -606,7 +606,7 @@ any other model failure. The same stop is how `max_cost` ends a sync.
 ### Capping and estimating a sync
 
 `sync(wiki, connector, max_cost=5.0)` (`llmwiki2 sync FOLDER --max-cost 5`) caps what one sync spends, in dollars and in
-the cost the provider reports (OpenRouter does; Ollama reports none, so a cap never stops a local model). Before every
+the cost the provider reports (OpenRouter and OrcaRouter do; Ollama reports none, so a cap never stops a local model). Before every
 request to a model, the writer's and the classifier's, retries included, the tracker compares the spending of the sync
 with the cap, and once it is reached the request is not sent: `SpendingCap` (a `WikiError`, not a `ModelError`, so no
 fallback of a step takes it for a failing model) stops the sync. The report comes back with `stopped` saying "spending

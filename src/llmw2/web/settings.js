@@ -5,27 +5,29 @@ import { $, api, esc, post } from "./util.js";
 
 const HELP = {
   openrouter: 'One key for hundreds of models, and for the CROW classifier too. Create it at <a href="https://openrouter.ai/keys" target="_blank" rel="noopener">openrouter.ai/keys</a>.',
+  orcarouter: 'One key for many models, and for the CROW classifier too. Create it at <a href="https://www.orcarouter.ai" target="_blank" rel="noopener">orcarouter.ai</a>. <code>orcarouter/auto</code> picks a model for each request: notes may differ in style, and the cost of one is not known in advance.',
   openai: 'Create a key at <a href="https://platform.openai.com/api-keys" target="_blank" rel="noopener">platform.openai.com/api-keys</a>.',
   gemini: 'Create a key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>.',
-  ollama: 'Free and local, no key: install <a href="https://ollama.com/download" target="_blank" rel="noopener">Ollama</a>, then run <code>ollama pull gemma4</code>. CROW mode also needs a classifier (Advanced): an OpenRouter or TypeSafe key, or a local server. Or choose classic there.',
+  ollama: 'Free and local, no key: install <a href="https://ollama.com/download" target="_blank" rel="noopener">Ollama</a>, then run <code>ollama pull gemma4</code>. CROW mode also needs a classifier (Advanced): an OpenRouter, OrcaRouter or TypeSafe key, or a local server. Or choose classic there.',
   custom: "Any OpenAI-compatible server: vLLM, LM Studio, llama.cpp, a gateway. The key is optional.",
 };
-const TAGLINE = { openrouter: "one key, every model", openai: "GPT models", gemini: "Google AI Studio", ollama: "free · local · no key", custom: "vLLM, LM Studio…" };
-const NAME = { openrouter: "OpenRouter", openai: "OpenAI", gemini: "Gemini", ollama: "Ollama", custom: "Custom" };
+const TAGLINE = { openrouter: "one key, every model", orcarouter: "one key, many models", openai: "GPT models", gemini: "Google AI Studio", ollama: "free · local · no key", custom: "vLLM, LM Studio…" };
+const NAME = { openrouter: "OpenRouter", orcarouter: "OrcaRouter", openai: "OpenAI", gemini: "Gemini", ollama: "Ollama", custom: "Custom" };
 // Where the CROW classifier runs: its own provider, whatever the model's is.
 const CLF_HELP = {
   openrouter: "Jev on OpenRouter. With OpenRouter as the provider above, its key serves the classifier too; otherwise paste an OpenRouter key.",
+  orcarouter: "Jev on OrcaRouter. With OrcaRouter as the provider above, its key serves the classifier too; otherwise paste an OrcaRouter key.",
   typesafe: 'Jev straight from TypeSafe: paste a TypeSafe key.',
   custom: "Any server of the System One API, such as Laya on this computer (LAYA_PORT=8001 laya-serve: the wiki takes 8000): its address, and a key if it wants one. Its thresholds start from the Laya preset, and its model from typed-decisions, the Laya checkpoint that preset was measured on.",
 };
-const CLF_NAME = { openrouter: "OpenRouter (Jev)", typesafe: "TypeSafe (Jev)", custom: "Custom" };
+const CLF_NAME = { openrouter: "OpenRouter (Jev)", orcarouter: "OrcaRouter (Jev)", typesafe: "TypeSafe (Jev)", custom: "Custom" };
 // How each model is called: [field, label, what it does, input limits]. Kept per provider, like its key and model.
 const LLM_PARAMS = [
   ["temperature", "Temperature", "How freely the model writes: 0 gives the same words every time. The wiki uses 0.1: filing wants consistency.", 'min="0" max="2"'],
   ["seed", "Seed", "A number sent with every request: providers that support it answer the same prompt the same way. Empty: none.", ""],
   ["pin_provider", "Providers (OpenRouter)", "Comma-separated, such as DeepInfra, Novita: only these answer, in this order, and a call fails when none is up. Empty: OpenRouter chooses.", "", "text"],
   ["timeout", "Timeout (seconds)", "How long to wait for one reply before it fails. Raise it for a slow local model.", 'min="1"'],
-  ["read_chars", "Characters per call", "Most characters one request to the model may hold, text and rules together. A longer document is read in parts. Empty: automatic, by provider (100000 on OpenRouter, OpenAI and Gemini; 16000 on Ollama, lowered when the model's num_ctx is smaller, about 11200 for 4096 tokens; 16000 on custom servers).", 'min="8000"'],
+  ["read_chars", "Characters per call", "Most characters one request to the model may hold, text and rules together. A longer document is read in parts. Empty: automatic, by provider (100000 on OpenRouter, OrcaRouter, OpenAI and Gemini; 16000 on Ollama, lowered when the model's num_ctx is smaller, about 11200 for 4096 tokens; 16000 on custom servers).", 'min="8000"'],
 ];
 const CLF_PARAMS = [
   ["classifier_timeout", "Timeout (seconds)", "How long to wait for one decision; a slower one is dropped and the LLM decides.", 'min="0.5"'],
@@ -98,7 +100,7 @@ export async function showSettings(onSaved, said = "", want = {}) {
         <datalist id="models-list"></datalist><div class="suggest" id="suggest"></div><div class="hint" id="models-hint"></div>${lockNote("model")}</div>
       <div class="field"><label class="check"><input type="checkbox" id="reasoning"${v.reasoning ? " checked" : ""} ${locked("reasoning") ? "disabled" : ""}>
         Let the model think before it answers</label>
-        <div class="hint">Off by default: thinking makes every note several times slower and costlier, and rarely files it better. Kept to a minimum on OpenRouter; other providers follow their model's default.</div>${lockNote("reasoning")}</div>
+        <div class="hint">Off by default: thinking makes every note several times slower and costlier, and rarely files it better. Kept to a minimum on OpenRouter and OrcaRouter; other providers follow their model's default.</div>${lockNote("reasoning")}</div>
       <div class="field"><label>Model parameters</label>${params(LLM_PARAMS)}</div>
       <details class="advanced" id="advanced"><summary>Advanced: CROW mode, the classifier and its parameters, wiki folder, parallel filing</summary>
         <div class="field"><label for="mode">Who decides where notes go</label>
@@ -155,6 +157,7 @@ export async function showSettings(onSaved, said = "", want = {}) {
     llm: ["model", "base_url", "api_key", ...paramIds.llm],
     classifier: ["classifier_model", "classifier_base_url", "classifier_api_key", ...paramIds.classifier, ...crowIds],
   };
+  const router = (p) => p !== "custom" && p in s.providers && p in s.classifier_providers; // one key of its serves both models
   const local = (cp) => cp === "custom"; // a server of your own: its address shown, a key only if it wants one
   const paramName = (kind, id) => kind === "llm" ? id : id.slice("classifier_".length); // the name in s.params and s.memory
   const defaults = { llm: (p) => s.providers[p].models[0] || "", classifier: (p) => s.classifier_providers[p].models[0] || "" };
@@ -180,17 +183,26 @@ export async function showSettings(onSaved, said = "", want = {}) {
     $("#suggest").innerHTML = locked("model") ? "" : preset.models.map((m) => `<button type="button" data-model="${esc(m)}">${esc(m)}</button>`).join("");
     syncClassifier();
   };
+  let before = ""; // where the classifier was when it followed a router
+  const follow = () => { // the router just chosen runs the classifier too: it goes there, unless it has a key where it is
+    const p = provider.value, cp = clf(), to = router(p) ? p : before; // a provider that does not run it: back where it was
+    if (locked("classifier_provider") || !to || to === cp || !router(cp)) return;
+    if (memo("classifier", cp).api_key || $("#classifier_api_key").value.trim()) return;
+    before = router(p) ? before || cp : "";
+    $("#classifier_provider").value = to;
+    keep("classifier"); load("classifier", to);
+  };
   const syncClassifier = () => { // the classifier has its own provider, shown only in CROW mode
     const cp = clf(), preset = s.classifier_providers[cp], crow = $("#mode").value === "crow", saved = memo("classifier", cp).api_key;
-    const shared = cp === "openrouter" && provider.value === "openrouter"; // one OpenRouter key serves both
+    const shared = cp === provider.value && router(cp);
     $("#crow-fields").style.display = crow ? "" : "none";
     $("#clf-help").textContent = CLF_HELP[cp] || "";
     $("#f-classifier_base_url").style.display = local(cp) ? "" : "none";
     $("#f-classifier_api_key").style.display = preset.needs_key || local(cp) ? "" : "none";
     $("#classifier_api_key").placeholder = saved ? `saved: ${saved} · leave empty to keep`
-      : shared ? "empty: the OpenRouter key above serves it too" : local(cp) ? "its key, if it wants one" : `your ${CLF_NAME[cp] || cp} key`;
+      : shared ? `empty: the ${NAME[cp] || cp} key above serves it too` : local(cp) ? "its key, if it wants one" : `your ${CLF_NAME[cp] || cp} key`;
     $("#crow-hint").innerHTML = `Filled from the ${esc(PRESET_NAME[preset.crow_preset] || preset.crow_preset)} preset when you choose the classifier `
-      + `(Laya's for Custom, Jev's for OpenRouter and TypeSafe); change them when you need to. <a href="#" id="crow-reset">Reset to the preset</a>`;
+      + `(Laya's for Custom, Jev's for the others); change them when you need to. <a href="#" id="crow-reset">Reset to the preset</a>`;
     if (crow && preset.needs_key && !saved && !shared) $("#advanced").open = true; // CROW cannot start without it
   };
   const fields = ["provider", "base_url", "api_key", "model", "mode", "reasoning",
@@ -240,7 +252,7 @@ export async function showSettings(onSaved, said = "", want = {}) {
     } catch { if (ticket === asked && $("#models-hint")) $("#models-hint").textContent = ""; }
   };
 
-  $("#provider").onchange = () => { keep("llm"); load("llm", provider.value); sync(); refreshModels(); unsaved(); };
+  $("#provider").onchange = () => { keep("llm"); load("llm", provider.value); follow(); sync(); refreshModels(); unsaved(); };
   $("#classifier_provider").onchange = () => { keep("classifier"); load("classifier", clf()); syncClassifier(); unsaved(); };
   $("#suggest").onclick = (e) => { const m = e.target.dataset?.model; if (m) { $("#model").value = m; unsaved(); } };
   $("#mode").onchange = () => { syncClassifier(); unsaved(); };
@@ -256,7 +268,7 @@ export async function showSettings(onSaved, said = "", want = {}) {
   $("#api_key").onchange = $("#base_url").onchange = refreshModels;
   if (want.provider && want.provider !== provider.value && s.providers[want.provider] && !locked("provider") && !pending) {
     $(`#provider input[value="${want.provider}"]`).checked = true;
-    keep("llm"); load("llm", want.provider); unsaved();
+    keep("llm"); load("llm", want.provider); follow(); unsaved();
   }
   sync();
   refreshModels();

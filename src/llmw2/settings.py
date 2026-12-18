@@ -13,7 +13,7 @@ Under "remembered" it keeps, per model and provider, the key, model and address 
 providers not in use: switching to another provider and back loses nothing, and a key only
 ever goes to the provider (and address) it was saved for, also when the environment names
 another provider or address than the file (OKF_LLM_PROVIDER, OKF_LLM_BASE_URL and the classifier's).
-An OpenRouter key saved for either model serves both, at OpenRouter's own address.
+A key of a router (OpenRouter, OrcaRouter) saved for either model serves both, at the router's own address.
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from llmw2.config import (
     CROW_PRESETS,
     EMBEDDER_URLS,
     PROVIDERS,
+    ROUTERS,
     ClassifierConfig,
     CrowConfig,
     LLMConfig,
@@ -151,11 +152,10 @@ class Settings:
         if isinstance(clf, dict) and "crow" in clf:  # the thresholds saved with the classifier are WikiConfig's `crow`
             base = {**base, "classifier": {k: v for k, v in clf.items() if k != "crow"}, "crow": clf["crow"]}
         cfg = WikiConfig.from_env(self.env, base=base, **self.flags)
-        if key := openrouter_key(self.at_providers(file)):  # at OpenRouter's own address only: a gateway named "openrouter" never gets it
-            home = PROVIDERS["openrouter"].base_url
-            for model in (cfg.llm, cfg.classifier):
-                if model.provider == "openrouter" and model.base_url == home and not model.api_key:
-                    model.api_key = clean_key(key)
+        placed = self.at_providers(file)
+        for model in (cfg.llm, cfg.classifier):  # at the router's own address only: a gateway named "openrouter" never gets its key
+            if model.provider in ROUTERS and model.base_url == PROVIDERS[model.provider].base_url and not model.api_key:
+                model.api_key = clean_key(router_key(placed, model.provider))
         return cfg
 
     def in_use(self, saved: Mapping[str, Any]) -> dict[str, Any]:
@@ -281,7 +281,7 @@ class Settings:
 
     def memory(self, saved: Mapping[str, Any], cfg: WikiConfig) -> dict[str, dict[str, dict[str, Any]]]:
         """Per model and provider, what choosing that provider brings back: model, address and key (masked)."""
-        shared, remembered = openrouter_key(self.at_providers(self.saved())), saved.get(REMEMBERED) or {}
+        placed, remembered = self.at_providers(self.saved()), saved.get(REMEMBERED) or {}
         out: dict[str, dict[str, dict[str, Any]]] = {}
         for section, providers in (("llm", PROVIDERS), ("classifier", CLASSIFIER_PROVIDERS)):
             kept = remembered.get(section) or {}
@@ -289,7 +289,7 @@ class Settings:
             for name, preset in providers.items():
                 node = kept.get(name) or {}
                 key = (self.env.get(preset.key_env) if preset.key_env else "") or node.get("api_key")
-                key = key or (shared if name == "openrouter" and not node.get("base_url") else "")
+                key = key or (router_key(placed, name) if name in ROUTERS and not node.get("base_url") else "")
                 out[section][name] = {"model": node.get("model", ""), "base_url": node.get("base_url", ""), "api_key": mask(str(key or ""))}
                 out[section][name].update({k: node.get(k, default) for k, default in PARAMS[section].items()})
                 if section == "classifier":  # its preset, with what was changed for it
@@ -443,13 +443,13 @@ def is_default(field: str, value: str, classifier_provider: str) -> bool:
         return value == default  # a choice such as fallback_menu
 
 
-def openrouter_key(saved: Mapping[str, Any]) -> str:
-    """An OpenRouter key saved for either model, in use or remembered, at OpenRouter's own address."""
+def router_key(saved: Mapping[str, Any], router: str) -> str:
+    """The key of `router` (one of ROUTERS) saved for either model, in use or remembered, at the router's own address."""
     remembered = saved.get(REMEMBERED) or {}
     for section in ("llm", "classifier"):
         active = saved.get(section) or {}
-        nodes = [active] if (active.get("provider") or "openrouter") == "openrouter" else []
-        nodes.append((remembered.get(section) or {}).get("openrouter") or {})
+        nodes = [active] if (active.get("provider") or "openrouter") == router else []
+        nodes.append((remembered.get(section) or {}).get(router) or {})
         for node in nodes:
             if node.get("api_key") and not node.get("base_url"):
                 return str(node["api_key"])

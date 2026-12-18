@@ -9,8 +9,8 @@ classifier decision has a threshold, and when the classifier is not confident
 enough, or fails, that step goes back to the LLM. Both modes run the same
 pipeline and write the same kind of wiki, because `CROW` replaces only the decision
 steps of `CLASSIC` (see [customizable steps](../library/steps.md)). It is the default; `OKF_MODE=classic` or `--mode classic` lets the LLM take the
-decisions instead. The classifier needs an OpenRouter key: with OpenRouter as provider its key
-serves both, otherwise `llmwiki2 setup` and the settings page ask for one (or switch to classic).
+decisions instead. The classifier runs on OpenRouter unless you choose another: with OpenRouter as provider
+of both one key serves both, and so with OrcaRouter; otherwise `llmwiki2 setup` and the settings page ask for one (or switch to classic).
 
 ## Who decides what
 
@@ -139,7 +139,7 @@ and `merge_roots(source, target)` rename a top-level folder and fold one into an
 the memory tools `create_area`, `propose_area`, `proposals` and `confirm_area(id, yes)`. See the
 [library guide](../library/index.md).
 
-Each classifier starts from a preset: Jev's on OpenRouter and TypeSafe, Laya's on a
+Each classifier starts from a preset: Jev's on OpenRouter, OrcaRouter and TypeSafe, Laya's on a
 `custom` server. The settings page
 shows them under **Advanced → Decision thresholds**, fills in the preset when you choose the
 classifier, and keeps what you change for that classifier; a variable above wins over both.

@@ -517,14 +517,18 @@ def _xlsx(z: _Package) -> list[tuple[str, Rows]]:
         sparse = []
         for r in _xml(z, part).iter(S + "row"):
             values: dict[int, str] = {}
+            left = budget.left  # as `budget.take`, without a call for each of the many cells
             nxt = 0
             for c in r.iter(S + "c"):
                 col = _column(c.get("r")) if c.get("r") else nxt
                 nxt = col + 1
                 if (text := _cell(c, shared, dates, epoch).strip()) and 0 <= col < 16384:
-                    if not budget.take(len(text) + 1):
+                    left -= len(text) + 1
+                    if left < 0:
+                        left, budget.cut = 0, True
                         break
                     values[col] = text
+            budget.left = left
             if values:
                 sparse.append(values)
             if budget.cut:

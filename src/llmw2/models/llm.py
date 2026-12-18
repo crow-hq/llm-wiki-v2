@@ -111,12 +111,14 @@ class LLM(HttpModel):
 
     def __init__(self, cfg: LLMConfig, usage: UsageTracker, *, client: httpx.Client | None = None) -> None:
         super().__init__(
-            cfg.base_url, cfg.model, usage, api_key=cfg.api_key, needs_key=not cfg.ready, timeout=cfg.timeout, client=client
+            cfg.base_url, cfg.model, usage, api_key=cfg.api_key, needs_key=not cfg.ready, timeout=cfg.timeout, client=client,
+            headers=PROVIDERS[cfg.provider].headers,
         )
         self.temperature = cfg.temperature
         self.seed = cfg.seed
         self.pin = cfg.pin_provider if cfg.provider == "openrouter" else []
         self._openrouter = cfg.provider == "openrouter"
+        self._routed = cfg.provider == "orcarouter"  # its "orcarouter/…" names pick a model for each request, which the reply names
         self._require = True  # a pinned provider is asked to take every parameter, until OpenRouter finds no endpoint that does
         self._json_mode = True  # retries ask for response_format json_object, until the provider refuses it
         # Ollama holds a retry to the reply's schema (constrained decoding)
@@ -200,6 +202,7 @@ class LLM(HttpModel):
             seed=seed,
             finish_reason=finish,
             from_reasoning=said is not None,
+            answered_by=data["model"] if self._routed and isinstance(data.get("model"), str) else None,
         )
         if finish == "length":
             out = usage.get("completion_tokens")
@@ -425,6 +428,12 @@ def context_warning(cfg: WikiConfig, client: httpx.Client | None = None) -> str 
     )
 
 
+def _chats(kinds: list[str] | None) -> bool:
+    """Whether a model OrcaRouter lists answers `/chat/completions`: it lists embeddings, images, video and Jev too, and says what
+    each one takes. One of which it does not say is kept."""
+    return kinds is None or "openai" in kinds
+
+
 def live_models(llm: LLMConfig, client: httpx.Client | None = None) -> list[str]:
     """The text models the provider offers right now (GET {base_url}/models); [] when it does not say."""
     headers = {"Authorization": f"Bearer {llm.api_key}"} if llm.api_key else {}
@@ -436,7 +445,9 @@ def live_models(llm: LLMConfig, client: httpx.Client | None = None) -> list[str]
         return [
             str(m["id"]).removeprefix("models/")  # Gemini names them models/<id>
             for m in data
-            if m.get("id") and "text" in ((m.get("architecture") or {}).get("output_modalities") or ["text"])
+            if m.get("id")
+            and "text" in ((m.get("architecture") or {}).get("output_modalities") or ["text"])
+            and (llm.provider != "orcarouter" or _chats(m.get("supported_endpoint_types")))
         ]
     except (httpx.HTTPError, KeyError, TypeError, ValueError, AttributeError):
         return []

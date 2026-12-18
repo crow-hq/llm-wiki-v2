@@ -24,7 +24,7 @@ from typing import Any
 
 import httpx
 
-from llmw2.config import NAMES, ClassifierConfig, WikiConfig
+from llmw2.config import CLASSIFIER_PROVIDERS, NAMES, ClassifierConfig, WikiConfig
 from llmw2.errors import ConfigError, ModelError
 from llmw2.models.cache import AnswerCache, cache_key
 from llmw2.models.client import HttpModel, reported_cost
@@ -56,7 +56,10 @@ class Classifier(HttpModel):
     def __init__(
         self, cfg: ClassifierConfig, usage: UsageTracker, *, client: httpx.Client | None = None, cache: AnswerCache | None = None
     ) -> None:
-        super().__init__(cfg.base_url, cfg.model, usage, api_key=cfg.api_key, needs_key=not cfg.ready, timeout=cfg.timeout, client=client)
+        super().__init__(
+            cfg.base_url, cfg.model, usage, api_key=cfg.api_key, needs_key=not cfg.ready, timeout=cfg.timeout, client=client,
+            headers=CLASSIFIER_PROVIDERS[cfg.provider].headers,
+        )
         self.request_chars = cfg.request_chars
         self.attempts = cfg.attempts
         self.provider = NAMES.get(cfg.provider, cfg.provider)
