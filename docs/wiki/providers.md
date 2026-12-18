@@ -58,11 +58,11 @@ when `OKF_LLM_BASE_URL`, `OKF_CLASSIFIER_BASE_URL` or `OKF_EMBEDDER_BASE_URL`
 names another address: give that server's key in the environment as well
 (`OKF_LLM_API_KEY` and the others), or type it on the page or in `setup` while the
 variable is set, and it is kept with that address, in place of the key and address
-the file had for that provider. An OpenRouter key saved for
-either model serves both, at OpenRouter's own address.
+the file had for that provider. An OpenRouter or OrcaRouter key saved for
+either model serves both, at that router's own address.
 
 Settings that leave a needed key out are refused, saying which key and where it
-goes: the LLM's when its provider takes one (OpenRouter, OpenAI, Gemini), and in
+goes: the LLM's when its provider takes one (OpenRouter, OrcaRouter, OpenAI, Gemini), and in
 CROW mode the classifier's unless it runs on a local server. The same message
 stops an ingest or a question when a key is still missing (an older settings
 file), or when the classifier's provider refuses its key: the wiki never falls
@@ -81,12 +81,13 @@ fall back to the LLM, one decision at a time.
 | `OKF_LLM_SEED` | — | sent with every request when set |
 | `OKF_LLM_PIN_PROVIDER` | — | OpenRouter only, comma-separated: only these providers answer, in order, with no fallback |
 | `OKF_LLM_TIMEOUT` | `120` | seconds per request |
-| `OKF_LLM_READ_CHARS` | by provider | characters one request may hold, text and rules together (at least 8000): 100000 on OpenRouter, OpenAI and Gemini, 16000 on custom. On Ollama, when it is not set, the wiki reads the model's `num_ctx` once as it opens (`/api/show`) and lowers the 16000 default when a call at 16000 would not fit at about 3.5 characters a token (about 11200 for 4096 tokens; from 8192 on, or when unknown, it stays 16000). Longer sources are read in parts. Set by hand with Ollama, the model's `num_ctx` must hold it: testing the model in the settings page warns when it is smaller |
+| `OKF_LLM_READ_CHARS` | by provider | characters one request may hold, text and rules together (at least 8000): 100000 on OpenRouter, OrcaRouter, OpenAI and Gemini, 16000 on custom. On Ollama, when it is not set, the wiki reads the model's `num_ctx` once as it opens (`/api/show`) and lowers the 16000 default when a call at 16000 would not fit at about 3.5 characters a token (about 11200 for 4096 tokens; from 8192 on, or when unknown, it stays 16000). Longer sources are read in parts. Set by hand with Ollama, the model's `num_ctx` must hold it: testing the model in the settings page warns when it is smaller |
 | `OKF_LLM_EXTRA_BODY` | — | JSON merged into every request, e.g. OpenRouter provider pinning |
 
 | Provider | Base URL | Key variable | Default model |
 |---|---|---|---|
 | `openrouter` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `deepseek/deepseek-v4.1-flash` |
+| `orcarouter` | `https://api.orcarouter.ai/v1` | `ORCAROUTER_API_KEY` | `deepseek/deepseek-v4.1-flash` |
 | `openai` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `gpt-6-luna` |
 | `gemini` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` | `gemini-3.8-flash` |
 | `ollama` | `http://localhost:11434/v1` | none | `gemma4` |
@@ -101,7 +102,35 @@ the models the provider offers right now (`GET {base_url}/models`).
 The client sends `POST {base_url}/chat/completions` (up to 3 attempts on 408,
 429, 500, 502-504, 529) and asks once more if a JSON reply does not validate.
 Costs are recorded when the provider reports them in the `usage` block, as
-OpenRouter does.
+OpenRouter does, and OrcaRouter when asked: the wiki sends it the header
+`X-OrcaRouter-Include-Cost`. `--max-cost` counts only the costs reported.
+
+### OrcaRouter
+
+One [OrcaRouter](https://www.orcarouter.ai) key serves both models:
+
+```bash
+export OKF_LLM_PROVIDER=orcarouter OKF_CLASSIFIER_PROVIDER=orcarouter ORCAROUTER_API_KEY=sk-orca-...
+```
+
+Set both providers: with the first alone the classifier stays on OpenRouter and
+needs a key there, and CROW mode says so and does not start without it.
+`llmwiki2 setup` and the settings page put the classifier on OrcaRouter too,
+when it has no key where it is.
+
+The default model is the same as on OpenRouter. `orcarouter/auto` picks a model
+for each request, which has its price: the notes of one wiki may be written by
+different models, in different styles; the cost of a request is known only after
+it; the same document may not be filed twice in the same way. In `by_model` it
+is one line, `llm:orcarouter/auto`, and the usage log says in `answered_by`
+which model answered.
+
+Thinking is turned off with `reasoning_effort: none`, and asked at the least of
+a model that refuses that. A model may ignore it without saying so
+(`google/gemini-3.8-flash` does there): its thinking is then paid on every
+call, so look at the output tokens of a model that is not among the suggestions.
+With `orcarouter/auto`, once a model has refused it, every later request asks for
+the least instead, whichever model answers, until the wiki is opened again.
 
 **Output cap.** Every call the steps make through `ctx.ask_json` and `ctx.ask_text` carries
 a limit on the reply (`max_tokens`; `max_completion_tokens` on OpenAI): 3 times the length
@@ -128,22 +157,23 @@ statement holds).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OKF_CLASSIFIER_PROVIDER` | `openrouter` | `openrouter`, `typesafe` or `custom`, whatever the LLM's provider is |
+| `OKF_CLASSIFIER_PROVIDER` | `openrouter` | `openrouter`, `orcarouter`, `typesafe` or `custom`, whatever the LLM's provider is |
 | `OKF_CLASSIFIER_BASE_URL` | the provider's | System One endpoint (required for `custom`) |
 | `OKF_CLASSIFIER_MODEL` | `typesafe/jev-1.13` | Pinned, because thresholds are calibrated per model version |
-| `OKF_CLASSIFIER_API_KEY` | the provider's variable | Used when set. Otherwise `OPENROUTER_API_KEY` on `openrouter`, `TYPESAFE_API_KEY` on `typesafe`. |
+| `OKF_CLASSIFIER_API_KEY` | the provider's variable | Used when set. Otherwise `OPENROUTER_API_KEY` on `openrouter`, `ORCAROUTER_API_KEY` on `orcarouter`, `TYPESAFE_API_KEY` on `typesafe`. |
 | `OKF_CLASSIFIER_TIMEOUT` | `8` | seconds per request; a slower decision is dropped and the LLM takes it |
 | `OKF_CLASSIFIER_ATTEMPTS` | `1` | tries per decision before the LLM takes it |
 | `OKF_CLASSIFIER_STATE_CHARS` | `6000` | Size of the compact state each decision reads |
 | `OKF_CLASSIFIER_REQUEST_CHARS` | `90000` | Size limit for state plus questions per request. Noul questions are split into batches to fit. |
 
-With OpenRouter as the provider of both, one key serves both models. The
+With OpenRouter or OrcaRouter as the provider of both, one key serves both models. The
 settings page sets the classifier's provider, address, model and key under
 **Advanced**, and remembers them per provider as it does the LLM's.
 
 | `OKF_CLASSIFIER_PROVIDER` | Endpoint | Key |
 |---|---|---|
 | `openrouter` (default) | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` or `OKF_CLASSIFIER_API_KEY` |
+| `orcarouter` | `https://api.orcarouter.ai/v1` | `ORCAROUTER_API_KEY` or `OKF_CLASSIFIER_API_KEY` |
 | `typesafe` | `https://api.typesafe.ai/v1` | `TYPESAFE_API_KEY` or `OKF_CLASSIFIER_API_KEY` |
 | `custom` (any System One server, such as Laya on this computer: `LAYA_PORT=8001 laya-serve`, the wiki takes 8000) | `OKF_CLASSIFIER_BASE_URL`, the URL under which it serves `/systemone` (Laya: `http://127.0.0.1:8001/v1`) | `OKF_CLASSIFIER_API_KEY`, if it needs one (Laya: only with `LAYA_API_KEY`) |
 
@@ -297,7 +327,7 @@ for the classifier.
 | `result.usage` on `IngestResult` and `Answer` (the `"usage"` field of `POST /ingest` and `POST /ask`) | that one ingest or question |
 | `wiki.usage`, `GET /usage` | all calls since the process started |
 | CLI, on stderr after `ingest` and `ask` | one line, e.g. `llm 4 calls 9,812 in / 1,204 out \| classifier 3 calls 2,950 in / 0 out` |
-| `OKF_USAGE_LOG=<file>` | one JSON line per call: `ts`, `kind`, `model`, `op`, `input_tokens`, `output_tokens`, `seconds`, `cost_usd`, `cached_tokens`, `provider`, `temperature`, `seed`, `finish_reason` (`stop`, `length`, ...; the LLM only) |
+| `OKF_USAGE_LOG=<file>` | one JSON line per call: `ts`, `kind`, `model`, `op`, `input_tokens`, `output_tokens`, `seconds`, `cost_usd`, `cached_tokens`, `provider`, `temperature`, `seed`, `finish_reason` (`stop`, `length`, ...; the LLM only), and `answered_by` when OrcaRouter answers with another model |
 
 - `op` is the prompt name for LLM calls (e.g. `librarian/route`), and the step
   for classifier calls (`route`, `match`, `consolidate`, `relate`,

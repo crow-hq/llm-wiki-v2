@@ -411,6 +411,22 @@ def test_a_spreadsheet_within_max_chars_is_read_whole_and_a_cut_one_stays_small_
     assert len(source) < 2000 and "text cut at 1,000 characters" in source
 
 
+def test_a_wide_row_stops_being_read_where_the_budget_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    # ARRANGE: one row of a thousand cells, all the same long shared string: whole in memory it is a thousand copies
+    monkeypatch.setattr(formats, "MAX_CHARS", 1000)
+    read, cell = [], formats._cell
+    monkeypatch.setattr(formats, "_cell", lambda *a: read.append(1) or cell(*a))
+    cells = "".join(f'<c r="{_col(i)}1" t="s"><v>0</v></c>' for i in range(1000))
+    sheet = _same_string_cells(1).replace('<c r="A1" t="s"><v>0</v></c>', cells)
+
+    # ACT
+    [(_, rows)] = formats.sheets(_with_parts(xlsx({"S": [["x" * 400]]}), xl__worksheets__sheet1_xml=sheet))
+
+    # ASSERT: the two cells that fit are kept, and nothing is read past the one that does not
+    assert rows[0] == ["x" * 400] * 2 and rows[1][0].endswith("text cut at 1,000 characters]")
+    assert len(read) == 3
+
+
 def test_sheets_after_the_one_that_filled_the_budget_are_left_out(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(formats, "MAX_CHARS", 500)
 

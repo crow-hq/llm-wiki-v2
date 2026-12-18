@@ -44,8 +44,8 @@ def test_settings_show_masked_values_and_readiness(local: TestClient) -> None:
 
     assert (body["ready"], body["editable"], body["managed"]) == (False, True, [])
     assert body["values"]["provider"] == "openrouter" and body["values"]["api_key"] == ""
-    assert set(body["providers"]) == {"openrouter", "openai", "gemini", "ollama", "custom"}
-    assert set(body["classifier_providers"]) == {"openrouter", "typesafe", "custom"}
+    assert set(body["providers"]) == {"openrouter", "orcarouter", "openai", "gemini", "ollama", "custom"}
+    assert set(body["classifier_providers"]) == {"openrouter", "orcarouter", "typesafe", "custom"}
     assert body["classifier_providers"]["custom"]["crow_preset"] == "laya" and body["crow_presets"]["laya"]["tau_path"] == 0.65
     assert (body["values"]["temperature"], body["values"]["timeout"], body["values"]["classifier_attempts"]) == (0.1, 120.0, 1)
     assert body["values"]["crow_tau_path"] == 0.5  # the default classifier is Jev on OpenRouter

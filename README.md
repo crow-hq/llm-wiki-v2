@@ -126,7 +126,7 @@ alone.
 
 **Why not a plain LLM wiki?** Walking a folder index with an LLM works well at moderate scale (roughly a hundred sources), where the whole index fits comfortably in context. As a wiki grows, CROW lets a small classifier choose among all the folders in one decision, keeping the tree navigable for both people and models.
 
-**Which models?** Any provider: OpenRouter, OpenAI, Gemini, Ollama or any OpenAI-compatible server. The default classifier is
+**Which models?** Any provider: OpenRouter, OrcaRouter, OpenAI, Gemini, Ollama or any OpenAI-compatible server. The default classifier is
 Jev by TypeSafe AI (the authors have no ties to it; any classifier that returns those probabilities works). Everything can run
 on your computer, with no key and nothing leaving it ([how](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/providers.md#everything-on-your-computer-with-small-models)),
 or out of the box with [Crow](https://crowllmwiki.com/), the desktop app.
@@ -172,7 +172,7 @@ the old note reads the new one too, so it can give the value in force and what i
 ```bash
 pip install llmwiki2
 llmwiki2                              # the page opens: pick a provider, paste its key, Save and start
-                                      # one OpenRouter key covers the writer and the classifier
+                                      # one OpenRouter or OrcaRouter key covers the writer and the classifier
 llmwiki2 sync ~/Shared/handbook       # or keep a whole folder in step with the wiki
 ```
 
@@ -413,10 +413,10 @@ library, comes from the environment; it wins over the settings file. A commented
 |---|---|---|
 | `OKF_BUNDLE` | `~/llm-wiki` for the CLI (`/data/wiki` in Docker) | wiki folder |
 | `OKF_MODE` | `crow` | `crow` (a typed classifier decides, needs its key or a local server) or `classic` (the LLM decides) |
-| `OKF_LLM_PROVIDER` | `openrouter` | `openrouter`, `openai`, `gemini`, `ollama` or `custom` |
-| `OKF_LLM_MODEL` | the provider's default | e.g. `deepseek/deepseek-v4.1-flash` on OpenRouter |
-| `OPENROUTER_API_KEY` · `OPENAI_API_KEY` · `GEMINI_API_KEY` | — | the provider's key (`OKF_LLM_API_KEY` wins); OpenRouter's also serves the classifier |
-| `OKF_CLASSIFIER_PROVIDER` | `openrouter` | where the CROW classifier runs, apart from the LLM: `openrouter`, `typesafe` (both Jev) or `custom` (any System One server, such as Laya on this computer; starts from the Laya thresholds preset) |
+| `OKF_LLM_PROVIDER` | `openrouter` | `openrouter`, `orcarouter`, `openai`, `gemini`, `ollama` or `custom` |
+| `OKF_LLM_MODEL` | the provider's default | e.g. `deepseek/deepseek-v4.1-flash` on OpenRouter and OrcaRouter |
+| `OPENROUTER_API_KEY` · `ORCAROUTER_API_KEY` · `OPENAI_API_KEY` · `GEMINI_API_KEY` | — | the provider's key (`OKF_LLM_API_KEY` wins); OpenRouter's and OrcaRouter's also serve the classifier when it runs there |
+| `OKF_CLASSIFIER_PROVIDER` | `openrouter` | where the CROW classifier runs, apart from the LLM: `openrouter`, `orcarouter`, `typesafe` (all Jev) or `custom` (any System One server, such as Laya on this computer; starts from the Laya thresholds preset) |
 
 The main variables (34): [docs/configuration.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/configuration.md); the thresholds: [docs/wiki/crow.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/crow.md#thresholds). Providers, the settings file and the classifier route: [docs/wiki/providers.md](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/providers.md).
 

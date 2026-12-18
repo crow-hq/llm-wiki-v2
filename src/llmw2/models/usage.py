@@ -40,7 +40,7 @@ class Usage:
     output_tokens: int = 0
     missing: int = 0  # calls whose response carried no usage block
     seconds: float = 0.0  # time spent waiting for the model
-    cost_usd: float = 0.0  # cost the provider reported (OpenRouter does); 0 when it reports none
+    cost_usd: float = 0.0  # cost the provider reported (OpenRouter and OrcaRouter do); 0 when it reports none
     cached_tokens: int = 0  # input tokens the provider served from its prompt cache (billed less)
     served: int = 0  # answers served from the classifier's answer cache: no call was made, so they are not in `calls`
     # replies with no content whose text came in the reasoning field and was taken as the reply (`LLM._from_reasoning`)
@@ -171,6 +171,7 @@ class UsageTracker:
         seed: int | None = None,
         finish_reason: str | None = None,  # why the reply ended ("stop", "length"), when the response says
         from_reasoning: bool = False,  # the reply had no content and its text, in the reasoning field, was taken (`LLM._from_reasoning`)
+        answered_by: str | None = None,  # the model that answered, when a router names it: `model` stays the one asked for
     ) -> None:
         if input_tokens is None and output_tokens is None:
             log.warning("%s call %r (%s) returned no usage", kind, op, model)
@@ -198,6 +199,8 @@ class UsageTracker:
                 }
                 if from_reasoning:  # the key only when it happened: the lines of every other call are as before
                     line["from_reasoning"] = True
+                if answered_by and answered_by not in (model, model.rpartition("/")[2]):
+                    line["answered_by"] = answered_by
                 with self._log_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(line) + "\n")
 

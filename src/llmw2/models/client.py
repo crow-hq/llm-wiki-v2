@@ -12,6 +12,7 @@ __copyright__ = (
 
 import random
 import time
+from collections.abc import Mapping
 from typing import Any, Self
 
 import httpx
@@ -21,9 +22,11 @@ from llmw2.models.usage import UsageTracker
 
 
 def reported_cost(usage: dict[str, Any]) -> float | None:
-    """USD cost in a usage block, when the provider reports it (OpenRouter does)."""
-    cost = usage.get("cost")
-    return float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+    """USD cost in a usage block, when the provider reports it: `cost` (OpenRouter) or `cost_usd` (OrcaRouter)."""
+    for cost in (usage.get("cost"), usage.get("cost_usd")):
+        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+            return float(cost)
+    return None
 
 
 class HttpModel:
@@ -45,13 +48,14 @@ class HttpModel:
         needs_key: bool = False,
         timeout: float = 60.0,
         client: httpx.Client | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.usage = usage
         self.api_key = api_key
         self.needs_key = needs_key
-        self.headers: dict[str, str] = {}
+        self.headers = dict(headers or {})
         self._owns_client = client is None  # a client passed in belongs to the caller, who closes it
         self.client = client or httpx.Client(timeout=timeout)
 

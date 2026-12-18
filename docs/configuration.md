@@ -10,14 +10,14 @@ library, comes from the environment; it wins over the settings file. A commented
 |---|---|---|
 | `OKF_BUNDLE` | `~/llm-wiki` for the CLI (`/data/wiki` in Docker) | wiki folder |
 | `OKF_MODE` | `crow` | `crow` (a typed classifier decides, needs its key or a local server) or `classic` (the LLM decides) |
-| `OKF_LLM_PROVIDER` | `openrouter` | `openrouter`, `openai`, `gemini`, `ollama` or `custom` |
-| `OKF_LLM_MODEL` | the provider's default | e.g. `deepseek/deepseek-v4.1-flash` on OpenRouter |
+| `OKF_LLM_PROVIDER` | `openrouter` | `openrouter`, `orcarouter`, `openai`, `gemini`, `ollama` or `custom` |
+| `OKF_LLM_MODEL` | the provider's default | e.g. `deepseek/deepseek-v4.1-flash` on OpenRouter and OrcaRouter |
 | `OKF_LLM_BASE_URL` | the provider's | any OpenAI-compatible API (required for `custom`) |
-| `OPENROUTER_API_KEY` · `OPENAI_API_KEY` · `GEMINI_API_KEY` | — | the provider's key (`OKF_LLM_API_KEY` wins); OpenRouter's also serves the classifier |
-| `OKF_CLASSIFIER_PROVIDER` | `openrouter` | where the CROW classifier runs, apart from the LLM: `openrouter`, `typesafe` (both Jev) or `custom` (any System One server, such as Laya on this computer; starts from the Laya thresholds preset) |
+| `OPENROUTER_API_KEY` · `ORCAROUTER_API_KEY` · `OPENAI_API_KEY` · `GEMINI_API_KEY` | — | the provider's key (`OKF_LLM_API_KEY` wins); OpenRouter's and OrcaRouter's also serve the classifier when it runs there |
+| `OKF_CLASSIFIER_PROVIDER` | `openrouter` | where the CROW classifier runs, apart from the LLM: `openrouter`, `orcarouter`, `typesafe` (all Jev) or `custom` (any System One server, such as Laya on this computer; starts from the Laya thresholds preset) |
 | `TYPESAFE_API_KEY` | — | the classifier's key on `typesafe` (`OKF_CLASSIFIER_API_KEY` wins) |
 | `OKF_CLASSIFIER_MODEL` | `typesafe/jev-1.13` | CROW classifier, pinned |
-| `OKF_LLM_REASONING` | `false` | `true` lets the model think before it answers: several times slower and costlier; off is sent to OpenRouter (the least effort for models that must think), other providers keep their model's default |
+| `OKF_LLM_REASONING` | `false` | `true` lets the model think before it answers: several times slower and costlier; off is sent to OpenRouter and OrcaRouter (the least effort for models that must think), other providers keep their model's default |
 | `OKF_CLASSIFIER_TIMEOUT` | `8` | seconds per classifier call; a slow or failed call goes to the LLM (the paper ran 60) |
 | `OKF_CLASSIFIER_ATTEMPTS` | `1` | tries per classifier call before the LLM decides (the paper ran 3) |
 | `OKF_CLASSIFIER_BASE_URL` | the classifier provider's | System One endpoint (required for `custom`) |
@@ -30,7 +30,7 @@ library, comes from the environment; it wins over the settings file. A commented
 | `OKF_MCP_MODELS` | `wiki` | whose models do the memory's work: `wiki` (the ones above), `client` (the MCP client's, on its own plan) or `hybrid` (the client writes, this wiki's classifier decides) |
 | `OKF_CONCURRENCY` | `8` | documents read and summarized at once by `sync`, the web page, `Wiki.ingest_many` and the filer of `remember` (1 to 16); filing stays one at a time |
 | `OKF_LLM_SEED` | — | a seed sent with every LLM request; providers that support it answer the same prompt the same way |
-| `OKF_LLM_READ_CHARS` | by provider: `100000` on OpenRouter, OpenAI and Gemini; `16000` on Ollama (lowered when the model's `num_ctx` is smaller, about `11200` for 4096 tokens) and custom | characters one request to the LLM may hold, text and rules together (at least 8000). A source that does not fit is summarized in parts, and an incoming note that does not fit what is left of a merge call after the existing note is added to it as a section, with no model call |
+| `OKF_LLM_READ_CHARS` | by provider: `100000` on OpenRouter, OrcaRouter, OpenAI and Gemini; `16000` on Ollama (lowered when the model's `num_ctx` is smaller, about `11200` for 4096 tokens) and custom | characters one request to the LLM may hold, text and rules together (at least 8000). A source that does not fit is summarized in parts, and an incoming note that does not fit what is left of a merge call after the existing note is added to it as a section, with no model call |
 | `OKF_NOTE_LENGTH` | `proportional` | how long a note grows: `proportional` about a quarter of its source (at least `OKF_NOTE_CHARS`, at most 45000), `fixed` about `OKF_NOTE_CHARS` |
 | `OKF_NOTE_CHARS` | `10000`, and at most half of what one request holds | the note length for `fixed`, the least for `proportional` (at least 1000): asked of the model, not enforced; a body over 1.2 times that is logged |
 | `OKF_RELATE_RARE_VALUES` | `true` | CROW: `relate` also weighs notes anywhere that share rare values with the new one; `false` disables rare-value linking (accepts `1/0`, `true/false`, `yes/no`, `on/off`) |
