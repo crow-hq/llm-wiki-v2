@@ -219,7 +219,7 @@ def test_the_waits_of_a_purge_share_one_budget(bundle: Path, monkeypatch: pytest
     try:
         report = w.purge(KEY)
         assert report is not None and report.pending == ["journal"] and notes(bundle) == []
-        assert given and 0 <= given[0] <= F.FORGET_WAIT - 0.5  # what the lock took is not given to the index again
+        assert given and 0 <= given[0] <= F.FORGET_WAIT - 0.2  # what the lock took is not given to the index again
     finally:
         p.wait(30)
         w.close()

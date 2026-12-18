@@ -430,12 +430,13 @@ MARKER = "zorblax"
 
 
 def holding(wiki: Wiki, word: str) -> list[str]:
-    """The files under the bundle (the model's cache and the hidden folders included) with `word`, in any case, in a byte of them."""
+    """The files under the bundle (the model's cache and the hidden folders included) with `word`, in any case, in a byte of them. The
+    lock files are left out: they hold no text, and on Windows one cannot be read while a thread of the wiki holds it."""
     found = word.encode()
     return [
         p.relative_to(wiki.cfg.bundle).as_posix()
         for p in sorted(wiki.cfg.bundle.rglob("*"))
-        if p.is_file() and found in p.read_bytes().lower()
+        if p.suffix != ".lock" and p.is_file() and found in p.read_bytes().lower()
     ]
 
 

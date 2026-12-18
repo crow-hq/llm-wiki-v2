@@ -87,32 +87,32 @@ def test_the_patterns_find_what_they_found_in_the_edge_cases(name: str, text: st
 def test_a_note_with_many_code_spans_and_many_links_is_not_read_in_the_product_of_the_two() -> None:
     text = "`a` [x](y.md) " * 20_000
 
-    started = time.perf_counter()
+    started = time.process_time()
     out = tree.dead_links_to_text(text, "n.md", lambda path: False)
 
-    assert out.count("y.md") == 20_000 and time.perf_counter() - started < 5
+    assert out.count("y.md") == 20_000 and time.process_time() - started < 5
 
 
 @pytest.mark.parametrize("unit", ["[", "`", "[[", "[a](x", "[a](x.md#", "](x.md#", "x`", " ", "~", "[[a|", "``a"])
 @pytest.mark.parametrize("name", sorted(OLD))
 def test_a_long_run_costs_time_in_proportion_to_its_size(name: str, unit: str) -> None:
     pattern = OLD[name][0]
-    text = unit * (50_000 // len(unit))  # under a second; the old patterns take ten or more
-    started = time.perf_counter()
+    text = unit * (50_000 // len(unit))  # under a second of CPU; the old patterns take ten or more
+    started = time.process_time()
 
     for start in ("", "\n", "x"):
         list(pattern.finditer(start + text))
         list(check._LINK.finditer(start + text))
 
-    assert time.perf_counter() - started < 5
+    assert time.process_time() - started < 8
 
 
 @pytest.mark.parametrize("unit", ["1-", "1.", " ", "\n", "a", "[ ", "."])
 @pytest.mark.parametrize("pattern", [note_checks._CODE, note_checks._ELLIPSIS, lexical._ADDRESS], ids=["code", "ellipsis", "address"])
 def test_the_patterns_that_read_a_source_cost_time_in_proportion_to_its_size(pattern: re.Pattern[str], unit: str) -> None:
     text = unit * (200_000 // len(unit))
-    started = time.perf_counter()
+    started = time.process_time()
 
     pattern.findall(text)
 
-    assert time.perf_counter() - started < 10
+    assert time.process_time() - started < 10

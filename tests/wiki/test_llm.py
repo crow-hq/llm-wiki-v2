@@ -307,8 +307,8 @@ def test_cached_tokens_are_read_from_the_usage_block() -> None:
 
 def test_extract_json_takes_time_in_proportion_to_a_long_run_of_spaces() -> None:
     reply = '{"body": "' + " " * 100_000 + 'end"}'
-    start = time.perf_counter()
+    start = time.process_time()
 
     assert extract_json(reply) == reply
     assert extract_json("```json\n" + reply + " \n \n```") == reply
-    assert time.perf_counter() - start < 5  # some milliseconds; it was about half a minute
+    assert time.process_time() - start < 5  # some milliseconds; it was about half a minute
