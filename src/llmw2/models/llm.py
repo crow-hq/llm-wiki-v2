@@ -30,7 +30,8 @@ log = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
-_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
+# the spaces before a closing fence are looked at once, from their start: a reply may hold a long run of them
+_FENCE = re.compile(r"^```(?:json)?\s*|(?<!\s)\s+```$|```$", re.MULTILINE)
 
 # The output cap of a call. Not in decision_hash: a reply under the cap is the same with or without it (a reply over it fails).
 CHARS_PER_TOKEN = 3.5  # Latin-script text; CJK, or JSON that escapes non-ASCII, takes more tokens per character

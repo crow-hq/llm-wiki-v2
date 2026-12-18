@@ -17,7 +17,7 @@ from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 from llmw2 import __version__
 from llmw2.errors import ConfigError
@@ -95,8 +95,19 @@ NAMES = {
 }
 
 
+def clean_key(key: str) -> str:
+    """An API key as it goes in a request header, without the spaces and line ends a paste leaves around it. ValueError for
+    one no header can carry, which the HTTP client would refuse with the key in its message."""
+    key = key.strip()
+    if not (key.isascii() and key.isprintable()):
+        raise ValueError("the API key holds a line break or a character no key has: copy it again")
+    return key
+
+
 class LLMConfig(BaseModel):
     """The writing model, behind any OpenAI-compatible `/chat/completions` (see PROVIDERS)."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)  # an error is printed and logged: never with the key in it
 
     provider: str = "openrouter"
     base_url: str = ""  # empty: the provider's
@@ -128,6 +139,8 @@ class LLMConfig(BaseModel):
     # {"provider": {"order": ["together", "coreweave"]}} to pin faster providers.
     extra_body: dict[str, Any] = Field(default_factory=dict)
 
+    _key = field_validator("api_key")(clean_key)
+
     @field_validator("pin_provider", mode="before")
     @classmethod
     def _split_providers(cls, value: Any) -> Any:
@@ -154,6 +167,8 @@ class LLMConfig(BaseModel):
 class ClassifierConfig(BaseModel):
     """The CROW typed classifier, reached through the System One API (POST {base_url}/systemone); see CLASSIFIER_PROVIDERS."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     provider: str = "openrouter"
     base_url: str = ""  # empty: the provider's
     model: str = ""  # empty: the provider's, pinned (thresholds are calibrated per model version)
@@ -165,6 +180,8 @@ class ClassifierConfig(BaseModel):
     # Keep the answers in the bundle (.llmw2/cache), under a hash of the request: a rebuild, a resumed sync or a repeated
     # audit then asks the classifier nothing it was already asked. A sync of new documents asks only new questions.
     cache: bool = False
+
+    _key = field_validator("api_key")(clean_key)
 
     @model_validator(mode="after")
     def _fill_from_provider(self) -> ClassifierConfig:
@@ -194,6 +211,8 @@ class EmbedderConfig(BaseModel):
     (a gateway, vLLM, LM Studio, llama.cpp too: set base_url); `ollama` is `POST {base_url}/api/embed`. The prefixes serve an
     embedder passed as a callable too."""
 
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     provider: Literal["", "openai", "ollama"] = ""  # empty: no embedder, search is BM25 alone
     base_url: str = ""  # empty: the provider's (openai: https://api.openai.com/v1, ollama: http://localhost:11434)
     model: str = ""
@@ -208,6 +227,8 @@ class EmbedderConfig(BaseModel):
     # (Reciprocal Rank Fusion of the two lists, the first note of each list always among the ones returned: the default;
     # OKF_EMBEDDER_FUSION=slots gives the earlier search back). With no embedder the two give the same list
     fusion: Literal["slots", "rrf"] = DEFAULT_FUSION
+
+    _key = field_validator("api_key")(clean_key)
 
     @model_validator(mode="after")
     def _fill_from_provider(self) -> EmbedderConfig:
@@ -315,6 +336,7 @@ _BOOL_ENV = {"1": True, "true": True, "yes": True, "on": True, "0": False, "fals
 
 
 class WikiConfig(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)  # the keys of both models are in it
     # read_chars from the model's window, when the wiki read it and `llm.read_chars` is not set (`Wiki`, Ollama's num_ctx):
     # (provider, model, characters), for that model only
     _window_chars: tuple[str, str, int] | None = PrivateAttr(None)

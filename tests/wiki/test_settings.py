@@ -344,6 +344,190 @@ def test_managed_when_the_classifier_is_on_typesafe_then_its_own_variable_locks_
     assert Settings({"TYPESAFE_API_KEY": "ts-key"}).managed("gemini", "typesafe") == ["classifier_api_key"]
 
 
+OPENAI_KEY = "sk-openai-0123456789"
+
+
+def test_config_when_the_environment_names_another_provider_then_the_saved_key_and_model_stay_home() -> None:
+    # ARRANGE
+    Settings({}).save({"api_key": KEY, "model": "some/model"})
+    settings = Settings({"OKF_LLM_PROVIDER": "openai"})
+
+    # ACT
+    cfg = settings.config()
+
+    # ASSERT
+    assert (cfg.llm.provider, cfg.llm.model, cfg.llm.api_key) == ("openai", "gpt-6-luna", "")
+    assert cfg.classifier.api_key == KEY  # still at OpenRouter, where the key was saved for
+    assert settings.view()["missing"] == ["OpenAI needs an API key: paste it in Settings → API key, or run llmwiki2 setup."]
+    assert settings.view()["memory"]["llm"]["openrouter"]["api_key"] == "…cdef"
+
+
+def test_config_when_the_environment_names_another_classifier_then_the_saved_key_and_thresholds_stay_home() -> None:
+    # ARRANGE
+    Settings({}).save({"provider": "ollama", "classifier_api_key": KEY, "crow_tau_path": "0.9"})
+
+    # ACT
+    cfg = Settings({"OKF_CLASSIFIER_PROVIDER": "typesafe"}).config()
+
+    # ASSERT
+    assert (cfg.classifier.provider, cfg.classifier.api_key) == ("typesafe", "")
+    assert cfg.crow.tau_path != 0.9
+
+
+def test_config_when_the_environment_names_another_provider_then_its_key_never_goes_to_the_saved_address() -> None:
+    # ARRANGE
+    Settings({}).save(GPU)
+
+    # ACT
+    cfg = Settings({"OKF_LLM_PROVIDER": "openai", "OPENAI_API_KEY": OPENAI_KEY}).config()
+
+    # ASSERT
+    assert (cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key) == ("https://api.openai.com/v1", "gpt-6-luna", OPENAI_KEY)
+
+
+def test_save_when_the_environment_names_the_provider_then_the_key_is_kept_for_that_one() -> None:
+    # ARRANGE
+    settings = Settings({"OKF_LLM_PROVIDER": "openai"})
+
+    # ACT
+    with pytest.raises(InputError, match="CROW mode needs a key for its classifier on OpenRouter"):
+        settings.save({"api_key": OPENAI_KEY})  # an OpenAI key is not taken for the OpenRouter classifier's
+    cfg = settings.save({"api_key": OPENAI_KEY, "mode": "classic"})
+
+    # ASSERT
+    assert (cfg.llm.provider, cfg.llm.api_key, cfg.classifier.api_key) == ("openai", OPENAI_KEY, "")
+    assert written(settings) == {"mode": "classic", "remembered": {"llm": {"openai": {"api_key": OPENAI_KEY}}}}
+    assert settings.save({"api_key": "", "model": "gpt-6-sol"}).llm.api_key == OPENAI_KEY  # an empty key keeps it
+    assert Settings({}).config().llm.api_key == ""  # without the variable: OpenRouter, which has no key
+
+
+def test_save_when_the_environment_names_the_provider_then_the_file_goes_on_naming_its_own() -> None:
+    # ARRANGE
+    Settings({}).save(GPU)
+
+    # ACT
+    Settings({"OKF_LLM_PROVIDER": "openai"}).save({"provider": "gemini", "base_url": "", "api_key": OPENAI_KEY, "model": "gpt-6-sol"})
+
+    # ASSERT
+    cfg = Settings({}).config()
+    assert (cfg.llm.provider, cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key) == ("custom", GPU["base_url"], "qwen", KEY)
+    assert Settings({"OKF_LLM_PROVIDER": "openai"}).config().llm.model == "gpt-6-sol"
+
+
+def test_save_when_the_environment_names_the_classifier_then_its_key_is_kept_for_that_one() -> None:
+    # ARRANGE
+    Settings({}).save({"api_key": KEY})
+    settings = Settings({"OKF_CLASSIFIER_PROVIDER": "typesafe"})
+
+    # ACT
+    cfg = settings.save({"classifier_api_key": "ts-key-0123456789"})
+
+    # ASSERT
+    assert (cfg.llm.api_key, cfg.classifier.api_key) == (KEY, "ts-key-0123456789")
+    assert written(settings) == {"llm": {"api_key": KEY}, "remembered": {"classifier": {"typesafe": {"api_key": "ts-key-0123456789"}}}}
+    assert Settings({}).config().classifier.api_key == KEY
+
+
+def test_set_aside_says_which_settings_the_provider_of_the_environment_leaves_unused() -> None:
+    # ARRANGE
+    Settings({}).save({"provider": "custom", "base_url": "http://gpu/v1", "model": "my-model", "temperature": "0.7", "mode": "classic"})
+
+    # ACT
+    [line] = Settings({"OKF_LLM_PROVIDER": "ollama"}).set_aside()
+
+    # ASSERT
+    assert line.startswith("OKF_LLM_PROVIDER=ollama: the LLM settings saved for custom (model, address, temperature) are not used.")
+    assert Settings({}).set_aside() == Settings({"OKF_LLM_PROVIDER": "custom"}).set_aside() == []
+    Settings({"OKF_LLM_PROVIDER": "ollama"}).save({"model": "qwen3.8"})  # chosen for that provider: nothing to say any more
+    assert Settings({"OKF_LLM_PROVIDER": "ollama"}).set_aside() == []
+
+
+GATEWAY = "http://gateway.lan/v1"
+
+
+def test_config_when_the_environment_names_another_address_then_the_saved_key_stays_home() -> None:
+    # ARRANGE
+    Settings({}).save({"api_key": KEY, "model": "some/model"})
+    settings = Settings({"OKF_LLM_BASE_URL": GATEWAY})
+
+    # ACT
+    cfg = settings.config()
+
+    # ASSERT
+    assert (cfg.llm.base_url, cfg.llm.model, cfg.llm.api_key) == (GATEWAY, "some/model", "")
+    assert settings.view()["values"]["base_url"] == GATEWAY
+
+
+def test_config_when_the_environment_names_another_classifier_address_then_the_saved_key_stays_home() -> None:
+    Settings({}).save({"provider": "ollama", "classifier_api_key": KEY})
+
+    assert Settings({"OKF_CLASSIFIER_BASE_URL": GATEWAY}).config().classifier.api_key == ""
+
+
+def test_config_when_the_environment_names_the_address_of_the_file_then_the_key_serves_it() -> None:
+    Settings({}).save(GPU)
+
+    assert Settings({"OKF_LLM_BASE_URL": GPU["base_url"] + "/"}).config().llm.api_key == KEY
+
+
+def test_config_when_the_environment_names_the_address_of_the_provider_then_its_key_serves_it() -> None:
+    Settings({}).save({"api_key": KEY})
+
+    cfg = Settings({"OKF_LLM_BASE_URL": "https://openrouter.ai/api/v1"}).config()
+
+    assert (cfg.llm.api_key, cfg.classifier.api_key) == (KEY, KEY)
+
+
+@pytest.mark.parametrize(
+    ("environment", "key"),
+    [
+        ({}, "emb-key"),
+        ({"OKF_EMBEDDER_MODEL": "other"}, "emb-key"),
+        ({"OKF_EMBEDDER_BASE_URL": GATEWAY}, ""),
+        ({"OKF_EMBEDDER_PROVIDER": "ollama"}, ""),
+    ],
+)
+def test_config_the_key_of_the_embedder_goes_only_to_the_address_it_was_saved_for(environment: dict[str, str], key: str) -> None:
+    settings = Settings(environment)
+    settings.path.parent.mkdir(parents=True)
+    settings.path.write_text(json.dumps({"embedder": {"provider": "openai", "model": "m", "api_key": "emb-key"}}), encoding="utf-8")
+
+    assert settings.config().embedder.api_key == key
+
+
+def test_save_when_the_environment_names_the_address_then_the_key_is_kept_with_it() -> None:
+    # ARRANGE
+    settings = Settings({"OKF_LLM_BASE_URL": GATEWAY})
+
+    # ACT
+    with pytest.raises(InputError, match="classifier"):
+        settings.save({"api_key": "gateway-key-0123"})  # the key of a gateway is not shared with OpenRouter's classifier
+    cfg = settings.save({"api_key": "gateway-key-0123", "mode": "classic"})
+
+    # ASSERT
+    assert (cfg.llm.base_url, cfg.llm.api_key, cfg.classifier.api_key) == (GATEWAY, "gateway-key-0123", "")
+    assert written(settings)["llm"] == {"api_key": "gateway-key-0123", "base_url": GATEWAY}
+    assert Settings({"OKF_LLM_BASE_URL": "http://elsewhere/v1"}).config().llm.api_key == ""
+
+
+def test_save_when_the_environment_names_the_address_and_no_key_is_given_then_the_file_keeps_its_own() -> None:
+    # ARRANGE
+    Settings({}).save({"api_key": KEY})
+
+    # ACT
+    Settings({"OKF_LLM_BASE_URL": GATEWAY, "OKF_LLM_API_KEY": "from-the-environment"}).save({"api_key": "", "model": "some/model"})
+
+    # ASSERT
+    assert written(Settings({}))["llm"] == {"api_key": KEY, "model": "some/model"}
+
+
+def test_a_key_is_kept_without_the_line_ends_of_a_paste_and_a_broken_one_is_refused_without_repeating_it() -> None:
+    assert Settings({"OKF_LLM_API_KEY": f" {KEY}\r\n"}).config().llm.api_key == KEY
+    with pytest.raises(InputError, match="line break") as caught:
+        Settings({}).save({"api_key": "sk-or-v1-0123\n456789"})
+    assert "0123" not in str(caught.value)
+
+
 def test_a_broken_file_names_itself() -> None:
     settings = Settings({})
     settings.path.parent.mkdir(parents=True)

@@ -54,7 +54,7 @@ def unique_objects(items: Iterable[T]) -> list[T]:
 
 
 def clean_tags(tags: list[str]) -> list[str]:
-    return list(dict.fromkeys(t for t in (slugify(t, max_len=30, fallback="") for t in tags) if t))[:6]
+    return list(dict.fromkeys(t for t in (slugify(t, max_len=30, fallback="", filename=False) for t in tags) if t))[:6]
 
 
 def fields_conflict(a: Mapping[str, Any] | None, b: Mapping[str, Any] | None) -> bool:

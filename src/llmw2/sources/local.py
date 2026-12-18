@@ -11,6 +11,7 @@ __copyright__ = (
 )
 
 import json
+import os
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path, PurePath, PurePosixPath
@@ -25,7 +26,7 @@ PAGE = 200  # changes handed over at once: the sync saves its cursor after each 
 
 
 class LocalFolderSource:
-    """Every readable file under a folder, hidden files and folders and symbolic links excepted.
+    """Every readable file under a folder, hidden files and folders, symbolic links and Windows junctions excepted.
 
     An item's id is its path relative to the folder and its version is "<mtime_ns>-<size>". The cursor is the
     JSON listing of what has been handed over ({path: version}), so a change is a file that is new, differs or is gone.
@@ -47,6 +48,9 @@ class LocalFolderSource:
     def changes(self, cursor: str | None) -> ChangeBatch:
         seen: dict[str, str] = json.loads(cursor) if cursor else {}
         now = self._listing()
+        names = {rel.casefold() for rel in now}  # a file renamed in its letter case only is found by its old name on Windows and macOS
+        for rel in [rel for rel in seen if rel not in now and rel.casefold() not in names and os.path.lexists(self.folder / rel)]:
+            del seen[rel]  # still there, but no longer listed (behind a junction, a link, a hidden name): not gone, so not removed
         changes = [("upsert", rel, version) for rel, version in now.items() if seen.get(rel) != version]
         changes += [("remove", rel, "") for rel in seen if rel not in now]
         page: list[Change] = []
@@ -65,6 +69,7 @@ class LocalFolderSource:
     def _listing(self) -> dict[str, str]:
         """{relative POSIX path: version} of the files worth reading."""
         found: dict[str, str] = {}
+        inside: dict[Path, bool] = {}  # folder -> whether it is in the source folder, once for each
         for path in sorted(self.folder.rglob("*")):
             rel = path.relative_to(self.folder)
             if (
@@ -72,6 +77,7 @@ class LocalFolderSource:
                 or path.name.startswith("~$")  # Office's lock file of a document open in Word or Excel
                 or path.suffix.lower() not in SUFFIXES
                 or any((self.folder / parent).is_symlink() for parent in [rel, *rel.parents][:-1])
+                or not self._stays_inside(path.parent, inside)
             ):  # hidden, unreadable type, or a link (or inside one): it could lead outside the folder
                 continue
             try:
@@ -81,6 +87,13 @@ class LocalFolderSource:
             if path.is_file():
                 found[rel.as_posix()] = f"{stat.st_mtime_ns}-{stat.st_size}"
         return found
+
+    def _stays_inside(self, folder: Path, known: dict[Path, bool]) -> bool:
+        """Whether `folder` is in the source folder once its links are followed: a Windows junction is no symbolic link, and leads
+        outside as one does. Looked at once for each folder, not for each file."""
+        if (inside := known.get(folder)) is None:
+            inside = known[folder] = folder.resolve().is_relative_to(self.folder)
+        return inside
 
     def _fields(self, rel: str) -> dict[str, Any]:
         return dict(self.fields(PurePosixPath(rel))) if self.fields else {}

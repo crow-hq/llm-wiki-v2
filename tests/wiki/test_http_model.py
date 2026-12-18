@@ -186,3 +186,17 @@ def test_close_when_the_client_was_passed_in_then_leaves_it_open(tracker: UsageT
 
     # ASSERT
     assert not llm.client.is_closed
+
+
+@pytest.mark.parametrize(
+    "failure", [httpx.Response(401, text=f"wrong key sk-secret-123 {'x' * 400}"), httpx.ConnectError("header 'Bearer sk-secret-123'")]
+)
+def test_complete_when_the_error_repeats_the_key_then_the_message_leaves_it_out(
+    tracker: UsageTracker, failure: httpx.Response | httpx.ConnectError
+) -> None:
+    llm, _ = make_llm(tracker, *[failure] * HttpModel.attempts, api_key="sk-secret-123")
+
+    with pytest.raises(ModelError) as caught:
+        llm.complete("system", "user")
+
+    assert "[key]" in str(caught.value) and "sk-secret" not in str(caught.value)

@@ -83,7 +83,7 @@ def test_delete_note_when_other_notes_link_to_it_then_their_links_go_and_the_wik
     assert "Read the price list and [the web](https://example.com/finance/x.md)." in body(classic_wiki, filed.plan)
     assert "budget.md" in body(classic_wiki, filed.plan)  # the other links stay
     assert deleted.to_dict() == {
-        "notes": [filed.price_list], "folders": [], "sources": [filed.raw_prices], "archived": [],
+        "notes": [filed.price_list], "folders": [], "left": [], "sources": [filed.raw_prices], "archived": [],
         "unlinked": [filed.plan, filed.budget], "pending": [],
     }
     assert exists(classic_wiki, filed.raw_plan)  # the plan still cites it

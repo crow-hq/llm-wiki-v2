@@ -5,6 +5,90 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.4] - 2026-12-18
+
+Keys that stay where they belong, and wikis, documents and folders made by someone else that cannot reach outside the wiki.
+
+**After upgrading**, if a client (Claude Code, Codex) starts the memory, run `llmwiki2 setup` once more: it registers a safer
+command (`python -P -m llmwiki2 mcp`).
+
+### Changed
+
+- `llmwiki2 mcp` no longer reads the `.env` of the folder it starts in, which is the project the client is working on. Set its
+  variables in the client's configuration of the server, or use the settings file.
+- The other commands take from `.env` only `OKF_*` and the providers' key variables, and say which they read. `OKF_CONFIG`, and
+  an address that would receive a key of the environment, are left out.
+- `docker compose` publishes the port on this machine only (`127.0.0.1`), and the wiki answers to `localhost`. To open it to a
+  network, set `OKF_HOST=0.0.0.0` and `OKF_ALLOWED_HOSTS` in `.env`, and put a reverse proxy that asks for a login in front of
+  it: the wiki has none.
+- The page shows a note without remote images (a link takes their place), styles, forms or inline SVG, and a `resource` that is
+  not `http(s)` is no link.
+- Behind a reverse proxy that sends `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP`, the settings are
+  read-only, also when the proxy runs on the same machine. A proxy may send none of them (nginx does not by default): set
+  `OKF_LOCK_SETTINGS=1` behind one.
+- A title or a folder whose file would have the name of a Windows device (`nul`, `con`, `aux`…) gets a `-1` at its end, on every
+  system. Those a wiki already has are still found.
+- A spreadsheet whose cells hold more than 20 million characters is cut, and says so.
+
+### Added
+
+- `OKF_ALLOWED_HOSTS` (`create_app(..., allowed_hosts=…)`): the host names a server open to a network answers to. Not set, it
+  answers to any, as before, and says so when it starts. A value that is not a host name stops the start, with the reason.
+- `OKF_LOCK_SETTINGS` (`create_app(..., lock_settings=True)`): the settings are read-only whoever asks. Set it behind a reverse
+  proxy on the same machine, through which every request looks local.
+- `Purged.folders`, `Purged.described` and `Purged.left`: the folders a purge removed, those that stay though they held a deleted
+  note, whose description `describe_folder` replaces, and those the system did not let go. `llmwiki2 purge` prints them.
+
+### Fixed
+
+- `purge` also removes the folders that filing the document had made, once they hold nothing else: their name and description were
+  written from it. Their entries in `index.md` go, and the lines of `log.md` that name them say `[purged]`. It holds for folders
+  made from this version on, marked by a hidden `.filed` file; what may remain of the others is in the docs. A folder a person
+  described, renamed, moved, closed or merged into stays.
+- A PDF that cannot be read, protected by a password or broken in any way, is one document not filed, with the reason, and no
+  longer stops the batch. A PDF with an empty password is read; one encrypted with AES needs the `cryptography` package, and the
+  message says so.
+- Text with broken characters (lone surrogates) in a PDF or an Office file no longer stops the batch.
+
+### Security
+
+- A saved key goes only to the provider and the address it was saved for, also when the environment names others than the settings
+  file (`OKF_LLM_PROVIDER`, `OKF_LLM_BASE_URL`, the classifier's and the embedder's). Before, the file's key was sent to the
+  provider or address of the environment, and a key typed in `setup` or on the page was saved as that of the file's provider.
+  If your provider or address comes from the environment and its key was typed in `setup` or on the page, the wiki asks for that
+  key again, once. The old entry stays in the settings file under the provider it was filed with (`openrouter`, unless the file
+  names another), and the CROW classifier may go on using it as an OpenRouter key: delete it from the file, and replace the key
+  at its provider.
+- For the same reason the model, its parameters and the thresholds saved for the file's provider no longer apply to another one
+  named by the environment, which starts from its own defaults; the command line says so when it happens. Set them with the
+  `OKF_*` variables, or in the settings while the variable is set.
+- The memory is started with `python -P`, so that Python does not take its modules from the folder the client is working in.
+- On Windows, `setup` finds Claude Code and Codex on the PATH only, never in the current folder.
+- An error about the settings, or from a provider, no longer repeats an API key. A key pasted with spaces or a line end around it
+  works, and one no request can carry is refused when it is saved.
+- A wiki folder that someone else made cannot have the files of this computer changed or deleted by its recovery log, nor read as
+  the source of a note. A path of that log that leads outside, or to a hidden file the wiki does not write (`.git`), is left alone,
+  with a warning.
+- A link in a wiki folder is followed only where a person would make one: a note that leads to another `.md` file, a folder of
+  notes, `raw/` or `.llmw2/` kept on another disk. A raw copy that leads outside is not read, `log.md` or an `index.md` that
+  does is not written, and a wiki with a link out of `.llmw2/` inside it is not opened. A folder of notes that is a link is the
+  wiki's as the others are: its notes and its `index.md` are written there.
+- When a write is interrupted in a folder of notes that is a link elsewhere, the next start does not put its files back: it keeps
+  what they had in `.llmw2/journal/`, and `check` says where.
+- On Windows, a link in a note or a path in a request that names another computer is refused before the system looks for it.
+- The server refuses requests that a browser says come from another site on every API route, not only when they change something;
+  a link to the page from another site still opens it. It counts the body of a request as it arrives on every route, and sends a
+  Content-Security-Policy with every answer.
+- An Office file cannot take unbounded memory: the XML read from one package, the cells of a spreadsheet and a slide or notes page
+  listed many times are bounded, and a part that declares a document type is refused wherever it does.
+- A long run of spaces, brackets or backticks in a document, a note or a reply, or a whole document given as a query, no longer
+  takes minutes.
+- A note shown in the page can no longer look like a control of the page or open one of its dialogs.
+- A line break in a title, a name or a description can no longer add a line to `log.md`.
+- Syncing a folder no longer follows Windows junctions out of it. Documents synced through one before stay in the wiki: the sync
+  forgets them, and does not take them for removed.
+- The actions of the release and test workflows are pinned to commits.
+
 ## [2.0.3] - 2026-12-13
 
 The path of a note that the split of its folder moved in the same run, and the note's stable id in the result of an ingest.
@@ -1375,6 +1459,7 @@ The first release of the `llm-wiki-v2` repository, built on Google's Open Knowle
 - The package and module are named `llmw2` and the command `llmwiki2`.
 - Dropped the OKF fork (own document parser, no viewer, no reference agent) and the Bifrost gateway.
 
+[2.0.4]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.4
 [2.0.3]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.3
 [2.0.2]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.2
 [2.0.1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.1

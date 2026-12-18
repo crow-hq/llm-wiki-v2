@@ -54,6 +54,7 @@ from llmw2.agents.ahead import Answers
 from llmw2.bundle import journal as J
 from llmw2.bundle import txn
 from llmw2.bundle.filelock import FileLock
+from llmw2.bundle.tree import is_remote
 from llmw2.errors import FilerError, InputError, NoteChanged, QueueFull, ReplyInvalid, StepError
 
 if TYPE_CHECKING:
@@ -1248,7 +1249,7 @@ def carry(hub: Hub, e: Entry, *, notes_gone: bool = False) -> J.Ref:
     if e.filed is not None:
         filed = e.filed
         note = str(filed.get("note") or "")
-        if notes_gone and note and not (hub.root / note.lstrip("/")).exists():
+        if notes_gone and note and (is_remote(note) or not (hub.root / note.lstrip("/")).exists()):
             filed = {k: v for k, v in filed.items() if k not in ("note", "title")}
         state["filed"] = filed
     if e.attempts:

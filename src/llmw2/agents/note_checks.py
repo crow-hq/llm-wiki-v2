@@ -29,7 +29,7 @@ _HEADING_LINE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 _CAPITALIZED = re.compile(r"(?<![\w'\u2019-])[^\W\d_a-z][^\W\d_]*(?:['\u2019-][^\W\d_]+)*")
 _SENTENCE_START = re.compile(r"(?:\A|[.!?:;]|[\n\r])[\s#>*\-+\"'“”«»(\[]*\Z")
 _POSSESSIVE = re.compile("['" + chr(0x2019) + r"]s\Z")  # the ending of a possessive, straight or curly
-_CODE = re.compile(r"\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_-]{2,}\b|\b[A-Z]{3,}\b")
+_CODE = re.compile(r"\b(?=[A-Za-z0-9_-]{0,200}\d)(?=[A-Za-z0-9_-]{0,200}[A-Za-z])[A-Za-z0-9][A-Za-z0-9_-]{2,}\b|\b[A-Z]{3,}\b")
 _ID_SUFFIX = re.compile(r"(?:[\s_-]+(?:[0-9a-f]{6,}|\d{4,}))+\Z", re.IGNORECASE)
 _HEX = re.compile(r"[0-9a-f]{6,}", re.IGNORECASE)
 _DIGITS = re.compile(r"\d{4,}")
@@ -278,7 +278,7 @@ _QUOTED = re.compile(
 )
 
 
-_ELLIPSIS = re.compile(r"\s*(?:\[\s*)?(?:\.\.\.|…)(?:\s*\])?\s*")  # an omission inside a quotation: ..., …, [...]
+_ELLIPSIS = re.compile(r"(?:(?<!\s)\s+)?(?:\[\s*)?(?:\.\.\.|…)(?:\s*\])?\s*")  # an omission inside a quotation: ..., …, [...]
 _ESCAPE = re.compile(r"=[0-9A-F]{2}")  # a quoted-printable escape left in an exported mail (=20, =3D)
 
 

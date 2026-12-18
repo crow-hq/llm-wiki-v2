@@ -13,7 +13,7 @@ The usual case: you ran `llmwiki2 setup` (or `claude mcp add`) with 1.x, and the
 claude mcp get llm-wiki      # Codex: codex mcp list
 ```
 
-`setup` registers the Python that ran it (`<python> -m llmwiki2 mcp`); a server added by hand runs `llmwiki2 mcp` from the
+`setup` registers the Python that ran it (`<python> -P -m llmwiki2 mcp`); a server added by hand runs `llmwiki2 mcp` from the
 PATH. Update that install:
 
 | The command shows | Update with |
@@ -22,8 +22,9 @@ PATH. Update that install:
 | another Python, installed with pip | `<that python> -m pip install -U "llmwiki2[mcp]"` |
 | a `uvx` command (as MCP registries install it) | with a version in it (`llmwiki2==1.0.5`), the new version in its place; with none, the same command once with `llmwiki2@latest` and `--help` in place of `mcp`, such as `uvx --with "mcp>=2.3,<3" llmwiki2@latest --help`: uvx keeps the version it cached until asked for the latest |
 
-Check the version with `uv tool list` or `<python> -m pip show llmwiki2`. There is no need to run `setup` again: the
-command the client starts is the same.
+Check the version with `uv tool list` or `<python> -m pip show llmwiki2`. If the command shows `-m llmwiki2` with
+no `-P` before it, run `llmwiki2 setup` once more: with `-P`, Python does not look for its modules in the folder the
+client works in, which may be a project someone else made.
 
 **2. Build the new index, once per wiki.**
 
@@ -50,7 +51,12 @@ running 1.x until you close them.
 - **Page or HTTP API** (`llmwiki2`, `llmwiki2 serve`): update the package as above, stop the server, run `llmwiki2 index`,
   start it again.
 - **Docker** (the image is built from this repository): `git pull`, then `docker compose up -d --build`, then
-  `docker compose run --rm wiki llmwiki2 index`.
+  `docker compose run --rm wiki llmwiki2 index`. The port is now published on this machine only (`127.0.0.1`), and the wiki
+  answers to `localhost`: to reach it from another computer, set `OKF_HOST=0.0.0.0` and `OKF_ALLOWED_HOSTS` in `.env` and
+  put a reverse proxy that asks for a login in front of it, as the wiki has none.
+- **A provider set in the environment** (`OKF_LLM_PROVIDER`, `OKF_CLASSIFIER_PROVIDER`) other than the one of the settings file:
+  the key, model, parameters and thresholds of the file belong to its own provider and are no longer used for the other. Set them
+  with the `OKF_*` variables, or choose them in the settings while the variable is set: the command line says when this happens.
 
 ## The library
 

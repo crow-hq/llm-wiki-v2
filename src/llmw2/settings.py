@@ -11,8 +11,9 @@ the server read it; `Wiki.from_env` does not, so a library stays configured by i
 
 Under "remembered" it keeps, per model and provider, the key, model and address of the
 providers not in use: switching to another provider and back loses nothing, and a key only
-ever goes to the provider (and address) it was saved for. An OpenRouter key saved for either
-model serves both, at OpenRouter's own address.
+ever goes to the provider (and address) it was saved for, also when the environment names
+another provider or address than the file (OKF_LLM_PROVIDER, OKF_LLM_BASE_URL and the classifier's).
+An OpenRouter key saved for either model serves both, at OpenRouter's own address.
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import copy
 import json
 import math
 import os
@@ -35,12 +37,14 @@ from pydantic import ValidationError
 from llmw2.config import (
     CLASSIFIER_PROVIDERS,
     CROW_PRESETS,
+    EMBEDDER_URLS,
     PROVIDERS,
     ClassifierConfig,
     CrowConfig,
     LLMConfig,
     Provider,
     WikiConfig,
+    clean_key,
     crow_preset,
     merge,
     missing_keys,
@@ -88,6 +92,8 @@ PARAMS = {
     "classifier": {name: ClassifierConfig.model_fields[name].default for name in ("timeout", "attempts", "state_chars", "request_chars")},
 }
 SECRETS = frozenset({"api_key", "classifier_api_key"})  # never sent back; an empty one keeps what is saved
+PROVIDER_ENV = {"llm": "OKF_LLM_PROVIDER", "classifier": "OKF_CLASSIFIER_PROVIDER"}  # what fixes each model's provider over the file
+ADDRESS_ENV = {"llm": "OKF_LLM_BASE_URL", "classifier": "OKF_CLASSIFIER_BASE_URL"}  # and each model's address
 REMEMBERED = "remembered"  # {"llm": {provider: {"api_key", "model", "base_url"}}, "classifier": {…}}
 PER_PROVIDER = ("api_key", "model", "base_url", "crow", *PARAMS["llm"], *PARAMS["classifier"])  # what a model keeps per provider
 
@@ -138,18 +144,77 @@ class Settings:
 
     def config(self, saved: Mapping[str, Any] | None = None) -> WikiConfig:
         """The effective config: defaults, the file (or `saved`), the environment, the flags."""
-        data = self.saved() if saved is None else saved
+        file = self.saved() if saved is None else saved
+        data = self.in_use(file)
         base = merge({"bundle": str(default_bundle())}, {k: v for k, v in data.items() if k != REMEMBERED})
         clf = base.get("classifier")
         if isinstance(clf, dict) and "crow" in clf:  # the thresholds saved with the classifier are WikiConfig's `crow`
             base = {**base, "classifier": {k: v for k, v in clf.items() if k != "crow"}, "crow": clf["crow"]}
         cfg = WikiConfig.from_env(self.env, base=base, **self.flags)
-        if key := openrouter_key(data):  # at OpenRouter's own address only: a gateway named "openrouter" never gets it
+        if key := openrouter_key(self.at_providers(file)):  # at OpenRouter's own address only: a gateway named "openrouter" never gets it
             home = PROVIDERS["openrouter"].base_url
             for model in (cfg.llm, cfg.classifier):
                 if model.provider == "openrouter" and model.base_url == home and not model.api_key:
-                    model.api_key = key
+                    model.api_key = clean_key(key)
         return cfg
+
+    def in_use(self, saved: Mapping[str, Any]) -> dict[str, Any]:
+        """A copy of `saved` with each model at the provider and the address the environment names, without the keys that
+        were saved for another address."""
+        data = self.at_providers(saved)
+        for section in ADDRESS_ENV:
+            self.readdress(data, section)
+        embedder = data.get("embedder")
+        if isinstance(embedder, dict) and "api_key" in embedder:
+            provider = str(embedder.get("provider") or "")
+            own = embedder.get("base_url") or EMBEDDER_URLS.get(provider, "")
+            now = EMBEDDER_URLS.get(self.env.get("OKF_EMBEDDER_PROVIDER") or provider, "")
+            if not same_address(own, self.env.get("OKF_EMBEDDER_BASE_URL") or embedder.get("base_url") or now):
+                del embedder["api_key"]
+        return data
+
+    def at_providers(self, saved: Mapping[str, Any]) -> dict[str, Any]:
+        """A copy of `saved` with each model at the provider the environment names: what the file holds for the provider it
+        names itself goes under "remembered", so its key, model and address never reach the other one."""
+        data = copy.deepcopy(dict(saved))
+        for section, name in PROVIDER_ENV.items():
+            if provider := self.env.get(name):
+                move(data, section, provider)
+        return data
+
+    def set_aside(self) -> list[str]:
+        """What the file holds for a model and the wiki does not use, because the environment names another provider for which
+        nothing is saved: a line for each model, to say why it runs with the defaults of that provider."""
+        saved, lines = self.saved(), []
+        for section, variable in PROVIDER_ENV.items():
+            node, provider = saved.get(section) or {}, self.env.get(variable)
+            own = str(node.get("provider") or "openrouter")
+            if not provider or provider == own or ((saved.get(REMEMBERED) or {}).get(section) or {}).get(provider):
+                continue
+            if unused := [k for k in PER_PROVIDER if node.get(k) and not self.env.get(f"OKF_{section.upper()}_{k.upper()}")]:
+                names = ", ".join({"api_key": "key", "base_url": "address", "crow": "thresholds"}.get(k, k) for k in unused)
+                what = "LLM" if section == "llm" else "classifier"
+                lines.append(
+                    f"{variable}={provider}: the {what} settings saved for {own} ({names}) are not used. Set those of {provider} "
+                    "in the environment or in the settings, where they are kept for it"
+                )
+        return lines
+
+    def readdress(self, data: dict[str, Any], section: str) -> None:
+        """Put one model (`data[section]`) at the address the environment names, if it does. A key saved for another address,
+        or with none said, is taken out."""
+        if not (url := self.env.get(ADDRESS_ENV[section], "").strip()):
+            return
+        node = data.setdefault(section, {})
+        providers = PROVIDERS if section == "llm" else CLASSIFIER_PROVIDERS
+        preset = providers.get(str(node.get("provider") or "openrouter"))
+        home = preset.base_url if preset else ""
+        if not same_address(node.get("base_url") or home, url):
+            node.pop("api_key", None)
+        if same_address(home, url):
+            node.pop("base_url", None)
+        else:
+            node["base_url"] = url
 
     def managed(self, provider: str, classifier_provider: str = "openrouter") -> list[str]:
         """Fields fixed by the environment or a flag: shown, not editable."""
@@ -178,7 +243,7 @@ class Settings:
     def view(self) -> dict[str, Any]:
         """What the settings page shows: values with keys masked, and what it may change."""
         cfg = self.config()
-        saved = self.saved()
+        saved = self.in_use(self.saved())
         saved_llm, saved_clf = saved.get("llm") or {}, saved.get("classifier") or {}
         return {
             "values": {
@@ -216,7 +281,7 @@ class Settings:
 
     def memory(self, saved: Mapping[str, Any], cfg: WikiConfig) -> dict[str, dict[str, dict[str, Any]]]:
         """Per model and provider, what choosing that provider brings back: model, address and key (masked)."""
-        shared, remembered = openrouter_key(saved), saved.get(REMEMBERED) or {}
+        shared, remembered = openrouter_key(self.at_providers(self.saved())), saved.get(REMEMBERED) or {}
         out: dict[str, dict[str, dict[str, Any]]] = {}
         for section, providers in (("llm", PROVIDERS), ("classifier", CLASSIFIER_PROVIDERS)):
             kept = remembered.get(section) or {}
@@ -242,15 +307,23 @@ class Settings:
         Unknown and managed fields are ignored, an empty secret keeps the saved one, any other
         empty field goes back to its default. A model that changes provider keeps what it had
         under "remembered" and gets back what it had there for the new one; a key whose address
-        changes is dropped, so it never goes to another endpoint.
+        changes is dropped, so it never goes to another endpoint. With the provider fixed by the
+        environment the changes are kept for that one, and the file goes on naming its own. With the
+        address fixed by the environment a key given now is kept with that address, and with no key
+        given the file keeps the key and the address it had.
         """
-        saved = self.saved()
+        written = self.saved()
+        saved = self.at_providers(written)
         llm, clf = saved.get("llm") or {}, saved.get("classifier") or {}
-        provider = str(changes.get("provider") or llm.get("provider") or "openrouter")
-        clf_provider = str(changes.get("classifier_provider") or clf.get("provider") or "openrouter")
+        named = {section: self.env.get(variable) for section, variable in PROVIDER_ENV.items()}  # wins over what `changes` asks for
+        provider = str(named["llm"] or changes.get("provider") or llm.get("provider") or "openrouter")
+        clf_provider = str(named["classifier"] or changes.get("classifier_provider") or clf.get("provider") or "openrouter")
         managed = self.managed(provider, clf_provider)
         for section, prefix in (("llm", ""), ("classifier", "classifier_")):
             switch(saved, section, prefix, changes, managed)
+        own = {section: {k: v for k, v in (saved.get(section) or {}).items() if k in ("api_key", "base_url")} for section in ADDRESS_ENV}
+        for section in ADDRESS_ENV:
+            self.readdress(saved, section)
         for name, value in changes.items():
             if name not in FIELDS or name in managed:
                 continue
@@ -265,6 +338,18 @@ class Settings:
                 node[leaf] = value
             elif name not in SECRETS:
                 node.pop(leaf, None)
+        for section, name in (("llm", "api_key"), ("classifier", "classifier_api_key")):
+            if self.env.get(ADDRESS_ENV[section]) and (name in managed or not str(changes.get(name) or "").strip()):
+                node = saved.setdefault(section, {})
+                for key in ("api_key", "base_url"):
+                    node.pop(key, None)
+                node.update(own[section])
+        for section, variable in PROVIDER_ENV.items():
+            if self.env.get(variable):  # back to the provider the file names; what was changed waits for the environment's
+                named_in_file = (written.get(section) or {}).get("provider")
+                move(saved, section, named_in_file or "openrouter")
+                if not named_in_file:
+                    saved.get(section, {}).pop("provider", None)
         prune(saved)
         try:
             return saved, self.config(saved)
@@ -308,25 +393,36 @@ def presets(providers: Mapping[str, Provider]) -> dict[str, dict[str, Any]]:
     return {name: {"base_url": p.base_url, "needs_key": bool(p.key_env), "models": list(p.models)} for name, p in providers.items()}
 
 
+def move(saved: dict[str, Any], section: str, provider: str) -> None:
+    """Put one model (`saved[section]`) at `provider`: what it had goes under "remembered" for its old provider, and what it
+    had there for the new one comes back."""
+    node = saved.get(section) or {}
+    before = str(node.get("provider") or "openrouter")
+    if provider == before:
+        return
+    kept = saved.setdefault(REMEMBERED, {}).setdefault(section, {})
+    kept[before] = {k: node.pop(k) for k in PER_PROVIDER if k in node}
+    node.update(kept.pop(provider, {}))
+    node["provider"] = provider
+    saved[section] = node
+
+
 def switch(saved: dict[str, Any], section: str, prefix: str, changes: Mapping[str, Any], managed: Collection[str]) -> None:
     """Move one model (`saved[section]`) to the provider and address `changes` ask for.
 
-    What it had goes under "remembered" for its old provider, and what it had there for the new
-    one comes back. A key stays with its provider and address: a new address drops it.
+    A key stays with its provider (`move`) and address: a new address drops it.
     """
-    node = saved.get(section) or {}
-    before = str(node.get("provider") or "openrouter")
     name = prefix + "provider"
-    after = before if name not in changes or name in managed else (str(changes[name] or "").strip() or "openrouter")
-    if after != before:
-        kept = saved.setdefault(REMEMBERED, {}).setdefault(section, {})
-        kept[before] = {k: node.pop(k) for k in PER_PROVIDER if k in node}
-        node.update(kept.pop(after, {}))
-        saved[section] = node
+    if name in changes and name not in managed:
+        move(saved, section, str(changes[name] or "").strip() or "openrouter")
+    node = saved.get(section) or {}
     name = prefix + "base_url"
-    url = str(node.get("base_url") or "").strip().rstrip("/")
-    if name in changes and name not in managed and str(changes[name] or "").strip().rstrip("/") != url:
+    if name in changes and name not in managed and not same_address(changes[name], node.get("base_url")):
         node.pop("api_key", None)
+
+
+def same_address(one: Any, other: Any) -> bool:
+    return str(one or "").strip().rstrip("/") == str(other or "").strip().rstrip("/")
 
 
 def thresholds(preset: str) -> dict[str, Any]:

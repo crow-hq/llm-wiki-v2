@@ -168,7 +168,7 @@ async function noteView(path, { actions = true } = {}) {
       <div class="meta">${n.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}
         ${gen.at ? `<span>updated ${esc(String(gen.at).slice(0, 10))}</span>` : ""}
         ${gen.by ? `<span>by ${esc(gen.by)}</span>` : ""}
-        ${fm.resource ? `<span>from <a href="${esc(fm.resource)}" target="_blank" rel="noopener">${esc(fm.resource)}</a></span>` : ""}</div>
+        ${fm.resource ? `<span>from ${/^https?:\/\//i.test(fm.resource) ? `<a href="${esc(fm.resource)}" target="_blank" rel="noopener">${esc(fm.resource)}</a>` : esc(fm.resource)}</span>` : ""}</div>
       <div class="md" id="body">${md(n.body)}</div>
       ${sources ? `<div class="sources"><div class="label" style="padding:0">Sources</div>${sources}</div>` : ""}
       ${versions ? `<div class="sources"><div class="label" style="padding:0">Versions</div>${versions}</div>` : ""}

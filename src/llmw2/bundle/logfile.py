@@ -54,6 +54,15 @@ BLOCK = 65536  # what is read from the end of a log, a block at a time, to find 
 _SPLIT_LINE = re.compile(r"^\* \*\*" + SPLIT_VERB + r"\*\*: \[[^\]]*\]\((?P<folder>.*)/index\.md\) - at (?P<at>\d+) notes")
 
 
+# what a reader that splits lines (`str.splitlines`) takes for the end of one, and the other control characters, a tab excepted
+_BREAKS = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f\N{LINE SEPARATOR}\N{PARAGRAPH SEPARATOR}]+")
+
+
+def single_line(text: str) -> str:
+    """`text` that cannot end a line of the log or of an index: a run of line breaks or other control characters becomes one space."""
+    return _BREAKS.sub(" ", text)
+
+
 def is_current(head: bytes) -> bool:
     """Whether the first bytes of a log are the title of the oldest-first order."""
     return head.startswith(TITLE.encode("utf-8")) and head[len(TITLE) : len(TITLE) + 1] in (b"\n", b"\r", b"")

@@ -362,13 +362,14 @@ def _summarize_in_parts(ctx: StepContext, source: Source, room: int) -> NoteDraf
 # the labels the parts of a long source carry (above, and in the prompt `summarize_part`), which a small writer copies
 _PART_LINE = re.compile(r"(?im)^[ \t#>*_-]*(?:this is )?part \d+ of \d+\b.*(?:\n|\Z)")
 _DASHES = "-\u2014\u2013:"
-_PART_WORDS = re.compile(rf"(?i)\s*[{_DASHES}(]*\s*\bpart \d+ of \d+\b\)?\s*[{_DASHES}]?\s*")
+_PART_AT = re.compile(r"(?i)\bpart \d+ of \d+\b")
+_PART_WORDS = re.compile(rf"(?i)\s{{0,8}}[{_DASHES}(]{{0,4}}\s{{0,8}}\bpart \d{{1,9}} of \d{{1,9}}\b\)?\s{{0,8}}[{_DASHES}]?\s{{0,8}}")
 
 
 def _without_part_labels(text: str, source: str, *, line: bool = True) -> str:
     """`text` without the "Part k of n" labels of the parts, unless the source itself has such words: in a body the whole
     line goes (the label and the prompt's "This is part k of n, starting in: ..."), in a title or summary the words."""
-    if _PART_WORDS.search(source):
+    if _PART_AT.search(source):
         return text
     if line:
         return _PART_LINE.sub("", text).strip()

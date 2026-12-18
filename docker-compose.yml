@@ -8,6 +8,10 @@
 #   CLI   docker compose run --rm wiki llmwiki2 ask "..."
 # Your wiki is plain OKF markdown in ./wiki: browse it, edit it, git it.
 # Settings come from .env here; the web page shows them but cannot change them.
+#
+# The wiki has no login. The port is published on this machine only (127.0.0.1). To open it to a network on purpose,
+# set OKF_HOST=0.0.0.0 and OKF_ALLOWED_HOSTS=<the names people type, comma separated> in .env, and put a reverse proxy
+# that asks for a login in front of it: anyone who reaches the port can read, change and empty the wiki.
 
 name: llm-wiki-v2
 
@@ -16,12 +20,13 @@ services:
     build: .
     image: llm-wiki-v2
     ports:
-      - "${OKF_PORT:-8000}:8000"
+      - "${OKF_HOST:-127.0.0.1}:${OKF_PORT:-8000}:8000"
     env_file: # every OKF_* setting and provider key in .env
       - path: .env
         required: false
     environment:
       OKF_USAGE_LOG: /data/wiki/.usage.jsonl # one JSON line per model call, next to your wiki
+      OKF_ALLOWED_HOSTS: ${OKF_ALLOWED_HOSTS:-localhost} # the host names the wiki answers to; IP addresses and localhost always work
     extra_hosts: # lets OKF_LLM_BASE_URL reach a model server on this machine (Ollama, vLLM, …)
       - "host.docker.internal:host-gateway"
     volumes:

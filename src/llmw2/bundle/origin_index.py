@@ -32,9 +32,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from llmw2.bundle import links
 from llmw2.bundle.document import OKFDocument, OKFDocumentError
 from llmw2.bundle.origin import Origin
-from llmw2.bundle.tree import INDEX, LOG, RAW
+from llmw2.bundle.tree import INDEX, LOG, RAW, is_raw
 from llmw2.errors import InputError
 
 # a file's signature, packed in 32 bytes: modification time, size, inode and change time (`st_ctime_ns`), as the parse cache of
@@ -204,7 +205,17 @@ class OriginIndex:
         raw = self.root / RAW
         if not (self.session and self._unchanged(raw)):
             listed = _listed(raw)
-            raws = {e.name: e for e in _scan(raw) if e.name.endswith(".md") and e.is_file()}
+            # a raw copy that is a link must lead into the bundle, and in a raw/ kept elsewhere through one only the files named as raw
+            # copies are some (`links.Folders`, whose rule this is, would ask the system about each file)
+            own = links.inside(self.root, raw)
+            raws = {
+                e.name: e
+                for e in _scan(raw)
+                if e.name.endswith(".md")
+                and (own or links.RAW_NAME.fullmatch(e.name))
+                and e.is_file()
+                and (not e.is_symlink() or links.inside(self.root, e.path) or links.inside(raw, e.path))
+            }
             if self.session and str(raw) in self._synced:  # listed in this session: a copy is never edited, but by `touch`, so only
                 for name in self._raws.keys() - raws.keys():  # the new ones are read
                     del self._raws[name]
@@ -247,6 +258,8 @@ class OriginIndex:
                 if entry.is_dir():
                     subs.append(entry.name)
                 elif entry.name.endswith(".md") and entry.name not in (INDEX, LOG):
+                    if entry.is_symlink() and not links.note_link(entry.path):
+                        continue  # a link to a file that is not a note (the store says so, once, when it loads)
                     found[child] = entry
             old_subs, old_names = self._listing.get(key, ([], []))
             for name in old_names:
@@ -397,5 +410,5 @@ def _parse_note(rel: str, entry: os.DirEntry[str]) -> list[str]:
     return [
         str(s["resource"])
         for s in (sources if isinstance(sources, list) else [])
-        if isinstance(s, dict) and str(s.get("resource", "")).startswith(f"/{RAW}/")
+        if isinstance(s, dict) and is_raw(s.get("resource"))
     ]

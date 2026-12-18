@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ from llmw2 import Wiki, WikiConfig
 from llmw2 import search as search_module
 from llmw2 import searchindex as si
 from llmw2.models.usage import UsageTracker
-from llmw2.search import exact_expressions
+from llmw2.search import EXACT_QUERY_CHARS, exact_expressions
 from tests.wiki.fakes import FakeLLM
 
 PROCESS = "annual review of the invoice process"
@@ -181,3 +182,28 @@ def test_a_candidate_taken_away_while_the_search_reads_it_does_not_stop_the_sear
     got = paths(wiki, f"{PROCESS} for AB-1001", k=4)
 
     assert len(got) == 4 and sorted(got) == sorted(paths(Wiki(wiki.cfg, llm=wiki.llm), f"{PROCESS} for AB-1001", k=4))
+
+
+@pytest.mark.parametrize("unit", ["a.-", "a", 'x "', '"ab', "`ab", "«ab", "a:", "a1 "])
+def test_a_long_query_costs_time_in_proportion_to_its_size(unit: str) -> None:
+    # ARRANGE: a pasted document of 100 000 characters, of one kind of run
+    query = unit * (100_000 // len(unit))
+    started = time.perf_counter()
+
+    # ACT
+    exact_expressions(query)
+
+    # ASSERT: bounded (the query is cut, and what is read costs a fixed time per character)
+    assert time.perf_counter() - started < 3
+
+
+def test_expressions_in_the_first_characters_of_a_long_query_are_found_and_the_rest_is_not_read() -> None:
+    query = 'the "late fee" and AB-1001 ' + "word " * (EXACT_QUERY_CHARS // 5) + 'then "far away" and ZZ-9999'
+
+    assert exact_expressions(query) == ["late fee", "AB-1001"]
+
+
+def test_a_code_like_token_longer_than_the_lookahead_is_still_found_when_it_shows_its_mark_early() -> None:
+    token = "ab-" + "c" * 5000
+
+    assert exact_expressions(f"see {token} now") == [token]

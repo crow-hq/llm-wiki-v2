@@ -176,6 +176,64 @@ def test_settings_change_only_from_this_machine(
     assert not (home / ".config" / "llm-wiki").exists()
 
 
+@pytest.mark.parametrize("header", ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-real-ip"])
+def test_settings_do_not_change_behind_a_reverse_proxy_on_this_machine(local: TestClient, header: str) -> None:
+    # a proxy on the same machine that rewrites Host to localhost makes every visitor look local: its header says otherwise
+    headers = {header: "for=203.0.113.9"}
+
+    assert local.post("/settings", json={"api_key": KEY}, headers=headers).status_code == 403
+    assert local.post("/settings/memory", json={"mcp": "true"}, headers=headers).status_code == 403
+    assert local.get("/settings", headers=headers).json()["editable"] is False
+    assert local.get("/settings").json()["editable"] is True  # the same client with no proxy header
+
+
+def test_locked_settings_are_read_only_whoever_asks(classic_wiki: Wiki, llm: FakeLLM) -> None:
+    # nginx's default proxy_pass sends no forwarding header and rewrites Host: the request looks local, so the switch decides
+    app = create_app(classic_wiki, settings=Settings({}), lock_settings=True)
+    locked = TestClient(app, **LOCAL)
+
+    posts = (("/settings", {"api_key": KEY}), ("/settings/memory", {"mcp": "true"}), ("/settings/test", {}), ("/settings/models", {}))
+    for path, body in posts:
+        response = locked.post(path, json=body)
+        assert (response.status_code, "OKF_LOCK_SETTINGS" in response.json()["detail"]) == (403, True), path
+    assert locked.get("/settings").json()["editable"] is False
+
+
+def test_unlocked_settings_stay_editable_from_this_machine(classic_wiki: Wiki) -> None:
+    local_app = TestClient(create_app(classic_wiki, settings=Settings({}), lock_settings=False), **LOCAL)
+
+    assert local_app.get("/settings").json()["editable"] is True
+
+
+@pytest.mark.parametrize(
+    ("value", "locked"), [(None, False), ("", False), ("1", True), ("TRUE", True), (" on ", True), ("0", False), ("no", False)]
+)
+def test_serve_reads_the_lock_from_the_environment_as_the_other_booleans(
+    classic_wiki: Wiki, monkeypatch: pytest.MonkeyPatch, value: str | None, locked: bool
+) -> None:
+    import uvicorn
+
+    from llmw2 import server
+
+    apps: list[Any] = []
+    monkeypatch.setattr(uvicorn.Server, "run", lambda self: apps.append(self.config.app))
+    if value is not None:
+        monkeypatch.setenv("OKF_LOCK_SETTINGS", value)
+    server.serve(classic_wiki, settings=Settings({}))
+
+    assert TestClient(apps[0], **LOCAL).get("/settings").json()["editable"] is (not locked)
+
+
+def test_serve_refuses_a_lock_that_is_not_a_boolean(classic_wiki: Wiki, monkeypatch: pytest.MonkeyPatch) -> None:
+    from llmw2 import server
+    from llmw2.errors import ConfigError
+
+    monkeypatch.setenv("OKF_LOCK_SETTINGS", "maybe")
+
+    with pytest.raises(ConfigError, match="OKF_LOCK_SETTINGS must be one of"):
+        server.serve(classic_wiki, settings=Settings({}))
+
+
 def test_the_same_origin_page_may_change_settings(local: TestClient) -> None:
     assert local.post("/settings", json={"api_key": KEY}, headers={"origin": "http://localhost:8000"}).status_code == 200
 

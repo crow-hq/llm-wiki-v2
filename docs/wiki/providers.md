@@ -15,12 +15,22 @@ Later sources win:
    any file named by `OKF_CONFIG`), written by the web page's **Settings** and
    by `llmwiki2 setup`, readable by its owner only;
 3. `OKF_*` variables and the provider's key variable (and a `.env` file in the
-   current folder, for the CLI);
+   current folder, for the CLI: see below);
 4. `--bundle` and `--mode` on the command line.
 
 The CLI and `llmwiki2 serve` read all four. `Wiki.from_env()` reads only the
 environment: a program using the library is configured by that program. A
 field set by the environment or a flag shows as locked on the settings page.
+
+From `.env` the CLI takes only those variables, says on the terminal which it
+read and from where, and leaves out `OKF_CONFIG` and an address
+(`OKF_LLM_BASE_URL` and the others) that would receive a key of your
+environment: a folder you got from someone else must not choose where your keys
+go. It can still choose the model and the server your text goes to: the line on
+the terminal names that server, so read it, or delete the `.env`, before you use
+the wiki in such a folder. `llmwiki2 mcp` reads no `.env`, because the client starts it in whatever
+folder it is working in: set its variables in the client's configuration of the
+server, or use the settings file.
 
 Any web page you visit can send requests to a server on your machine, so the
 server refuses every cross-site request that changes something (a browser
@@ -32,15 +42,24 @@ The settings page can change settings only from the machine the server runs
 on: requests must come from a loopback address, name a loopback host (against
 DNS rebinding) and, from a browser, be same-origin (against other sites posting
 to it). Behind Docker every request comes from outside the container, so the
-page shows the settings from `.env` without changing them. Keys are never sent
+page shows the settings from `.env` without changing them. Behind a reverse proxy on the same machine every request looks
+local (nginx's default `proxy_pass http://127.0.0.1:8000` sends no forwarding header and rewrites `Host`, so a request through it looks local): set `OKF_LOCK_SETTINGS=1` and nobody can change the settings from the page,
+and have the proxy send the original `Host` and `X-Forwarded-For`. Keys are never sent
 back to the page, only their last four characters.
 
 Each model keeps, per provider, its key, model and address: switching the LLM
 to a local server and back to OpenRouter brings back the OpenRouter key and
 model (they wait under `"remembered"` in the settings file). A key only ever goes
 to the provider it was saved for, and is dropped when its server address
-changes. An OpenRouter key saved for either model serves both, at OpenRouter's
-own address.
+changes. This holds when `OKF_LLM_PROVIDER` or `OKF_CLASSIFIER_PROVIDER` names
+another provider than the file: the wiki uses what was saved for that one, the
+page and `setup` save for it, and the file goes on naming its own. It holds too
+when `OKF_LLM_BASE_URL`, `OKF_CLASSIFIER_BASE_URL` or `OKF_EMBEDDER_BASE_URL`
+names another address: give that server's key in the environment as well
+(`OKF_LLM_API_KEY` and the others), or type it on the page or in `setup` while the
+variable is set, and it is kept with that address, in place of the key and address
+the file had for that provider. An OpenRouter key saved for
+either model serves both, at OpenRouter's own address.
 
 Settings that leave a needed key out are refused, saying which key and where it
 goes: the LLM's when its provider takes one (OpenRouter, OpenAI, Gemini), and in

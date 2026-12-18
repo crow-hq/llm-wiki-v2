@@ -77,7 +77,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from llmw2.bundle import journal
+from llmw2.bundle import journal, links
 from llmw2.errors import WikiError
 
 log = logging.getLogger(__name__)
@@ -88,11 +88,18 @@ CONFLICTS_FILE = f"{JOURNAL_DIR}/conflicts"
 TRASH_DIR = f"{JOURNAL_DIR}/trash"
 GITIGNORE_FILE = f"{JOURNAL_DIR}/.gitignore"
 GITIGNORE_TEXT = "# written by llmw2: transient files of the bundle, never kept in git\n*\n!.gitignore\n"
+ASIDE = "aside"  # the start of the name of a folder that keeps the log and the trash of a section not undone whole
+ELSEWHERE = (
+    "an interrupted write changed files in a folder that is a link out of the wiki, and they were not put back. What they had is kept "
+    "here, in the trash next to this file: put them right, then delete this folder. The files are"
+)
+RAW = "raw"  # as llmw2.bundle.tree.RAW
 VERSION = 1
 UNDO_SIZE = 1 << 20  # the preallocated log; it grows, once, if a section needs more
 PREALLOCATED = sys.platform != "win32"  # tests set it to run the other format
 REPLACE_ATTEMPTS = 6  # as for a note: a reader may hold the file for a moment on Windows
 _BINARY = getattr(os, "O_BINARY", 0)
+_WINDOWS = os.name == "nt"  # tests set it to run the other rules
 
 
 class TxnUnsupported(WikiError, RuntimeError):
@@ -148,6 +155,108 @@ def _read(path: Path) -> bytes | None:
         if path.is_dir():  # Windows says so for a folder
             return None
         raise
+
+
+HIDDEN_FOLDERS = frozenset({".llmw2", ".archive"})  # the hidden folders the library writes in, at the top of a bundle
+HIDDEN_FILES = frozenset({".closed", ".filed"})  # the hidden files it marks a folder with
+
+
+def _written_by_us(parts: Sequence[str]) -> bool:
+    """Whether the library itself writes, through a transaction, a path made of `parts`: a part that starts with a dot is one of its own
+    hidden names (`.git` of the repository a wiki may be in, or one of its hooks, is not), and on Windows no part ends with a dot or a
+    space, which that system takes off, so that `.git.` is `.git`."""
+    last = len(parts) - 1
+    for i, part in enumerate(parts):
+        if _WINDOWS and part != part.rstrip(". "):
+            return False
+        if part.startswith(".") and not ((part in HIDDEN_FOLDERS and i == 0) or (part in HIDDEN_FILES and i == last)):
+            return False
+    return True
+
+
+def valid_rel(rel: object) -> bool:
+    """Whether `rel` is a path of the bundle as `Txn.rel` writes it and the library writes it: relative, posix, no empty, "." or ".."
+    part, no NUL, no hidden name but its own (`_written_by_us`); on Windows no colon (a drive, a stream) and no backslash (a separator
+    there, a character of a name elsewhere)."""
+    if not isinstance(rel, str) or not rel or "\0" in rel or (_WINDOWS and (":" in rel or "\\" in rel)):
+        return False
+    parts = rel.split("/")
+    return all(part not in ("", ".", "..") for part in parts) and _written_by_us(parts)
+
+
+def valid_trash_name(name: object) -> bool:
+    """Whether `name` is a bare file name, as the trash gives its files: no separator of any kind, no "..", no NUL, no colon on Windows."""
+    if not isinstance(name, str) or not name or ".." in name or "\0" in name or (_WINDOWS and ":" in name):
+        return False
+    return not any(c in name for c in ("/", "\\", os.sep, os.altsep or "/"))
+
+
+def _place(root: Path, rel: str) -> tuple[str, ...] | None:
+    """The parts of the place of `root / rel` below the place of `root`, through the links of the folders above it and its own (and what
+    the system makes of a name: a short name, a letter case); None if it is not inside."""
+    try:
+        return Path(os.path.realpath(root / rel)).relative_to(Path(os.path.realpath(root))).parts
+    except (OSError, ValueError):
+        return None
+
+
+def leads_outside(root: Path, rel: str) -> bool:
+    """Whether the place of `root / rel`, through the links of the folders above it and its own, is not inside the bundle."""
+    return _place(root, rel) is None
+
+
+def _strays(root: Path, name: str) -> bool:
+    """`leads_outside` for a file or a folder of the journal (`UNDO_FILE`, `TRASH_DIR`…), from `.llmw2` itself: a person may keep that
+    folder on another disk through a link, but nothing in it is a link out of it."""
+    own, _, rest = name.partition("/")
+    return leads_outside(root / own, rest)
+
+
+class _Vetter:
+    """What `recover` and `conflicts` accept of a log or a file that a bundle somebody else made can hold: a path of the bundle that
+    stays in it, a trash name that is a file name and a trash folder that stays in it. Each is decided once, and a refusal is said once.
+    `elsewhere`: the paths refused only because a link of the wiki leads them out of it, as a folder a person keeps on another disk."""
+
+    def __init__(self, root: Path, *, own: bool = False) -> None:
+        self.root = root
+        self.own = own  # the log was written by this process: what it wrote through a link is put back through it
+        self.elsewhere: list[str] = []
+        self._seen: dict[tuple[str, str], bool] = {}
+
+    def _decide(self, kind: str, value: object, ok: Callable[[], bool], what: str) -> bool:
+        key = (kind, repr(value))
+        if key not in self._seen:
+            self._seen[key] = good = ok()
+            if not good:
+                log.warning("the undo log names %s %r, which is not used: %s", kind, value, what)
+        return self._seen[key]
+
+    def path(self, rel: object) -> bool:
+        return self._decide(
+            "a path", rel, lambda: valid_rel(rel) and self._ours(str(rel)), "it is not a place inside the wiki that the library writes"
+        )
+
+    def _ours(self, rel: str) -> bool:
+        """Whether the place of `rel` after its links is inside the wiki and one the library writes (a link to `.git` is not). `.llmw2/`
+        and `raw/` may themselves be links to another disk: what is in the first, and a raw copy in the second, is the wiki's."""
+        top, _, rest = rel.partition("/")
+        if (place := _place(self.root, rel)) is not None:
+            return _written_by_us(place)
+        if self.own:
+            return True
+        if rest and (top == ".llmw2" or (top == RAW and links.RAW_NAME.fullmatch(rest))):
+            below = _place(self.root / top, rest)
+            return below is not None and _written_by_us((top, *below))  # a link there may lead to a `.git` beside it
+        self.elsewhere.append(rel)
+        return False
+
+    def trash(self, name: object) -> bool:
+        return self._decide(
+            "a trash file",
+            name,
+            lambda: valid_trash_name(name) and not _strays(self.root, f"{TRASH_DIR}/{name}"),  # the file too: it may be a link out
+            "it is not in the wiki's trash",
+        )
 
 
 def _fsync_fd(fd: int, *, full: bool = False) -> None:
@@ -746,7 +855,7 @@ class Txn:
                 seg.close()
             if fd is not None:
                 os.close(fd)
-        done = recover(self.root)
+        done = recover(self.root, own=True)
         self._empty_trash()
         return done
 
@@ -978,16 +1087,24 @@ def recover(
     *,
     on_conflict: Callable[[str, str], None] | None = None,
     on_committed: Callable[[Restored], None] | None = None,
+    own: bool = False,
 ) -> Restored:
     """Put the bundle back as an undo log says, then empty the log. The caller holds the bundle's lock.
 
     With a `commit` record in the log the section was done: the log is emptied and nothing else changes, except that a section that
     filed an entry of the journal (its commit carries the entry's id and what it did) has the `F` record written first, and durable,
     by `on_committed` (`file_committed` by default): the log is emptied only after, and if that fails the log stays for the next
-    call. Idempotent: if the process dies again in the middle, the next call starts over and finds what is already back in place."""
+    call. Idempotent: if the process dies again in the middle, the next call starts over and finds what is already back in place.
+
+    A log found on disk may come with a wiki somebody else made, so nothing outside the wiki is touched for it: when it names a file in
+    a folder that is a link elsewhere, the log and the trash are kept aside and `check` says where. `own`: the caller wrote the log."""
     root = Path(os.path.abspath(root))
     undo = root / UNDO_FILE
     report = Restored()
+    if _strays(root, UNDO_FILE):  # the log is a link to a file elsewhere: nothing of it is read, and it is not emptied
+        log.warning("the undo log of %s is a link that leads outside the wiki: it is left alone", root)
+        return report
+    vet = _Vetter(root, own=own)
     records = read_records(undo)
     if not records:
         if pending(root):  # nothing whole in it: a record torn as it was written, whose change was never made
@@ -1007,15 +1124,19 @@ def recover(
     for i, rec in enumerate(records):
         kind = rec.get("t")
         if kind == "decl":
-            for name in rec.get("new") or []:
-                paths.setdefault(name, _Path("new", i, declared=True))
-            for name, n in (rec.get("len") or {}).items():
-                paths.setdefault(name, _Path("len", i, size=int(n), declared=True))
-            for name, (trash_name, pre) in (rec.get("copy") or {}).items():
-                paths.setdefault(name, _Path("copy", i, trash=trash_name, pre=pre, declared=True))
+            new, lengths, copies = (rec.get(k) for k in ("new", "len", "copy"))
+            for name in new if isinstance(new, list) else []:
+                if vet.path(name):
+                    paths.setdefault(name, _Path("new", i, declared=True))
+            for name, n in (lengths if isinstance(lengths, dict) else {}).items():
+                if vet.path(name):
+                    paths.setdefault(name, _Path("len", i, size=int(n), declared=True))
+            for name, image in (copies if isinstance(copies, dict) else {}).items():
+                if vet.path(name) and isinstance(image, list) and len(image) == 2 and vet.trash(image[0]):
+                    paths.setdefault(name, _Path("copy", i, trash=image[0], pre=image[1], declared=True))
             continue
         rel = rec.get("p")
-        if not isinstance(rel, str):
+        if not isinstance(rel, str) or not vet.path(rel) or (kind in ("copy", "patch") and not vet.trash(rec.get("trash"))):
             continue
         one = paths.get(rel)
         if one is not None and one.declared and one.kind == "copy" and kind in ("copy", "len", "patch", "new"):
@@ -1070,11 +1191,26 @@ def recover(
         report.conflicts.append(f"{rel}: {why}")
         if on_conflict is not None:
             on_conflict(rel, why)
+    if vet.elsewhere:  # it cannot tell a folder a person keeps elsewhere from a trap: nothing there is touched, and nothing is lost
+        aside = _set_aside(root)
+        conflicts = {**conflicts, aside: f"{ELSEWHERE}: {', '.join(vet.elsewhere)}"}
+        report.conflicts.append(f"{aside}: {conflicts[aside]}")
+        log.warning("%s: %s", aside, conflicts[aside])
     if conflicts:
         _note_conflicts(root, conflicts)
     _truncate(undo)
     _clear_trash(root)
     return report
+
+
+def _set_aside(root: Path) -> str:
+    """Keep the undo log and the trash of a section that was not undone whole in a folder of their own; the path of the log in it."""
+    folder = f"{JOURNAL_DIR}/{ASIDE}-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}-{secrets.token_hex(2)}"
+    (root / folder).mkdir(parents=True)
+    _write_plain(root / folder / "undo", _read(root / UNDO_FILE) or b"")  # first: until the log is emptied, the next call starts over
+    if (root / TRASH_DIR).is_dir() and not _strays(root, TRASH_DIR):
+        shutil.copytree(root / TRASH_DIR, root / folder / "trash", symlinks=True)
+    return f"{folder}/undo"
 
 
 def _tail_is_ours(tail: bytes, adds: list[tuple[int, str | None]]) -> bool:
@@ -1199,7 +1335,7 @@ def wipe(root: Path) -> None:
     to nothing: the paths and titles of the sections before are gone from it, whatever their length was. The caller holds the bundle's
     lock with no section open (`Wiki.purge`, after its sections); the trash is emptied too."""
     undo = Path(root) / UNDO_FILE
-    data = _read(undo)
+    data = None if _strays(Path(root), UNDO_FILE) else _read(undo)  # a log that is a link elsewhere is not written over
     if data is not None:
         segment = data[:8] == journal.MAGIC
         used = len(data.rstrip(b"\0"))
@@ -1225,7 +1361,7 @@ def _discard(path: str | os.PathLike[str]) -> None:
     """Delete a file of the trash. One that is a copy made for the purpose (`.p`: the bytes a section overwrote in place, or the image of
     a file it overwrote and then rewrote) is zeroed and flushed first: deleting a file does not erase its blocks, and a file deleted with
     its zeros still in the page cache may never get them written. A hard link to a file that was replaced is only deleted."""
-    if str(path).endswith(".p"):
+    if str(path).endswith(".p") and not os.path.islink(path):  # a link is deleted, never written through
         with contextlib.suppress(OSError):
             size = os.stat(path).st_size
             fd = os.open(path, os.O_RDWR | _BINARY)
@@ -1258,6 +1394,8 @@ def sweep_trash(root: Path) -> None:
 def _clear_trash(root: Path) -> None:
     """The images kept for a section that is over (undone, or found done) are not needed."""
     trash = Path(root) / TRASH_DIR
+    if _strays(Path(root), TRASH_DIR):  # the folder is a link elsewhere: what is there is not the trash's
+        return
     with contextlib.suppress(OSError):
         for entry in os.scandir(trash):
             _discard(entry.path)
@@ -1266,6 +1404,9 @@ def _clear_trash(root: Path) -> None:
 def _note_conflicts(root: Path, conflicts: dict[str, str]) -> None:
     """Add the paths that were left alone to `.llmw2/journal/conflicts`, with the hash of what each held then."""
     ensure_journal_dir(root)
+    if _strays(root, CONFLICTS_FILE):
+        log.warning("the conflicts file of %s is a link that leads outside the wiki: it is not written", root)
+        return
     lines = []
     for rel, why in conflicts.items():
         lines.append(json.dumps({"p": rel, "why": why, "h": digest(_read(root / rel))}, ensure_ascii=True))
@@ -1279,12 +1420,15 @@ def conflicts(root: Path) -> list[tuple[str, str]]:
     """(path, why) for the paths a recovery left alone and nobody has changed since (a path edited after is settled)."""
     root = Path(root)
     found: dict[str, str] = {}
+    vet = _Vetter(root)
     data = _read(root / CONFLICTS_FILE) or b""
     for line in data.splitlines():
         try:
             rec = json.loads(line)
             rel, why, h = rec["p"], rec["why"], rec["h"]
         except (ValueError, KeyError, TypeError):
+            continue
+        if not vet.path(rel):
             continue
         if digest(_read(root / rel)) == h:
             found[rel] = why

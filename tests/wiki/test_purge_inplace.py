@@ -270,6 +270,7 @@ def test_a_crash_before_any_system_call_of_wiki_purge_leaves_it_as_before_or_as_
     done = run_purge_child(after, 0, fmt)
     assert done.returncode == 0, done.stderr
     total = int(done.stdout.strip().splitlines()[-1])
+    assert (two_memories / "red" / ".filed").is_file() and not (after / "red").exists()  # the folder the memory made goes with it
     assert total > 20 and digest(after) != before
     secret = purge_child.SECRET.encode()
     assert secret not in outside_the_journal(after) and purge_child.OTHER.encode() in outside_the_journal(after)
@@ -308,6 +309,8 @@ def test_a_crash_before_any_system_call_of_wiki_purge_leaves_it_as_before_or_as_
         wiki.close()
         if secret in all_bytes(work) or errors(check(work)) or (again is not None and again.sources and again.notes == []):
             return n, "the retry did not leave it purged"
+        if (work / "red").exists() or b"(red/index.md)" in all_bytes(work):  # the folder, its index entry and its log lines
+            return n, "the folder of the purged memory is left"
         return n, None
 
     with ThreadPoolExecutor(6) as pool:

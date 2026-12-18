@@ -46,7 +46,7 @@ from typing import Any, NamedTuple
 
 import yaml
 
-from llmw2.bundle import logfile, txn
+from llmw2.bundle import links, logfile, txn
 from llmw2.bundle.document import DELIMITER, OKFDocument, OKFDocumentError, read_bytes, read_frontmatter
 from llmw2.bundle.filelock import FileLock, WaitBudget
 from llmw2.bundle.files import SUFFIXES
@@ -66,8 +66,11 @@ from llmw2.bundle.tree import (
     arcs_remapped,
     arcs_without,
     dead_links_to_text,
+    device_safe,
     drop_links,
     drop_see_also,
+    is_raw,
+    is_remote,
     join_see_also,
     note_dir,
     parse_index,
@@ -90,10 +93,14 @@ from llmw2.errors import InputError, NoteChanged, WikiError
 log = logging.getLogger(__name__)
 
 ARCHIVE_DIR = ".archive"  # superseded versions of notes; hidden from the tree
+OWN_DIR = ".llmw2"  # the files of the library itself, none of them a document
 SYNC_DIR = ".llmw2/sync"  # the cursors of `sync`, one file per connector and account
 CACHE_FILE = ".llmw2/cache/classifier.sqlite"  # the classifier's answers, by the hash of the request (see llmw2.models.cache)
 LOCK_FILE = ".llmw2/lock"  # the lock across processes where there is no flock (Windows)
 PROPOSALS_FILE = ".llmw2/proposals.json"  # the queue of areas users propose (see llmw2.bundle.proposals)
+FILED = ".filed"  # the file that marks a folder made by filing a document, not by a person (hidden, as `.closed` is)
+# what a file manager or a sync client leaves in a folder: not a person's file, it does not keep a folder from going with its notes
+SYSTEM_FILES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 REPLACE_ATTEMPTS = 6  # about 0.3 s in all: long enough for a reader to close the file it was reading
 AUTHOR_MAX = 60  # characters of an author's name in a log line
 LINK_PREFILTER = 50  # notes deleted at once up to which only the notes naming their files are checked for links to them
@@ -197,6 +204,7 @@ def _entry(title: str, link: str, text: str) -> str:
     """One OKF index / See-also line: `* [Title](link) - text`."""
     title = " ".join(title.split()).replace("[", "(").replace("]", ")")
     text = " ".join(text.split())
+    link = logfile.single_line(link)
     return f"* [{title}]({link})" + (f" - {text}" if text else "")
 
 
@@ -242,6 +250,7 @@ class Deleted:
 
     notes: list[str] = field(default_factory=list)  # bundle paths of the notes deleted
     folders: list[str] = field(default_factory=list)  # labels of the folders deleted, subfolders included
+    left: list[str] = field(default_factory=list)  # folders of a purge that could not be removed: empty, their name is all that is left
     sources: list[str] = field(default_factory=list)  # raw copies that no remaining note cites ("/raw/…")
     archived: list[str] = field(default_factory=list)  # archived versions of the notes deleted ("/.archive/…")
     unlinked: list[str] = field(default_factory=list)  # remaining notes that lost a link to what went
@@ -299,6 +308,10 @@ class WikiStore:
         # whether two notes may stay linked: set by a wiki that limits its links (`link_scope`), so that a note which changes
         # area loses the See-also entries that no longer fit; None: every link stays
         self.link_reach: Callable[[Note, Note], bool] | None = None
+        if (stray := links.stray(self.root / OWN_DIR)) is not None:  # what is in it is written, emptied and deleted with no other look
+            raise InputError(f"{stray} is a link that leads out of the wiki's own files: delete the link to open this wiki")
+        self._folders = links.Folders(self.root)  # which folders of the bundle lead outside it (a raw copy in one is not read)
+        self._skipped: set[str] = set()  # the notes that are links to something that is not a note, said once
         self._formats: dict[str, tuple[int, str]] = {}  # raw copy name -> (its modification time, the kind of file it was made from)
 
     # -- reading --------------------------------------------------------------
@@ -656,8 +669,10 @@ class WikiStore:
                 with contextlib.suppress(FileNotFoundError):  # gone since the listing
                     folder.subfolders.append(self._load_folder(Path(entry.path), child_rel, descriptions.get(name, ""), folder, seen))
             elif name.endswith(".md") and name not in (INDEX, LOG):
-                stamp = stamp_of(st)
                 where = entry.path
+                if entry.is_symlink() and not self._note_followed(where):
+                    continue
+                stamp = stamp_of(st)
                 if self._depth:
                     known = prior.get(where)
                     if known is not None and known.stamp and same_stamp(known.stamp, stamp) and where not in self._recent:
@@ -817,6 +832,8 @@ class WikiStore:
                     if stat.S_ISDIR(mode):
                         subs.append((entries[name].path, child))
                     elif name.endswith(".md") and name not in (INDEX, LOG):
+                        if entries[name].is_symlink() and not self._note_followed(entries[name].path):
+                            continue
                         notes.append(name)
                         rels.append(child)
                 kept = kept_dirs[path] = (listed, notes, subs, rels, None, None)
@@ -877,6 +894,21 @@ class WikiStore:
                 ok = tracked and kept[0] == before and self._dirs.get(key) is kept
                 self._dirs[key] = (_mtime(directory), True, kept[2]) if ok else (STALE, False, kept[2])
 
+    def _note_followed(self, where: str) -> bool:
+        """Whether a note that is a link is read: it leads to a `.md` file (a person may link a note into the wiki). Another target is
+        skipped, with one warning."""
+        if links.note_link(where):
+            return True
+        if where not in self._skipped:
+            self._skipped.add(where)
+            links.warn_skipped(where, "a link to a file that is not a note")
+        return False
+
+    def _not_through_link(self, path: Path) -> None:
+        """InputError for `log.md` or an `index.md` that is a link leading outside the bundle: a write in place would go through it."""
+        if os.path.islink(path) and not links.inside(self.root, path):
+            raise InputError(f"{path.name} is a link that leads outside the wiki: it is not written")
+
     def _stale(self, *directories: Path) -> None:
         """A write the session does not follow was made in these folders (all of them if none is named): list them again."""
         with self._session_guard:
@@ -886,15 +918,20 @@ class WikiStore:
 
     def read(self, rel: str) -> Note:
         """The note or raw source at a bundle path; InputError for anything that is not one."""
-        root = self.root.resolve()
-        path = (root / rel.strip().lstrip("/")).resolve()
-        if not path.is_relative_to(root) or path.suffix != ".md" or path.name in (INDEX, LOG):
+        if is_remote(rel.strip()):  # decided on the text: resolving a path off this machine would reach out to it
+            raise InputError(f"not a wiki document: {rel}")
+        root, rel = self.root.resolve(), rel.strip().lstrip("/")
+        path = (root / rel).resolve()
+        elsewhere = not path.is_relative_to(root)
+        if elsewhere and not (is_raw(f"/{rel}") and self._folders.holds(self.root / rel)):  # a raw/ kept on another disk is the wiki's
+            raise InputError(f"not a wiki document: {rel}")
+        if path.suffix != ".md" or path.name in (INDEX, LOG):
             raise InputError(f"not a wiki document: {rel}")
         if not path.is_file():
             raise FileNotFoundError(rel)
         stamp = stamp_of(path.stat())
         doc = OKFDocument.read(path)
-        return Note(path, path.relative_to(root).as_posix(), doc.frontmatter, doc.body, stamp=stamp)
+        return Note(path, rel if elsewhere else path.relative_to(root).as_posix(), doc.frontmatter, doc.body, stamp=stamp)
 
     def note_at(self, rel: str) -> Note | None:
         """The note at a bundle path as `load` would give it, with no folder: from what this process parsed of its file if the file did
@@ -905,7 +942,11 @@ class WikiStore:
             return None
         where = os.path.join(self.root, *parts)
         try:
-            st = os.stat(where)
+            st = os.lstat(where)  # a file that is not a link costs no more than `stat`
+            if stat.S_ISLNK(st.st_mode):
+                if not self._note_followed(where):
+                    return None
+                st = os.stat(where)
         except OSError:  # gone: what was parsed of it is of no use any more
             with self._session_guard:
                 self._parsed.pop(where, None)
@@ -927,13 +968,22 @@ class WikiStore:
     # -- writing --------------------------------------------------------------
 
     def create_folder(
-        self, parent: Folder, name: str, description: str, mark: str = "", *, log_it: bool = True, routable: bool = True
+        self,
+        parent: Folder,
+        name: str,
+        description: str,
+        mark: str = "",
+        *,
+        log_it: bool = True,
+        routable: bool = True,
+        filed: bool = False,
     ) -> tuple[Folder, bool]:
         """Create `parent/name` and list it in the parent's index; (folder, created).
 
         A sibling with the same slug is reused instead of duplicated. `mark` ends the log line (", by plan"); with
         `log_it` false the caller writes the log line. With `routable` false the folder is closed to automatic filing
-        (see `set_routable`).
+        (see `set_routable`). With `filed` the folder is marked as made by filing a document (`FILED`): its name and description come
+        from that document, so a purge of the document takes the folder with it once no note is left in it.
         """
         name = slugify(name, max_len=40, fallback="topics")
         if parent.is_root and name == RAW:
@@ -945,6 +995,8 @@ class WikiStore:
         held = self._holds(parent)
         with self._writing(parent.path, tracked=held):
             txn.mkdir(folder.path, parents=True, exist_ok=True)
+            if filed:
+                write_atomic(folder.path / FILED, _made_with(rel, folder.description))
             parent.subfolders.append(folder)
             if held:
                 self._loose.setdefault(str(parent.path), []).append(folder)
@@ -967,8 +1019,15 @@ class WikiStore:
             raise InputError("the root folder cannot be closed")
         if folder.routable != value:
             self._mark_closed(folder, not value)
+            self._unmark(folder)
             self.append_log("Reopened folder" if value else "Closed folder", "to automatic filing", f"{folder.rel}/{INDEX}", folder.label)
         return folder
+
+    def _unmark(self, folder: Folder) -> None:
+        """A person's act on a folder (a description, closing or opening it, merging into it): it is no longer the filing's, and a purge
+        leaves it where it is."""
+        with self._writing(folder.path, tracked=self._holds(folder)):
+            txn.unlink(folder.path / FILED, missing_ok=True)
 
     def _mark_closed(self, folder: Folder, closed: bool) -> None:
         marker = folder.path / CLOSED
@@ -1201,16 +1260,26 @@ class WikiStore:
                 texts.append(bodies[resource])
                 continue
             path = self.root / resource.lstrip("/")
+            if not self._folders.holds(path):
+                continue
             with contextlib.suppress(OSError, OKFDocumentError):
                 texts.append(OKFDocument.read(path).body)
                 if bodies is not None:
                     bodies[resource] = texts[-1]
         return "\n\n".join(texts) or note.full_text()
 
+    def _raw_paths(self) -> list[Path]:
+        """The files of the raw copies, by name."""
+        try:
+            with os.scandir(self.root / RAW) as listing:
+                return sorted(Path(e.path) for e in listing if e.name.endswith(".md") and self._folders.holds(e.path, link=e.is_symlink()))
+        except OSError:
+            return []
+
     def raw_copies(self) -> list[tuple[dict[str, Any], str]]:
         """Every raw copy as (frontmatter, text), oldest first. One that cannot be read is left out."""
         found = []
-        for path in sorted((self.root / RAW).glob("*.md")):
+        for path in self._raw_paths():
             with contextlib.suppress(OSError, OKFDocumentError):
                 doc = OKFDocument.read(path)
                 found.append((doc.frontmatter, doc.body))
@@ -1221,7 +1290,7 @@ class WikiStore:
         filed under, when the wiki reads that kind of file. A copy whose name has none (pasted text, a URL) is left out. Each copy's
         frontmatter is read again only when its file changed."""
         found: dict[str, str] = {}
-        for path in (self.root / RAW).glob("*.md"):
+        for path in self._raw_paths():
             with contextlib.suppress(OSError, OKFDocumentError):
                 mtime = path.stat().st_mtime_ns
                 held = self._formats.get(path.name)
@@ -1288,6 +1357,8 @@ class WikiStore:
     def raw_event_at(self, raw: str) -> str | None:
         """The `event_at` a raw copy ("/raw/…") was saved with, if it has one."""
         with contextlib.suppress(OSError, OKFDocumentError):
+            if not self._folders.holds(self.root / raw.lstrip("/")):
+                return None
             value = OKFDocument.read(self.root / raw.lstrip("/")).frontmatter.get("event_at")
             return str(value) if value else None
         return None
@@ -1298,6 +1369,8 @@ class WikiStore:
         if not raw.startswith(f"/{RAW}/") or ".." in raw:
             return None
         with contextlib.suppress(OSError, OKFDocumentError):
+            if not self._folders.holds(self.root / raw.lstrip("/")):
+                return None
             value = read_frontmatter(self.root / raw.lstrip("/")).get("event_day")
             return str(value)[:10] if value else None
         return None
@@ -1312,6 +1385,8 @@ class WikiStore:
         if name is None or ".." in raw:
             return None
         with contextlib.suppress(OSError, OKFDocumentError):
+            if not self._folders.holds(self.root / raw.lstrip("/")):
+                return None
             fm = read_frontmatter(self.root / raw.lstrip("/"))
             origin = fm.get("origin")
             if isinstance(origin, dict) and origin.get("modified"):
@@ -1370,7 +1445,10 @@ class WikiStore:
 
     def read_raw(self, resource: str) -> tuple[dict[str, Any], str]:
         """The frontmatter and the text of a raw copy ("/raw/…")."""
-        doc = OKFDocument.read(self.root / resource.lstrip("/"))
+        path = self.root / resource.lstrip("/")
+        if not self._folders.holds(path):
+            raise InputError(f"not a wiki document: {resource}")
+        doc = OKFDocument.read(path)
         return doc.frontmatter, doc.body
 
     def purge_notes(
@@ -1378,16 +1456,117 @@ class WikiStore:
     ) -> Deleted:
         """Delete `notes` and every raw copy in `raws` (cited or not), with the archived versions of the notes and the ones
         citing a raw copy of `raws`. The raw copies in `keep` stay even if no note cites them. Nothing is written to the log. `kept`: as
-        for `_delete`, the notes that may link to the notes or cite their raw copies, in place of the tree."""
+        for `_delete`, the notes that may link to the notes or cite their raw copies, in place of the tree. The folders that go with the
+        notes (`vacated`) are deleted too, in the same section, and their paths are in `Deleted.folders`."""
+        gone = self.vacated(notes)
+        for rel in gone:
+            if rel.rpartition("/")[0] not in gone:
+                _writable(self.root / rel)  # before the notes go and their folders' indexes are written again
         deleted = self._delete(root, notes, [], keep=keep, drop=raws, kept=kept)
+        left = self._remove_folders(gone)
+        deleted.folders = [f"/{rel}" for rel in gone if rel not in left]
+        deleted.left = [f"/{rel}" for rel in left]
         self.remove_raws(raws, deleted)
         return deleted
+
+    def vacated(self, notes: Iterable[Note]) -> list[str]:
+        """The folders (as paths without the slash) that go with `notes`, each before the folders it holds: those made by filing a
+        document (`FILED`) that hold nothing else once the notes are gone, with every folder below them. A folder a person made or
+        described, one with a note of another document, one with any other file, and every folder an earlier version made (nothing
+        says a person did not) stays. Reads only the folders of the notes and those above them, up to the first that stays."""
+        gone = {n.rel for n in notes}
+        memo: dict[str, bool] = {}
+        described: dict[str, dict[str, str]] = {}
+        found: list[str] = []
+        for rel in dict.fromkeys(note_dir(r) for r in sorted(gone)):
+            top = ""
+            while rel and self._vacant(rel, gone, memo, described):
+                top, rel = rel, rel.rpartition("/")[0]
+            if top and top not in found:
+                found += [top, *self._below(top)]
+        return found
+
+    def _vacant(self, rel: str, gone: Collection[str], memo: dict[str, bool], described: dict[str, dict[str, str]]) -> bool:
+        """Whether the folder at `rel` was made by filing, is as it was made (named and described as the filing did: its mark holds a
+        hash of both, none for a mark with no content), and holds only notes of `gone`, system files, and subfolders that are so too.
+        `described`: the descriptions in each index read so far."""
+        if rel not in memo:
+            memo[rel] = False  # a folder that cannot be read stays
+            path = self.root / rel
+            try:
+                made = (path / FILED).read_text(encoding="utf-8").strip() if (path / FILED).is_file() else None
+                if made is not None and self._as_made(rel, made, described):
+                    with os.scandir(path) as listing:
+                        memo[rel] = all(
+                            self._vacant(f"{rel}/{e.name}", gone, memo, described)
+                            if e.is_dir(follow_symlinks=False)
+                            else f"{rel}/{e.name}" in gone or _is_system_file(e.name)
+                            for e in listing
+                            if e.name not in (INDEX, CLOSED, FILED)
+                        )
+            except (OSError, UnicodeDecodeError):
+                pass
+        return memo[rel]
+
+    def _as_made(self, rel: str, made: str, described: dict[str, dict[str, str]]) -> bool:
+        """Whether the hash `made` (empty: none kept) is that of the folder's path and the description its parent's index gives it."""
+        if not made:
+            return True
+        up, _, name = rel.rpartition("/")
+        if up not in described:
+            described[up] = _descriptions(self.root / up if up else self.root)
+        return made == _made_with(rel, described[up].get(name, ""))
+
+    def _below(self, rel: str) -> list[str]:
+        """The folders under `rel`, each before the folders it holds."""
+        found: list[str] = []
+        with os.scandir(self.root / rel) as listing:
+            for entry in sorted(listing, key=lambda e: os.path.normcase(e.name)):
+                if entry.is_dir(follow_symlinks=False):
+                    found += [f"{rel}/{entry.name}", *self._below(f"{rel}/{entry.name}")]
+        return found
+
+    def _remove_folders(self, rels: Collection[str]) -> list[str]:
+        """Delete the folders at `rels` (a folder with the ones below it) once their notes are deleted, and write again the index of the
+        parent of each, as its own listing gives it, without the entries of these. The paths of those that could not be removed (a folder
+        another program holds open, one the system does not let go): their files are deleted all the same, and their entries are not
+        in the index; the folder itself stays, empty, and its name is all that is left of it."""
+        tops = [rel for rel in rels if rel.rpartition("/")[0] not in rels]  # the others go with the folder above
+        for rel in tops:
+            self._remove_tree(self.root / rel)
+        left = [rel for rel in rels if (self.root / rel).exists()]
+        self._stale()  # whatever goes, the kept folders are listed again
+        for up in dict.fromkeys(rel.rpartition("/")[0] for rel in tops):
+            if (parent := self.folder_at(up)) is not None:
+                parent.subfolders = [f for f in parent.subfolders if f.rel not in left]
+                self.write_index(parent)
+        return left
+
+    @staticmethod
+    def _remove_tree(top: Path) -> None:
+        """`txn.rmtree` that never fails: each file and folder is recorded, then deleted; one that cannot be (after the read-only mark
+        some synchronisation clients set is cleared, and a try again) is left, and the others go. The section is undone as for `rmtree`."""
+        section = txn.current()
+        for folder, _, files in os.walk(top, topdown=False):
+            for name in files:
+                path = Path(folder) / name
+                if section is None:
+                    _free(path, path.unlink)
+                    continue
+                try:
+                    section.before_remove(path)
+                except OSError:  # another program holds it: its image cannot be kept, so it stays
+                    continue
+                _free(path, path.unlink)
+            if section is not None:
+                section.before_rmdir(folder)
+            _free(Path(folder), Path(folder).rmdir)
 
     def remove_raws(self, raws: Iterable[str], deleted: Deleted) -> None:
         """Delete these raw copies ("/raw/…") that are still there, and say so in `deleted.sources`."""
         for resource in raws:
             path = self.root / resource.lstrip("/")
-            if path.is_file():
+            if path.is_file() and self._folders.holds(path):
                 txn.unlink(path)
                 deleted.sources.append(resource)
         deleted.sources = list(dict.fromkeys(deleted.sources))
@@ -1408,6 +1587,7 @@ class WikiStore:
         wanted = [n for n in dict.fromkeys(names) if n]
         if not wanted or not path.exists():
             return 0
+        self._not_through_link(path)
         data = read_bytes(path)
         try:
             data.decode("utf-8")
@@ -1508,6 +1688,7 @@ class WikiStore:
                 return
             if show_notes and current is not None and (add := self._missing_entries(current, prefix + "# Notes\n\n", entries)) is not None:
                 if add:
+                    self._not_through_link(path)
                     txn.append(path, add)
                 return
             write_atomic(path, text)
@@ -1533,9 +1714,11 @@ class WikiStore:
         that is added when the day (UTC) is not the day of the last heading; inside `authored`, the line ends with ` · by <author>`.
         A log of 1.0.5 or earlier is first turned around. Nothing of the log is read or rewritten: a line costs its own bytes."""
         path = self.root / LOG
+        self._not_through_link(path)
         entry = f"* **{verb}**: " + " - ".join(p for p in (f"[{link_title or link}]({link})" if link else "", text) if p)
         if (author := _author.get()) is not None:
             entry += f" · by {author}"
+        entry = logfile.single_line(entry)  # a line break in a title or a name would forge another line of the log
         if not path.exists():
             write_atomic(path, logfile.TITLE + "\n")
         tail = self._log
@@ -1690,6 +1873,7 @@ class WikiStore:
                 doc.frontmatter["archived_from"] = f"/{remap(was)}"
                 write_atomic(path, doc.serialize())
         moved.description = description
+        self._unmark(moved)  # a person moved it
         assert moved.parent is not None
         self.write_index(moved.parent)
         self._prune_links(inside)
@@ -1718,8 +1902,9 @@ class WikiStore:
         source_folder, target_folder = root.find(src), root.find(dst)
         assert source_folder is not None and target_folder is not None
         plan(source_folder, target_folder)
+        self._unmark(target_folder)
         self.move_notes(moves, mark=True, root=root)
-        left = [p for p in (self.root / src).rglob("*") if p.is_file() and p.name not in (INDEX, CLOSED)]
+        left = [p for p in (self.root / src).rglob("*") if p.is_file() and p.name not in (INDEX, CLOSED, FILED)]
         if left:  # something that is not a note: the folder stays
             raise InputError(f"/{src} still holds a file that is not a note ({left[0].name}): move or delete it by hand")
         self._stale()
@@ -1818,6 +2003,7 @@ class WikiStore:
         if not text:
             raise InputError("a folder needs a description: one line saying what belongs in it")
         folder.description = text
+        self._unmark(folder)  # a person's words now
         self.write_index(folder.parent)
         self.append_log("Described folder", text, f"{folder.rel}/{INDEX}", folder.label)
         return folder
@@ -1956,7 +2142,7 @@ class WikiStore:
             (resource, path)
             for resource in dict.fromkeys(r for n in notes for r in _raw_sources(n))
             if resource not in cited
-            and (path := (self.root / resource.lstrip("/")).resolve()).parent == (self.root / RAW).resolve()
+            and (path := self.root / resource.lstrip("/")).resolve().parent == (self.root / RAW).resolve()  # unresolved, for the undo log
             and path.is_file()
         ]
         archived = self.archived_of(gone, drop)
@@ -1996,6 +2182,7 @@ class WikiStore:
 
     def unique_slug(self, folder: Folder, slug: str, reserved: Iterable[str] = ()) -> str:
         taken = set(reserved)
+        slug = device_safe(slug)
         candidate, n = slug, 2
         while (folder.path / f"{candidate}.md").exists() or candidate in taken:
             candidate, n = f"{slug}-{n}", n + 1
@@ -2090,6 +2277,38 @@ def _in_place(folder: Folder, added: list[Note | Folder]) -> bool:
     return True
 
 
+def _made_with(rel: str, description: str) -> str:
+    """What the mark of a folder made by filing holds: a hash of its path and description, never a word of either."""
+    return hashlib.sha256(f"{rel}\n{description}".encode()).hexdigest()[:16]
+
+
+def _free(path: Path, act: Callable[[], object]) -> bool:
+    """`act` (a delete of `path`), once more after its read-only mark is cleared; False when it cannot be done."""
+    for attempt in range(2):
+        try:
+            act()
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if attempt == 0:
+                with contextlib.suppress(OSError):
+                    os.chmod(path, 0o700 if path.is_dir() else 0o600)
+    return False
+
+
+def _writable(top: Path) -> None:
+    """Clear the read-only mark of a folder and of what is in it (some synchronisation clients set it): it is about to be deleted."""
+    for folder, _, files in os.walk(top):
+        for path in [Path(folder), *(Path(folder) / name for name in files)]:
+            with contextlib.suppress(OSError):
+                os.chmod(path, 0o700 if path.is_dir() else 0o600)
+
+
+def _is_system_file(name: str) -> bool:
+    return name.lower() in SYSTEM_FILES or name.startswith("._")
+
+
 def _descriptions(path: Path) -> dict[str, str]:
     """The descriptions of a folder's subfolders, by name, from its index.md (none without one)."""
     found: dict[str, str] = {}
@@ -2111,7 +2330,7 @@ def raw_sources(frontmatter: dict[str, Any]) -> list[str]:
     return [
         str(s["resource"])
         for s in (sources if isinstance(sources, list) else [])
-        if isinstance(s, dict) and str(s.get("resource", "")).startswith(f"/{RAW}/")
+        if isinstance(s, dict) and is_raw(s.get("resource"))
     ]
 
 

@@ -40,7 +40,7 @@ _FUNCTION_SETS = {name: frozenset(text.split()) for name, text in _FUNCTION_WORD
 _LANGUAGE_CHARS = 20_000
 MIN_HITS = 2
 _LETTERS = re.compile(r"[^\W\d_]+")
-_ADDRESS = re.compile(r"\S+@\S+|(?:https?://|www\.)\S+")  # "com" of an address is not Portuguese
+_ADDRESS = re.compile(r"(?<!\S)\S+@\S+|(?:https?://|www\.)\S+")  # "com" of an address is not Portuguese
 
 
 def language_of(text: str) -> str | None:
