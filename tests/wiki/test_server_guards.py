@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-import re
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -197,11 +197,17 @@ def test_a_refused_request_carries_the_security_headers_too(classic_wiki: Wiki) 
 
 
 def test_the_page_has_no_inline_script_or_handler_for_the_policy_to_block(client: TestClient) -> None:
-    page = client.get("/").text
+    tags: list[tuple[str, dict[str, str | None]]] = []
 
-    scripts = re.findall(r"<script\b([^>]*)>", page)
-    assert scripts and all("src=" in attributes for attributes in scripts)  # a script of this server, never inline
-    assert re.search(r"\son[a-z]+=", page) is None
+    class Tags(HTMLParser):
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            tags.append((tag, dict(attrs)))
+
+    Tags().feed(client.get("/").text)
+
+    scripts = [attributes for tag, attributes in tags if tag == "script"]
+    assert scripts and all(attributes.get("src") for attributes in scripts)  # a script of this server, never inline
+    assert [name for _, attributes in tags for name in attributes if name.startswith("on")] == []
     assert client.get("/web/lit.js").status_code == 200  # the one that runs before the first paint
 
 

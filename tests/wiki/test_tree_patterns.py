@@ -97,14 +97,14 @@ def test_a_note_with_many_code_spans_and_many_links_is_not_read_in_the_product_o
 @pytest.mark.parametrize("name", sorted(OLD))
 def test_a_long_run_costs_time_in_proportion_to_its_size(name: str, unit: str) -> None:
     pattern = OLD[name][0]
-    text = unit * (200_000 // len(unit))
+    text = unit * (50_000 // len(unit))  # under a second; the old patterns take ten or more
     started = time.perf_counter()
 
     for start in ("", "\n", "x"):
         list(pattern.finditer(start + text))
-    list(check._LINK.finditer(text))
+        list(check._LINK.finditer(start + text))
 
-    assert time.perf_counter() - started < 10
+    assert time.perf_counter() - started < 5
 
 
 @pytest.mark.parametrize("unit", ["1-", "1.", " ", "\n", "a", "[ ", "."])

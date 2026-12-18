@@ -55,7 +55,8 @@ _SPLIT_LINE = re.compile(r"^\* \*\*" + SPLIT_VERB + r"\*\*: \[[^\]]*\]\((?P<fold
 
 
 # what a reader that splits lines (`str.splitlines`) takes for the end of one, and the other control characters, a tab excepted
-_BREAKS = re.compile("[\x00-\x08\x0a-\x1f\x7f-\x9f\N{LINE SEPARATOR}\N{PARAGRAPH SEPARATOR}]+")
+_CONTROLS = "".join(chr(c) for c in (*range(0x20), *range(0x7F, 0xA0), 0x2028, 0x2029) if chr(c) != "\t")
+_BREAKS = re.compile(f"[{_CONTROLS}]+")
 
 
 def single_line(text: str) -> str:
