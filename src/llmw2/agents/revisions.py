@@ -23,7 +23,16 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Literal
 
 from llmw2.agents.data import NoteDraft, Source
-from llmw2.agents.steps_classic import _paragraphs, _sentence_changes, _sentences, _shingles, _units, incoming_values
+from llmw2.agents.steps_classic import (
+    _TOKEN,
+    _UNSPACED,
+    _paragraphs,
+    _sentence_changes,
+    _sentences,
+    _shingles,
+    _units,
+    incoming_values,
+)
 from llmw2.bundle.document import OKFDocument
 from llmw2.bundle.store import ARCHIVE_DIR, body_hash
 from llmw2.bundle.tree import Note, is_raw
@@ -65,6 +74,7 @@ STILL_MIN = 0.3  # the classifier's confidence that a sentence of the old body s
 HISTORY_MIN = 0.5  # the probability that a question asks about an earlier version, above which the archive is read
 CHANGES_MAX_LINES = 60
 KEPT_MAX_CHARS = 8_000
+CHANGE_MAX_WORDS = 6  # a longer replacement is a rewriting, not a value that changed
 IDENTITY_SHOWN = 40  # most value changes the identity question reads
 OPENING_CHARS = 1_200
 SENTENCE_MAX = 400
@@ -97,7 +107,11 @@ _MONTHS = (
     "January|February|March|April|May|June|July|August|September|October|November|December"
     "|gennaio|febbraio|marzo|aprile|maggio|giugno|luglio|agosto|settembre|ottobre|novembre|dicembre"
 )
-_DATE = re.compile(rf"\b\d{{1,2}} (?:{_MONTHS}) \d{{4}}\b|\b(?:{_MONTHS}) \d{{1,2}}, \d{{4}}\b", re.IGNORECASE)
+_DATE = re.compile(
+    rf"\b\d{{1,2}} (?:{_MONTHS}) \d{{4}}\b|\b(?:{_MONTHS}) \d{{1,2}}, \d{{4}}\b"
+    r"|\d{4}年\d{1,2}月(?:\d{1,2}日)?",
+    re.IGNORECASE,
+)
 
 
 def normalize_name(text: str) -> str:
@@ -136,14 +150,25 @@ def _same_name(ref: dict[str, object], source: Source) -> str:
     return ""
 
 
-def same_document(ctx: StepContext, note: Note, source: Source) -> tuple[str, str] | None:
-    """The cited raw copy the source revises (resource, body of the copy), or None: then the source is merged."""
+def _same_file(copy: OKFDocument, source: Source) -> bool:
+    """Whether a raw copy was read from the source's own file: the same origin key or, with no origin, the same resource."""
+    origin = copy.frontmatter.get("origin")
+    if source.origin is not None or origin is not None:
+        ours = source.origin
+        return isinstance(origin, dict) and ours is not None and all(origin.get(k) == getattr(ours, k) for k in ("source", "account", "id"))
+    return bool(source.resource) and copy.frontmatter.get("resource") == source.resource
+
+
+def same_document(ctx: StepContext, note: Note, source: Source, *, section: bool = False) -> tuple[str, str] | None:
+    """The cited raw copy the source revises (resource, body of the copy), or None: then the source is merged.
+
+    `section`: the merge could only add the source as a section. See `revise`."""
     if ctx.cfg.revisions != "replace":
         return None
 
     def no(reason: str, decider: Literal["code", "classifier"] = "code") -> None:
-        ctx.decide("revise", decider, f"merge: {reason}")
-        log.info("revise: %s is merged, not replaced: %s", note.rel, reason)
+        ctx.decide("revise", decider, f"{'section' if section else 'merge'}: {reason}")
+        log.info("revise: %s is %s, not replaced: %s", note.rel, "given a section" if section else "merged", reason)
 
     generated = note.frontmatter.get("generated")
     saved = generated.get("body_hash") if isinstance(generated, dict) else None
@@ -160,9 +185,12 @@ def same_document(ctx: StepContext, note: Note, source: Source) -> tuple[str, st
         if why := _same_name(ref, source):
             no(f"a source of the note is another document: {why}")
             return None
+    if section and not all(_same_file(OKFDocument.read(p), source) for p in paths):
+        no("a source of the note is not an earlier version of the same file")
+        return None
     old = OKFDocument.read(paths[-1]).body
     new_in_old, old_in_new = containment(old, source.text)
-    if new_in_old < NEW_IN_OLD or old_in_new < OLD_IN_NEW:
+    if new_in_old < NEW_IN_OLD or old_in_new < (NEW_IN_OLD if section else OLD_IN_NEW):
         no(f"the source does not contain the latest copy enough ({new_in_old:.2f}, {old_in_new:.2f})")
         return None
     resource = str(refs[-1]["resource"])
@@ -196,19 +224,36 @@ def _is_value(words: list[str]) -> bool:
     return any(c.isdigit() for w in words for c in w) or any(w[:1].isupper() for w in words)
 
 
+def _replaced(before: list[str], after: list[str]) -> list[tuple[int, int, int, int]]:
+    """The short replacements of a value, as word ranges of the two texts. Two of them with one unspaced character between, as
+    the year and the month of 2026年3月, are one."""
+    found: list[tuple[int, int, int, int]] = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
+        if tag != "replace" or max(i2 - i1, j2 - j1) > CHANGE_MAX_WORDS or not _is_value([*before[i1:i2], *after[j1:j2]]):
+            continue
+        if found:
+            a1, a2, b1, b2 = found[-1]
+            near = i1 - a2 == j1 - b2 == 1 and re.fullmatch(f"[{_UNSPACED}]", before[a2])
+            if near and max(i2 - a1, j2 - b1) <= CHANGE_MAX_WORDS:
+                found[-1] = (a1, i2, b1, j2)
+                continue
+        found.append((i1, i2, j1, j2))
+    return found
+
+
 def value_changes(old: str, new: str) -> list[tuple[str, str, str]]:
     """(old words, new words, the new sentence) for each short word-level replacement of a figure or a name."""
     found: list[tuple[str, str, str]] = []
     for change in _sentence_changes(old, new):
         if not change.before:
             continue
-        before, after = change.before.split(), change.after.split()
+        old_line, new_line = " ".join(change.before.split()), " ".join(change.after.split())
+        before, after = list(_TOKEN.finditer(old_line)), list(_TOKEN.finditer(new_line))
         sentences = [" ".join(s.split()) for s in _sentences([change.after])]
-        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes():
-            if tag != "replace" or i2 - i1 > 6 or j2 - j1 > 6 or not _is_value([*before[i1:i2], *after[j1:j2]]):
-                continue
-            was, now = " ".join(before[i1:i2]).strip(",.:;"), " ".join(after[j1:j2]).strip(",.:;")
-            sentence = next((s for s in sentences if now in s), " ".join(change.after.split()))
+        for i1, i2, j1, j2 in _replaced([m.group() for m in before], [m.group() for m in after]):
+            was = old_line[before[i1].start() : before[i2 - 1].end()].strip(",.:;")
+            now = new_line[after[j1].start() : after[j2 - 1].end()].strip(",.:;")
+            sentence = next((s for s in sentences if now in s), new_line)
             found.append((was, now, sentence[:SENTENCE_MAX]))
     return found
 
@@ -231,7 +276,7 @@ def removed_strings(old: str, new: str) -> set[str]:
 
 
 def _words(text: str) -> set[str]:
-    return set(re.findall(r"\w+", text.lower()))
+    return set(re.findall(rf"[{_UNSPACED}]|[^\W{_UNSPACED}]+", text.lower()))
 
 
 def _passage(sentence: str, source_text: str) -> str:
@@ -282,12 +327,16 @@ def kept_sentences(ctx: StepContext, old_body: str, source_text: str, new_body: 
     return kept
 
 
-def revise(ctx: StepContext, note: Note, source: Source) -> NoteDraft | None:
-    """The note rewritten from the source (summary, changes, sentences kept), or None: then the source is merged."""
+def revise(ctx: StepContext, note: Note, source: Source, *, section: bool = False) -> NoteDraft | None:
+    """The note rewritten from the source (summary, changes, sentences kept), or None: then the source is merged.
+
+    `section`: the merge could only add the source as a section, after a body that may be out of date, and the choice left is between
+    that and this. Then the copy may differ more (`NEW_IN_OLD` both ways, as a short document with one value changed
+    does), but it must come from the source's own file; None: the section."""
     cand = ctx.candidate
     if cand is None:
         return None
-    found = same_document(ctx, note, source)
+    found = same_document(ctx, note, source, section=section)
     if found is None:
         return None
     _, old = found

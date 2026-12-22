@@ -582,11 +582,28 @@ class Change:
 
 _LIST_ITEM = re.compile(r"\s*([-*+] |\d+[.)] )")
 _HEADING = re.compile(r"#+\s")
-_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+")
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|(?<=[。！？｡])(?![。！？｡”’」』）】])\s*")  # noqa: RUF001
+# Chinese characters, kana and full-width punctuation: written with no spaces, so each one counts as a word.
+# Korean puts spaces between words and is read as the Latin scripts are.
+_UNSPACED = "".join(
+    f"{chr(a)}-{chr(b)}"
+    for a, b in (
+        (0x3001, 0x303F),
+        (0x3040, 0x30FF),
+        (0x3400, 0x4DBF),
+        (0x4E00, 0x9FFF),
+        (0xF900, 0xFAFF),
+        (0xFF01, 0xFF0F),
+        (0xFF1A, 0xFF20),
+        (0xFF61, 0xFF9F),
+        (0x20000, 0x323AF),
+    )
+)
+_TOKEN = re.compile(rf"[{_UNSPACED}]|[^\s{_UNSPACED}]+")  # with none of those characters, the words of `str.split`
 
 
 def _sentences(paragraphs: list[str]) -> list[str]:
-    """A sentence ends at a newline, or at `.`, `!`, `?` followed by space; a table row is one sentence."""
+    """A sentence ends at a newline, at `.`, `!`, `?` followed by space, or at a full-width stop; a table row is one sentence."""
     out: list[str] = []
     for par in paragraphs:
         for line in par.split("\n"):
@@ -646,7 +663,7 @@ def _units(body: str) -> list[tuple[int, int]]:
 
 
 def _shingles(text: str) -> set[tuple[str, ...]]:
-    words = text.lower().split()
+    words = _TOKEN.findall(text.lower())
     return {tuple(words[i : i + 8]) for i in range(len(words) - 7)}
 
 
