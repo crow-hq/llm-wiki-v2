@@ -278,6 +278,10 @@ class Librarian:
                         log.warning("merge into %s failed (%s): the incoming note is added as a section", match.rel, e)
                         ctx.decide("merge", "code", "appended")
                         draft = steps_classic._appended(match, match.main_body(), cand, read)
+                    newer = revisions.revise(ctx, match, read, section=True) if self._in_a_section(draft, match, cand, read) else None
+                    if newer is not None:
+                        self.store.check_unchanged(match)
+                        draft, archived, revised = newer, self.store.archive_note(match), True
                 self.store.check_unchanged(match)  # the draft merges what was read: a note edited since is left as it is
                 raw_slug, _ = self.store.declare_filing(None, raw_title=self.raw_title(source, cand), note_title=None)
                 raw, ref = self.save_source(source, cand, slug=raw_slug)
@@ -431,6 +435,13 @@ class Librarian:
         ctx.relate_ahead = self._relate_ahead(root, route, pool, cand)
         ctx.update_ahead = self._update_ahead(root, route, read, cand)
         return route, pool, theirs, check_match(steps.match(ctx, mergeable, cand), mergeable), False
+
+    def _in_a_section(self, draft: NoteDraft, match: Note, cand: Candidate, read: Source) -> bool:
+        """Whether the merge only added the incoming text after the old one (its draft could not be used, or the text did not fit the
+        call), and the classifier has not already said that the source is another document."""
+        if any(d.step == "revise" and d.decider == "classifier" for d in self.ctx.decisions):
+            return False
+        return draft.body == steps_classic._appended(match, match.main_body(), cand, read).body
 
     def _of_origin(self, root: Folder, read: Source) -> Note | None:
         """The note that already cites the document's origin key, in whatever folder it is: a new version of a document belongs to the

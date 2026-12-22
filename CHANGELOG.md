@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- A new version of a document in Chinese or Japanese replaces its note, as one in English does. These scripts put no spaces between
+  words, so the comparison of the two versions read a whole line as one word and nearly always sent the document to the merge.
+  Their sentences now end at `。`, and "Changes from the previous version" shows the value that changed, not the whole line.
+- When a merge can only add the new text as a section (the writer's draft cannot be used, or the text does not fit the call) and
+  the document is a new version of the same file, the note is replaced and its old body goes to the archive. Before, the new text
+  was added under the old one and the note kept the outdated value. A document from another file, or one whose text changed too
+  much, is still added as a section.
+
 ## [2.1.0] - 2026-12-18
 
 OrcaRouter as a provider, with one key for the writer and for the CROW classifier.

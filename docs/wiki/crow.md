@@ -220,7 +220,8 @@ and check on held-out questions, and again when the classifier version changes o
   (`OKF_REVISIONS`, the default; `merge` keeps the preprint's merge), a step is inserted between consolidate and merge
   (`agents/revisions.py`). Code checks that the source revises the one document the note cites: the body was written
   by code alone (`generated.body_hash`, which every note now carries), every cited source is a raw copy of the same
-  document (same normalized title and file name), and the source contains the latest copy (8-word shingles). In
+  document (same normalized title and file name), and the source contains the latest copy (8-word shingles; in Chinese and
+  Japanese, written with no spaces, each character counts as a word). In
   CROW one typed question (`revise/identity`) asks whether the changes replace the subject of the document; a
   failure or a `ModelError` means the usual merge. If the guard passes, the note is not merged: its body goes to
   `.archive/` (hidden from the tree), the frontmatter gets `previous_version`, and the new body is the summary of the
@@ -228,7 +229,10 @@ and check on held-out questions, and again when the classifier version changes o
   previous version" section with the sentences that still hold (CROW asks `revise/still_holds` for each). A new version of a
   document the wiki already holds (the same origin key, read from the note's `sources`) does not wait for the match: the
   note that cites the earlier copy is taken before the route, in whatever folder it is, and the check above is made on it; if it
-  refuses, `consolidate` decides on that note (merge, or the usual route and match). A note in a closed folder, or one whose
+  refuses, `consolidate` decides on that note (merge, or the usual route and match). When
+  the merge can only add the text as a section (a local writer's invalid reply, a draft that copies the prompt, a text that
+  does not fit the call), the check is made once more: the copy may then differ more, but it must come from the same file
+  (the same origin key, or the same resource for a document with none). A note in a closed folder, or one whose
   `fields` conflict with the fields the caller gave, is left to the usual way. The
   researcher, when a selected note has `previous_version` and the question asks about the past (`ask/historical`),
   reads the archived copy after the note, may cite it, and is told to answer with the earlier value
