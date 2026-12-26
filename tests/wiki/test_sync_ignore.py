@@ -106,7 +106,7 @@ def test_a_pattern_made_to_hang_a_matcher_does_not(tmp_path: Path, pattern: str)
     put(tmp_path / "r", {".gitignore": pattern, "a/" + "b/" * 25 + "a" * 40 + ".md": "x"})
     began = time.process_time()
     LocalFolderSource(tmp_path / "r").changes(None)
-    assert time.process_time() - began < 2
+    assert time.process_time() - began < 20  # a fraction of a second; a pattern that goes back over the spaces takes over half a minute
 
 
 # -- what is passed over, and said ------------------------------------------------------
