@@ -200,27 +200,39 @@ endpoint rejects the `typesafe/` prefix, set the bare id in `OKF_CLASSIFIER_MODE
 `Wiki.search`, and `ask` in CROW mode, can also go by meaning. Without an embedder they use BM25 alone.
 
 **When it is worth it.** BM25 finds a note by its words, so it does well when questions use the words of the notes and on a
-small wiki. An embedder helps when questions use other words than the notes, and on large wikis. The MultiHop-RAG figures in
-the README were measured with one (bge-m3). A local one through Ollama costs nothing but the time to embed the notes once; a
-hosted one is paid per note, and again if you change its model or document prefix.
+small wiki. An embedder helps when questions use other words than the notes, on large wikis, and **in one memory for many projects,
+customers or people**, where dozens of notes say nearly the same thing and those of the others come first. If you keep such a memory,
+turn it on, but [label the notes by project](memory.md#one-memory-for-several-projects) first: that costs nothing and does more
+whenever the question can say the project. It does little for a short rule asked for in words that never say what the rule is about.
+It does not know which of two versions of a fact is in force: when a later note changed something without saying so, both come up more
+often, and the earlier one may come first. The hits carry the `day` of each note and its `status`, and `in_force` leaves out the notes
+known to be superseded. The MultiHop-RAG figures in the README were measured with one (bge-m3).
+
+**What it costs.** A hosted one is paid per note, and again if you change its model or document prefix. A local one through Ollama
+costs time and memory: bge-m3 takes about 0.7 GB on a graphics card, or 1.2 GB of RAM without one. The notes are embedded once, in
+minutes for a few thousand notes on a graphics card, in about twenty minutes for every thousand without one. Each search then
+waits for the model to read the query, a few hundredths of a second (about a tenth without a card), and a few seconds when Ollama
+has to load the model again. While Ollama is not running, the searches go by words alone and say so, and the notes saved meanwhile are
+embedded when it is back.
 
 **A recommended start: bge-m3 through Ollama.** Multilingual, it needs no prefixes, and it is the one the README's figures
-use. With [Ollama](https://ollama.com) installed:
+use. With [Ollama](https://ollama.com) installed and running:
 
 ```bash
 ollama pull bge-m3
+llmwiki2 setup     # asks "Search by meaning too?" when Ollama has the model: answer y
+llmwiki2 index     # once, so that the notes are embedded before the first search instead of during it
 ```
 
-then add to the settings file (`~/.config/llm-wiki/config.json`; it is read by the page, the CLI and the memory an MCP client
-starts):
+`setup` keeps it in the settings file (`~/.config/llm-wiki/config.json`; it is read by the page, the CLI and the memory an MCP client
+starts), as `"embedder": {"provider": "ollama", "model": "bge-m3"}`: take the line out to turn it off. A server is better set by its
+environment, which wins over the file:
 
-```json
-"embedder": {"provider": "ollama", "model": "bge-m3"}
+```bash
+ollama pull bge-m3 && export OKF_EMBEDDER_PROVIDER=ollama OKF_EMBEDDER_MODEL=bge-m3 && llmwiki2 index && llmwiki2 serve
 ```
 
-or set `OKF_EMBEDDER_PROVIDER=ollama` and `OKF_EMBEDDER_MODEL=bge-m3` in the environment (the environment wins). Then run
-`llmwiki2 index` once, so that the notes are embedded before the first search instead of during it. On a small machine,
-EmbeddingGemma (`ollama pull embeddinggemma`) is lighter; give it the prefixes of the table below. Any server with an
+On a small machine, EmbeddingGemma (`ollama pull embeddinggemma`) is lighter; give it the prefixes of the table below. Any server with an
 OpenAI-style `/embeddings` endpoint works too, with `provider` `openai`.
 
 | Variable | Default | Meaning |

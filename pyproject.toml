@@ -60,7 +60,7 @@ dependencies = [
 server = []  # kept so that `llmwiki2[server]` still installs: the web page and the API are in the base install since 0.4.3
 mcp = ["mcp>=2.3,<3"]  # the wiki as an MCP memory at /mcp (llmw2.memory); without it, /mcp says what to install
 fast = ["numpy>=1.26"]  # the search by meaning in numpy (llmw2.search): the same results, milliseconds at tens of thousands of notes
-dev = ["pytest>=7.0", "pytest-cov>=5.0", "pytest-xdist>=3.0", "ruff>=0.6", "mypy>=1.11", "types-PyYAML", "llmwiki2[mcp,fast]"]
+dev = ["pytest>=7.3", "pytest-cov>=5.0", "pytest-xdist>=3.0", "ruff>=0.6", "mypy>=1.11", "types-PyYAML", "llmwiki2[mcp,fast]"]
 
 [project.urls]
 Homepage = "https://github.com/crow-hq/llm-wiki-v2"
@@ -84,6 +84,8 @@ llmw2 = ["agents/prompts/*/*.md", "web/*.html", "web/*.css", "web/*.js", "web/ve
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1
 
 [tool.ruff]
 line-length = 140  # the code's own style: one statement per line, rarely wrapped

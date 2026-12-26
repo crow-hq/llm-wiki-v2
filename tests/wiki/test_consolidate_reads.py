@@ -295,7 +295,7 @@ def test_merge_no_length_drops_the_length_rule_from_the_merge_prompt_only(stabil
 
     cfg = WikiConfig(bundle=tmp_path)
     ctx = StepContext(Recorder(), None, Prompts(), cfg, system_prompt="librarian/system")  # type: ignore[arg-type]
-    note = type("N", (), {"main_body": lambda self: "old body", "title": "Old", "summary": "s", "tags": []})()
+    note = type("N", (), {"main_body": lambda self: "old body", "title": "Old", "summary": "s", "tags": [], "frontmatter": {}})()
     steps.merge(ctx, note, Source("the source text", title="Src"))
     rule = LENGTH_RULE.format(note_chars=cfg.effective_note_chars).strip()
     assert rule not in seen["librarian/merge"]

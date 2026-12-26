@@ -3,10 +3,14 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from llmw2.bundle import check as module
+from llmw2.bundle import document
 from llmw2.bundle.check import check
 from llmw2.bundle.store import WikiStore
 from llmw2.bundle.tree import Folder, Note
@@ -147,3 +151,96 @@ def test_an_index_entry_with_a_dot_slash_link_counts_as_listed(store: WikiStore,
     _note(store, store.load(), "Revenue")
     _put(bundle / "index.md", '---\nokf_version: "0.2"\n---\n\n# Notes\n\n* [Revenue](./revenue.md) - About Revenue.\n')
     assert _problems(bundle) == []
+
+
+@pytest.mark.parametrize("gone", ["raw copy", "note", "folder"])
+def test_a_file_that_another_session_takes_away_while_it_is_checked_is_no_problem(
+    store: WikiStore, bundle: Path, monkeypatch: pytest.MonkeyPatch, gone: str
+) -> None:
+    # ARRANGE: a wiki with no problem, and a purge, a move or a merge that lands between the listing and the reading
+    finance, _ = store.create_folder(store.load(), "finance", "Money.")
+    old, _ = store.create_folder(store.load(), "old", "Emptied meanwhile.")
+    raw = store.save_raw("Original text.", title="Q3 Report", resource=None)
+    note = store.write_note(finance, title="Q3", summary="About Q3.", body="Text.", tags=[], source={"resource": raw})
+    assert _problems(bundle) == []
+    real = module._listed
+
+    def listed(root: Path) -> list[Path]:
+        found = real(root)
+        monkeypatch.undo()
+        if gone == "raw copy":  # forgotten, its note with it
+            store.delete_note(note.rel)
+        elif gone == "note":
+            store.move_note(note.rel, "old")
+        else:
+            store.delete_folder("old")
+        return found
+
+    monkeypatch.setattr(module, "_listed", listed)
+
+    # ACT and ASSERT
+    assert _problems(bundle) == []
+    assert not (old.path if gone == "folder" else note.path).exists()
+
+
+@pytest.mark.parametrize("time", [1, 2], ids=["while its files are listed", "while the folders are listed"])
+def test_a_folder_that_another_session_takes_away_while_it_is_listed_is_no_problem(
+    store: WikiStore, bundle: Path, monkeypatch: pytest.MonkeyPatch, time: int
+) -> None:
+    # ARRANGE
+    old, _ = store.create_folder(store.load(), "old", "Emptied meanwhile.")
+    assert _problems(bundle) == []
+    real, asked = os.scandir, []
+
+    def scandir(path: Any = ".") -> Any:
+        if Path(path).name == "old":
+            asked.append(path)
+            if len(asked) == time:
+                monkeypatch.undo()
+                store.delete_folder("old")
+        return real(path)
+
+    monkeypatch.setattr(os, "scandir", scandir)
+
+    # ACT and ASSERT
+    assert _problems(bundle) == [] and len(asked) == time and not old.path.exists()
+
+
+def test_an_index_and_a_log_that_another_process_is_replacing_are_read_a_moment_later(
+    store: WikiStore, bundle: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ARRANGE: Windows refuses to open a file that is being replaced
+    _note(store, store.load(), "Revenue")
+    real, refused = document.open_note, []
+
+    def open_note(path: Path) -> Any:
+        if path.name in ("index.md", "log.md") and path not in refused:
+            refused.append(path)
+            raise PermissionError(13, "Permission denied")
+        return real(path)
+
+    monkeypatch.setattr(document, "open_note", open_note)
+
+    # ACT and ASSERT
+    assert _problems(bundle) == [] and {path.name for path in refused} == {"index.md", "log.md"}
+
+
+def test_a_raw_copy_that_goes_with_the_archived_version_citing_it_is_no_problem(
+    store: WikiStore, bundle: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ARRANGE: a copy that only an archived version cites, and a purge of both while the archive is read
+    raw = store.save_raw("Original text.", title="Q3 Report", resource=None)
+    _put(bundle / ".archive" / "q3--1.md", f"---\ntype: Note\ntitle: Q3\nsources:\n- resource: {raw}\n---\n\nText.\n")
+    assert _problems(bundle) == []
+    real = module._listed
+
+    def listed(root: Path) -> list[Path]:
+        found = real(root)
+        for path in [*found, bundle / raw.lstrip("/")] if root.name == ".archive" else []:
+            path.unlink()
+        return found
+
+    monkeypatch.setattr(module, "_listed", listed)
+
+    # ACT and ASSERT
+    assert _problems(bundle) == [] and not (bundle / raw.lstrip("/")).exists()

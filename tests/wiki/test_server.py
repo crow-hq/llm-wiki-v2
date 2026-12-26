@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 
 from llmw2 import Wiki, WikiConfig
 from llmw2.bundle.tree import parse_index
+from llmw2.bundle.txn import RestoreBlocked
 from llmw2.errors import ModelError
 from llmw2.server import create_app
 from tests.wiki.fakes import FakeLLM
@@ -65,6 +66,18 @@ def test_ingest_of_empty_text_is_a_422(client: TestClient, llm: FakeLLM) -> None
     assert response.status_code == 422
     assert response.json()["detail"] == "nothing to ingest: the source is empty"
     assert llm.calls == []
+
+
+def test_a_wiki_a_held_file_stops_is_a_503_that_says_what_to_close(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    def held(self: Wiki, path: str, name: str) -> None:
+        raise RestoreBlocked("/a/one.md is held by another program: close it there")
+
+    monkeypatch.setattr(Wiki, "rename_root", held)
+
+    response = client.post("/folder/rename", json={"path": "/a", "name": "b"})
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "/a/one.md is held by another program: close it there"
 
 
 def test_ask_returns_the_answer_as_json(client: TestClient, classic_wiki: Wiki, llm: FakeLLM) -> None:
@@ -474,6 +487,14 @@ def test_the_page_shows_the_update_arcs_of_a_note(client: TestClient) -> None:
     for verb in ("Amended by", "Replaced by", "Withdrawn by", "Amends", "Replaces", "Withdraws", "Superseded"):
         assert verb in script
     assert ".arcs.superseded" in client.get("/web/style.css").text
+    assert "/note/arc" in script and "Not so" in script and "Put back" in script  # taken off and put back by a person
+
+
+def test_the_panel_of_an_answer_is_not_left_transparent(client: TestClient) -> None:
+    style = client.get("/web/style.css").text  # the panels of the tour start transparent, and only the tour shows them
+
+    answer = style.index(".vy-ui .vy-live {")
+    assert answer > style.index(".vy-ui .vy-panel {") and "opacity: 1" in style[answer : style.index("}", answer)]
 
 
 def test_the_brain_is_the_deep_field_drawn_from_the_graph(client: TestClient) -> None:
@@ -569,3 +590,39 @@ def test_ask_and_ingest_when_crow_has_no_classifier_key_then_503_saying_where_to
     assert asked.status_code == filed.status_code == 503
     assert "Settings → Advanced → Classifier key" in asked.json()["detail"]
     assert llm.calls == [] and not (bundle / "raw").exists()  # stopped before any model call or file
+
+
+def test_ingest_external_marks_the_source_and_defaults_to_false(bundle: Path) -> None:
+    wiki = make_wiki(bundle)
+    client = TestClient(create_app(wiki))
+
+    own = client.post("/ingest", json={"text": "topic: red-0\nOwn memo.", "title": "Own"})
+    ext = client.post("/ingest", json={"text": "topic: red-1\nExternal page.", "title": "Ext", "external": True})
+
+    assert (own.status_code, ext.status_code) == (200, 200)
+    own_note = wiki.read_note(own.json()["note"])
+    own_src = own_note.frontmatter["sources"][0]
+    assert not own_note.external and "external" not in own_src
+    assert "external" not in wiki.read_note(own_src["resource"]).frontmatter
+    ext_note = wiki.read_note(ext.json()["note"])
+    ext_src = ext_note.frontmatter["sources"][0]
+    assert ext_note.external is True and ext_src["external"] is True
+    assert wiki.read_note(ext_src["resource"]).frontmatter["external"] is True
+
+
+def test_upload_external_marks_the_source_and_defaults_to_false(bundle: Path) -> None:
+    wiki = make_wiki(bundle)
+    client = TestClient(create_app(wiki))
+
+    own = client.post("/upload", params={"filename": "own.md"}, content=b"topic: red-0\nOwn file.")
+    ext = client.post("/upload", params={"filename": "ext.md", "external": "true"}, content=b"topic: red-1\nExternal file.")
+
+    assert (own.status_code, ext.status_code) == (200, 200)
+    own_note = wiki.read_note(own.json()["note"])
+    own_src = own_note.frontmatter["sources"][0]
+    assert not own_note.external and "external" not in own_src
+    assert "external" not in wiki.read_note(own_src["resource"]).frontmatter
+    ext_note = wiki.read_note(ext.json()["note"])
+    ext_src = ext_note.frontmatter["sources"][0]
+    assert ext_note.external is True and ext_src["external"] is True
+    assert wiki.read_note(ext_src["resource"]).frontmatter["external"] is True

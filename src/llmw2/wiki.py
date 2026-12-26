@@ -38,6 +38,7 @@ import contextvars
 import errno
 import functools
 import hashlib
+import inspect
 import itertools
 import json
 import logging
@@ -50,14 +51,14 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, date, datetime
 from pathlib import Path, PurePath
-from typing import TYPE_CHECKING, Any, ParamSpec, Self, TypeVar
+from typing import TYPE_CHECKING, Any, ParamSpec, Self, TypeGuard, TypeVar
 
 from llmw2 import filer as _filer
-from llmw2.agents import echo, grouping, lexical, reading, steps_crow
-from llmw2.agents.ahead import Answers, Late
+from llmw2.agents import arcs, dates, echo, grouping, lexical, linking, reading, steps_crow
+from llmw2.agents.ahead import Answers, Kept, Late, Unanswered
 from llmw2.agents.base import Decision
 from llmw2.agents.data import Candidate, FolderPlan, Source, SplitPlan
 from llmw2.agents.librarian import IngestResult, Librarian, Prepared
@@ -81,11 +82,26 @@ from llmw2.bundle import journal as J
 from llmw2.bundle import txn
 from llmw2.bundle.check import Problem, check
 from llmw2.bundle.filelock import FileLock, WaitBudget
-from llmw2.bundle.files import is_spreadsheet, sheet_sources, title_of
+from llmw2.bundle.files import html_as_it_was, is_spreadsheet, sheet_sources, title_of, visible
 from llmw2.bundle.origin import Origin, OriginRecord, content_hash, format_at, format_day
 from llmw2.bundle.proposals import CONFIRMED, DISMISSED, OPEN, Proposal, notes_count, read_proposals, write_proposals
 from llmw2.bundle.store import CACHE_FILE, Deleted, LockBusy, WikiStore, authored, current_author, raw_sources
-from llmw2.bundle.tree import INDEX, LOG, Folder, Note, fields_match, slugify, within_area, within_folder
+from llmw2.bundle.tree import (
+    AS_NOTES,
+    CHANGED_BY,
+    CHANGES,
+    INDEX,
+    LOG,
+    Folder,
+    Note,
+    area_of,
+    fields_match,
+    is_imported,
+    note_dir,
+    note_sources,
+    slugify,
+    source_day,
+)
 from llmw2.config import PROMPT_ROOM, WikiConfig
 from llmw2.errors import (
     ConfigError,
@@ -106,8 +122,10 @@ from llmw2.models.embedder import HttpEmbedder
 from llmw2.models.llm import LLM, ollama_num_ctx, window_read_chars
 from llmw2.models.usage import UsageReport, UsageTracker
 from llmw2.passageindex import MAKING_S, Making, Sources
-from llmw2.search import VECTORS_FILE, Embedder, Hit, Hits, NoteSearch, VectorCache
+from llmw2.search import VECTORS_FILE, WORDS_ALONE, Embedder, Hit, Hits, NoteSearch, VectorCache
 from llmw2.search import Pending as SearchPending
+from llmw2.sources.local import LocalFolderSource
+from llmw2.sources.sync import files_of, folder_cursors, save_cursor
 
 if TYPE_CHECKING:
     from llmw2.searchindex import Linked
@@ -159,11 +177,32 @@ def _origin_of(fm: dict[str, Any]) -> Origin | None:
         return None
 
 
+def _origin_base(origin: Origin) -> str | None:
+    """For a sheet origin ("<id>#<sheet>"), the key of its workbook (`origin` with the id before the last "#")."""
+    base_id, sep, _ = origin.id.rpartition("#")
+    return replace(origin, id=base_id).key if sep and base_id else None
+
+
+def _origin_in(origin: Origin | None, keys: Collection[str]) -> bool:
+    """Whether `origin`'s key, or its base before the last "#" (a sheet's workbook), is in `keys`."""
+    if origin is None or not keys:
+        return False
+    if origin.key in keys:
+        return True
+    base = _origin_base(origin)
+    return base is not None and base in keys
+
+
 def _named(item: Item) -> str:
     return item.origin.key if item.origin else item.filename
 
 
+EXTERNAL_KEY = "external:"  # before the key `remember` is given for an external text
+FIELDS_NAMED = 20  # the names of fields a search whose `where` no note meets gives at most
+LABELLED_KEY = "fields:"  # the key of a text remembered with `fields` and no key: this and the hash of both
 _REMEMBERED = Origin("remember", "", "").key  # "remember::": the origin of what `remember` was given a key for
+# what keeps a purge from a step for now: another writer has the wiki, a program holds a file, an interrupted write cannot be undone yet
+_NOT_NOW = (LockBusy, PermissionError, txn.RestoreBlocked)
 
 
 class _NoRoom(Exception):
@@ -200,13 +239,55 @@ def _repoint(result: IngestResult, moved: list[tuple[str, str]]) -> None:
         r.related = [follow(p) for p in r.related]
 
 
+def _as_ingested(fm: dict[str, Any], text: str) -> str:
+    """The text of a raw copy as it was ingested. What is read back (`OKFDocument.read`) has no line break at the end if the text had one,
+    since the file ends with one either way, and "\\n" where the text had "\\r\\n": of these forms, the one with the hash the copy keeps;
+    `text` when none has it (a copy edited by hand, or saved before hashes were kept)."""
+    windows = text.replace("\n", "\r\n")
+    return next((t for t in (text, f"{text}\n", windows, f"{windows}\r\n") if fm.get("hash") == content_hash(t)), text)
+
+
+@dataclass(frozen=True)
+class _Copy(Item):
+    """An item made from a raw copy of a wiki: filed again, its note cites that copy."""
+
+    copy: str = ""  # "/raw/…"
+    title: str = ""  # the copy's own, as it was given ("Decision M-04")
+    root: Path | None = None  # the wiki it is in
+    known: frozenset[str] = frozenset()  # the raw copies `raw_items` read with it
+
+
+def _as_copy(root: Path, resource: str, fm: dict[str, Any], text: str, known: frozenset[str] = frozenset()) -> _Copy:
+    made = _raw_item(fm, text)
+    kept = {f.name: getattr(made, f.name) for f in fields(Item)}
+    return _Copy(**kept, copy=resource, title=str(fm.get("title") or ""), root=root, known=known)
+
+
+def _own(item: Item, root: Path) -> TypeGuard[_Copy]:
+    """Whether `item` is a raw copy of the wiki at `root`, however its path is written."""
+    with contextlib.suppress(OSError):
+        return isinstance(item, _Copy) and item.root is not None and os.path.samefile(item.root, root)
+    return False
+
+
+def _filing_order(items: list[Item]) -> list[Item]:
+    """The raw copies in the order they arrived (the second of the name, then the order given), then the rest as a batch."""
+    copies = sorted((i for i in items if isinstance(i, _Copy)), key=lambda i: i.copy[:20])
+    return copies + sorted((i for i in items if not isinstance(i, _Copy)), key=batch_order)
+
+
 def _raw_item(fm: dict[str, Any], text: str) -> Item:
     """A raw copy as an item to file again: the text as it was ingested, with its title, origin, resource and event time."""
-    filename = f"{str(fm.get('title') or 'untitled').replace('/', ' ')}.md"  # the title is title_of(filename) again
+    text = _as_ingested(fm, text)
+    filename = f"{str(fm.get('title') or 'untitled').replace('/', ' ')}.md"  # title_of(filename) loses its "-", "_" and "/": `_Copy.title`
     resource = fm.get("resource") if isinstance(fm.get("resource"), str) else None
     event_at = fm.get("event_at") if isinstance(fm.get("event_at"), str) else None
     event_day = fm.get("event_day") if isinstance(fm.get("event_day"), str) else None
-    return Item(filename, text=text, origin=_origin_of(fm), resource=resource, event_at=event_at, event_day=event_day)
+    author = fm.get("author") if isinstance(fm.get("author"), str) else None
+    return Item(
+        filename, text=text, origin=_origin_of(fm), resource=resource, event_at=event_at, event_day=event_day,
+        external=fm.get("external") is True, author=author,
+    )
 
 
 _SourceOf = Callable[[StepContext], Source]
@@ -246,15 +327,19 @@ class Purged:
     # folders that should have gone and could not (another program holds one open, or the system refuses): their files are deleted and
     # they are in no index, but the empty folder stays, and its name may be words of the document: delete it by hand
     left: list[str] = field(default_factory=list)
+    # folders where the log and the images of an interrupted write are kept, as it could not be undone whole (`check` names them): they may
+    # hold the text of a note deleted, and what a person needs to put others right, so they stay: look at them, then delete them by hand
+    aside: list[str] = field(default_factory=list)
     errors: list[tuple[str, str]] = field(default_factory=list)  # (document, message) of those that could not be filed again
     stopped: str | None = None  # why filing them again ended before the last (a model failing); None when it ran to the end
     log_rewritten: bool = False  # log.md was written whole: a line was too short to be overwritten in place (it costs the whole file)
     entries: int = 0  # entries of the journal (`remember`) forgotten (with "files" pending: to be forgotten by whoever completes it)
-    # what still holds some of it, to be emptied later (see `purge`): "files" (another writer held the wiki for all the wait: nothing was
-    # deleted yet, only the tombstone is written), "undo" (the undo log is not zeroed yet), "journal" (the filer that holds the lease
-    # finishes), "index" (a reader or a writer of another process held the index or the vectors: the next look empties it); [] when the
-    # text is in no file of the wiki
+    # what still holds some of it, to be emptied later (see `purge`): "files" (another writer held the wiki for all the wait, or what `held`
+    # says: nothing was deleted yet, only the tombstone is written), "undo" (the undo log is not zeroed yet, or the file of conflicts may
+    # still name a note), "journal" (the filer that holds the lease finishes), "index" (a reader or a writer of another process held the
+    # index or the vectors: the next look empties it); [] when the text is in no file of the wiki, but for those of `aside`
     pending: list[str] = field(default_factory=list)
+    held: str | None = None  # why "files" or "undo" cannot be done yet and what to do, when it is not that another writer has the wiki
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -282,6 +367,9 @@ class Read:
 
 
 class Wiki:
+    _client_filing = False  # True in `memory.ClientFiling`, which files the journal with the client's models (`_file`)
+    _unanswered = False  # True in `Memory.writer`, whose models nobody answers: it files nothing, not even what a purge files again
+
     def __init__(
         self,
         cfg: WikiConfig,
@@ -319,8 +407,9 @@ class Wiki:
             raise ValueError("the llm and the classifier must record into the same UsageTracker")
         J.check_format(cfg.bundle)  # a folder in a newer format than this version knows is not opened (BundleFormatError)
         self.store = WikiStore(cfg.bundle, actor=cfg.actor)
-        if cfg.link_scope != "wiki":
-            self.store.link_reach = within_area if cfg.link_scope == "root" else within_folder
+        if cfg.link_scope != "wiki":  # code links nothing in a closed area, but a move does not take away the links it has
+            place = area_of if cfg.link_scope == "root" else note_dir
+            self.store.link_reach = lambda a, b: place(a.rel) == place(b.rel)
         self.prompts = Prompts(cfg.prompts_dir)
         self.llm = llm or LLM(cfg.llm, self.tracker)
         if llm is None and cfg.window_tokens is None and (num_ctx := ollama_num_ctx(cfg)):
@@ -346,7 +435,9 @@ class Wiki:
         )
         # what a section of this process writes goes into the search index before the call returns (and before the journal is told)
         self._sources = Sources(self.store.root)  # `answer_sources`, `search_passages`: the passages of the raw copies, on disk
-        self._sources_owned = True  # False once borrowed from another wiki (`_borrow_sources`): that wiki closes it
+        self._sources_owned = True  # False once borrowed (`_borrow_sources`): owner closes `_sources` and clears `_lexical`
+        self._lexical = lexical.Bm25Cache()  # incremental BM25 index for CROW's `_closest`
+        self._raw_days: dict[str, str | None] = {}  # event day of a raw copy ("/raw/…"), cached for `search` and MCP `read_note`
         self.store.on_written = self._written
         self._preparing = threading.BoundedSemaphore(cfg.concurrency)
         self._hub: Hub | None = None  # the journal of this bundle in this process, taken by the first `remember`, `status` or `drain`
@@ -359,8 +450,13 @@ class Wiki:
             self.classifier = Classifier(cfg.classifier, self.tracker, cache=cache)
 
     def _written(self, written: list[str] | None) -> None:
-        """What a section of this process wrote: into the search index and the passages' index before the call returns (and before
-        the journal is told)."""
+        """What a section of this process wrote: drop from the lexical index and update the search and passages' indexes before
+        the call returns (and before the journal is told)."""
+        if written is None:
+            self._lexical.prune(())
+            self._raw_days.clear()
+        else:
+            self._lexical.drop(written)
         self._search.written(self.store, written)
         if self.cfg.answer_sources or self.cfg.search_passages:  # with neither, the passages' index is never made
             self._sources.written(self.store, written)
@@ -384,6 +480,7 @@ class Wiki:
                 release(hub)
         self._search.close()
         if self._sources_owned:
+            self._lexical.prune(())
             self._sources.close()
         self.llm.close()
         if self.classifier is not None:
@@ -392,11 +489,13 @@ class Wiki:
             self._embedder.close()
 
     def _borrow_sources(self, owner: Wiki) -> None:
-        """Read and keep in step the passages' index of `owner` instead of this wiki's own (`memory.with_client`: the passages already
-        counted are not counted again for each job); `close` leaves it open, as `owner` holds it and closes it."""
+        """Read and keep in step the passages' index, parsed notes and lexical index of `owner` instead of this wiki's own
+        (`memory.with_client`: none is rebuilt for each job); `close` leaves them to `owner`, which holds and closes them."""
         self._sources.close()
         self._sources = owner._sources
         self._sources_owned = False
+        self.store.borrow_parsed(owner.store)
+        self._lexical = owner._lexical
 
     def __enter__(self) -> Self:
         return self
@@ -409,11 +508,23 @@ class Wiki:
 
     @classmethod
     def from_env(cls, **overrides: Any) -> Wiki:
-        return cls(WikiConfig.from_env(**overrides))
+        """The wiki of the OKF_* variables; `steps`, `author` and `redact` are those of `Wiki`, any other name a setting."""
+        given = {name: overrides.pop(name) for name in ("steps", "author", "redact") if name in overrides}
+        return cls(WikiConfig.from_env(**overrides), **given)
 
     def librarian(self, *, fixed: bool = False) -> Librarian:
         """A fresh Librarian for one ingest, running this wiki's steps; `fixed` for a rebuild (`StepContext.fixed`)."""
-        return Librarian(self.store, self.llm, self.prompts, self.cfg, self.steps, self.classifier, fixed=fixed, redact=self.redact)
+        return Librarian(
+            self.store,
+            self.llm,
+            self.prompts,
+            self.cfg,
+            self.steps,
+            self.classifier,
+            fixed=fixed,
+            redact=self.redact,
+            lexical_index=self._lexical,
+        )
 
     def researcher(self) -> Researcher:
         """A fresh Researcher for one question, running this wiki's steps."""
@@ -460,15 +571,21 @@ class Wiki:
         fields: dict[str, Any] | None = None,
         author: str | None = None,
         at: datetime | None = None,
+        external: bool = False,
         timeout: float | None = _filer.REMEMBER_WAIT,
     ) -> Receipt:
         """Keep a text now and file it in the background; returns when the entry is on the disk, before any model is called: from then on
         it is saved (`search` finds it as `pending:<id>`, in any process and after a restart), and it is filed (in its note) later, when
         the receipt's `state` says "filed".
 
-        `key` names the memory: the same key with the same text is the same memory (the receipt of the first is returned, nothing is
-        written), with another text it is a new version of it. Without a `key` it is the hash of the text, so that a retry of the same
-        text is the same memory; a caller that wants a memory for every observation of the same text gives a `key` with the time in it.
+        `key` names the memory: a new text for it is a new version of it. The same key with the same text is a retry (the receipt of
+        the first is returned, nothing is written) while that text is the key's last version, or when `at` is the one given the first
+        time and the journal still holds that first entry; else it is a new version: after A and then B, A again puts A back. So a retry
+        that arrives after a later version of its key is taken as a new version with no `at`, and also with it once the journal has
+        reused the segment of the first entry: do not send again a call that returned. Without a `key` it is the
+        hash of the text, so that a retry of the same
+        text is the same memory (with `fields`, the hash of both: the same text with other fields is another memory); a caller that wants
+        a memory for every observation of the same text gives a `key` with the time in it.
         The duplicate of an entry is known when it is acknowledged among the entries this process has read of the journal; between
         processes it is known when it is filed (`Receipt.wait()` gives action "unchanged" and the note that holds the text).
 
@@ -478,11 +595,20 @@ class Wiki:
         with another `at` is unchanged (no model is called): the new time is in the `F` record of its entry and in a "Seen again" line
         of the log.
 
+        `external` declares that the user neither said nor wrote the text (a page, a mail, the output of a tool): the wiki cannot tell by
+        itself, whoever calls it can. An external text never changes the title, summary, body or sources of a note that is not external: it
+        is not merged into one, does not supersede one and adds no link to one (a folder that splits may still move a note, and its links
+        follow). It makes, or updates, a note of its own, found and cited as any other and marked wherever it is read (`Note.external`,
+        `Answer.external`, `Hit.external`). A model reads that mark, and may still believe the text. Its `key` gets the prefix
+        "external:", so it is no new version of a memory of the user's (the receipt says the key). The same text given later without
+        `external` is filed as the user's.
+
         The queue limit (`QUEUE_LIMIT`) counts the entries that are open and the ones given up (X, after three failures that belong to the
         entry): those are never filed again, so a system with no operator whose entries keep failing ends with a full queue and a memory
-        that refuses new entries (`FailedBacklog`, a `QueueFull`; nothing is dropped silently). `purge(key)` (or MCP `forget`) removes
-        individual failed entries by key, and `status()` warns as they accumulate. Entries open or given up that hold more than half a
-        segment of text (8 MiB at 16 MiB segments) stop the reuse of the journal behind them (`status` and `check` say so) until it is done.
+        that refuses new entries (`FailedBacklog`, a `QueueFull`; nothing is dropped silently). `purge("pending:<id>")` (or MCP `forget`
+        with the id) removes one of them alone, and `status()` warns as they accumulate and names the first five. Entries open or given up
+        that hold more than half a segment of text (8 MiB at 16 MiB segments) stop the reuse of the journal behind them (`status` and
+        `check` say so) until it is done.
 
         `timeout` bounds the wait for room when the queue is full: `REMEMBER_WAIT` (0.2 s) by default, None to wait as long as entries are
         being filed. Then `QueueFull`: NOT saved, nothing written, with `queue`, `queue_limit`, `oldest_s` and `retry_after_s`. The room
@@ -497,13 +623,20 @@ class Wiki:
             raise WikiError("this wiki is closed")
         if not isinstance(text, str) or not text.strip():
             raise InputError("nothing to remember: the text is empty")
-        if key is not None and (not isinstance(key, str) or not key.strip()):
-            raise InputError("`key` is a non-empty string")
+        text = visible(text)
         fields = dict(fields or {})
         try:
-            json.dumps(fields)
+            said = json.loads(json.dumps(fields))
         except (TypeError, ValueError) as e:
             raise InputError(f"`fields` must be JSON: {e}") from e
+        if key is None and said:  # the same text with other labels is another memory: taken for a retry, its labels would be lost
+            key = LABELLED_KEY + sha_key(json.dumps([said, text], sort_keys=True)).removeprefix(_filer.TEXT_KEY)
+        if key is not None and (not isinstance(key, str) or not key.strip()):
+            raise InputError("`key` is a non-empty string")
+        if key is not None and external != key.startswith(EXTERNAL_KEY):
+            if not external:
+                raise InputError(f"a key that starts with {EXTERNAL_KEY!r} is for a text given with external=True")
+            key = EXTERNAL_KEY + key
         event_at = format_at(at) if at is not None else None
         event_day = format_day(at) if at is not None else None
         limit = self._journal().journal.segment_size // 2
@@ -512,7 +645,7 @@ class Wiki:
         who = author or current_author() or self.author or ""
         size = J.entry_size(
             text, key=text_key, hash=content_hash(text), title=title, origin=origin, fields=fields, author=who, event_at=event_at,
-            event_day=event_day,
+            event_day=event_day, external=external, state={"new": True},
         )
         cost = Hub.entry_cost(size)  # the record as it will be written: text, title, fields, all of it
         if cost > limit:  # before anything is written: the journal keeps at most half a segment of live backlog
@@ -528,7 +661,7 @@ class Wiki:
         hub = self._journal()
         name = who
         digest = content_hash(text)
-        sig = (text_key, digest, event_at)
+        sig = (text_key, digest, event_at, external)
         deadline = None if timeout is None else time.monotonic() + timeout
         stalled = time.monotonic()
         closed = hub.closed_total
@@ -540,7 +673,8 @@ class Wiki:
                 # the entries given up fill the queue (in number or in bytes): waiting brings no room, and nothing is dropped silently
                 raise FailedBacklog(
                     f"NOT saved: nothing was written. {failed} entries were given up ({given_bytes} bytes) and fill the queue; their "
-                    "text stays in the journal; remove individual failed entries by key with purge(key) (or forget) to free room",
+                    "text stays in the journal; status() names the first five, and purge(\"pending:<id>\"), or forget with the id, takes "
+                    "one out",
                     queue=hub.open_n + failed,
                     queue_limit=_filer.QUEUE_LIMIT,
                 )
@@ -584,6 +718,9 @@ class Wiki:
             word = hub.journal.tail_word()  # before the read: a move after it wakes the wait below
             hub.refresh()
             known = hub.find(sig)
+            # the key got another text since: this one again is a new version of it, not a retry
+            if known is not None and key is not None and event_at is None and hub.superseded(known, aside=True):
+                known = None
             if known is not None:
                 self._start_filer()
                 return Receipt(known.id, known.key, known.at, known.event_at, hub)
@@ -606,7 +743,9 @@ class Wiki:
                         at=stamp,
                         event_at=event_at,
                         event_day=event_day,
+                        external=external,
                         id=ident,
+                        state={"new": True},  # written here, not a copy (`Hub._place`)
                         admit=admit,
                         admit_wait=None if deadline is None else max(0.0, deadline - time.monotonic()) + _filer.ADMIT_MARGIN,
                     )
@@ -662,7 +801,7 @@ class Wiki:
             hub.refresh()
             self._stuck(hub)
             left = [hub.entries[i] for i in wanted if i in hub.entries and not hub.entries[i].closed]
-            gave_up = [e for i in wanted if (e := hub.entries.get(i)) is not None and e.failed is not None]
+            gave_up = [e for i in wanted if (e := hub.entries.get(i)) is not None and e.failed is not None and not e.secret]
             if gave_up:
                 raise FilerError(f"entry {gave_up[0].id} was given up: {gave_up[0].failed}")
             if not left:
@@ -707,6 +846,8 @@ class Wiki:
         path = self._search.index.path
         if path is not None and (building := build_state(path)) is not None:
             out["warnings"].append(building)
+        if self._search.embedder_error:
+            out["warnings"].append(f"{WORDS_ALONE}, and a search asks it again a minute after it failed: {self._search.embedder_error}")
         return out
 
     def receipt(self, ident: str) -> Receipt | None:
@@ -763,26 +904,32 @@ class Wiki:
         filing = Filing(entry, hub)
         filer = hub.filer if hub.filer is threading.current_thread() else None
         ahead = filer.prepared(entry) if filer is not None else None  # its model calls, made while the entries before it were filed
-        if origin is None and (seen := self.store.seen_text(entry.text)) is not None:  # before a model is called
+        seen = self.store.seen_text(entry.text) if origin is None else None  # before a model is called
+        if seen is not None and not entry.external and self.store.read(seen[0]).external:
+            seen = None  # known only as an external text: the user says it now, and it gets a note that is not
+        if seen is not None:
             if ahead is not None:
                 ahead.cancel()
             return self._settle(self._known(seen[0]), filing, seen[1])
         with filer.preparing_phase() if filer is not None else contextlib.nullcontext():
             # a close meanwhile does not wait for it (`Stopped`: nothing of the entry is written)
             ready = ahead.result() if ahead is not None else self._prepare_entry(entry)
+            if isinstance(ready, IngestResult) and ahead is not None:
+                ready = self._prepare_entry(entry)  # "unchanged" was said before the entries in front of it were filed: look again
         if isinstance(ready, IngestResult):
             return self._settle(ready, filing, self._raw_of(origin))
+        ready.source.arrived = entry.aside
         return self._file(ready, filing=filing)
 
     def _prepare_entry(self, entry: _filer.Entry) -> Prepared | IngestResult:
         """The model calls of an entry before the wiki's lock (`_prepare`), under its author, at most `cfg.concurrency` at once in the
         process: by the filer for the entry it files, or ahead, in a thread of its own, for the ones that follow (`Filer._prefetch`).
-        Writes nothing."""
+        Files nothing; the one write is `_adopt`, which gives a raw copy saved without an origin its origin."""
         origin = Origin.from_dict(entry.origin) if entry.origin else None
         text, title, fields, event_at = entry.text, entry.title or None, dict(entry.fields), entry.event_at
 
         def source(ctx: StepContext) -> Source:
-            return Source(text, title, None, origin, fields, event_at=event_at, event_day=entry.event_day)
+            return Source(text, title, None, origin, fields, event_at=event_at, event_day=entry.event_day, external=entry.external)
 
         with authored(entry.author or self.author), holding(self._preparing):
             return self._prepare(source)
@@ -829,18 +976,21 @@ class Wiki:
         fields: dict[str, Any] | None = None,
         author: str | None = None,
         at: datetime | None = None,
+        external: bool = False,
     ) -> IngestResult:
         """File a text. With an `origin` already ingested with the same hash or version, nothing is done.
 
         That case returns action "unchanged" (no model call, no file written) with the note that cites the copy, and an `at` is not
         kept. `at` is when the thing the text tells of happened, kept in the raw copy as `remember` keeps it (`event_at`, `event_day`).
+        `external`: the user neither said nor wrote it, as in `remember`.
         `fields` is user data the steps may read (`ctx.source.fields`). Called from several threads, up to `cfg.concurrency`
         of them read and summarize at once and the rest wait; filing is one at a time, under the bundle's lock.
 
         In CROW mode, a document that makes a folder hold `SPLIT_AT` direct notes or more (and a new multiple of it
         since the last attempt) is followed by one attempt to split that folder (see `_split`).
         """
-        return self._ingest(_when(at)(lambda ctx: Source(text, title, resource, origin, dict(fields or {}))))
+        given = Source(visible(text), title, resource, origin, dict(fields or {}), external=external)
+        return self._ingest(_when(at)(lambda ctx: self._not_purged(given)))
 
     @by_author
     def ingest_file(
@@ -853,14 +1003,15 @@ class Wiki:
         fields: dict[str, Any] | None = None,
         author: str | None = None,
         at: datetime | None = None,
+        external: bool = False,
     ) -> IngestResult:
-        """Ingest a file (see `files.READABLE` for the types the default `extract` step reads); its name is the title. `at` as in
-        `ingest` (every sheet of a spreadsheet gets it).
+        """Ingest a file (see `files.READABLE` for the types the default `extract` step reads); its name is the title. `at` and
+        `external` as in `ingest` (every sheet of a spreadsheet gets them).
 
         A spreadsheet gives one note per sheet: the result is the first sheet's, the others are in its `parts`.
         """
         when = _when(at)
-        item = Item(filename, data=data, resource=resource, origin=origin, fields=dict(fields or {}))
+        item = Item(filename, data=data, resource=resource, origin=origin, fields=dict(fields or {}), external=external)
         items = self._sheet_items(item)
         if items == [item]:
             return self._ingest(when(self._source_of(item)))
@@ -948,9 +1099,10 @@ class Wiki:
         if not 1 <= workers <= 16:
             raise InputError("concurrency must be from 1 to 16")
         given = list(items)
+        self._journal().look()  # for `_not_purged`, once: then only the documents that are written look again, with the lock held
         with concurrent.futures.ThreadPoolExecutor(workers, thread_name_prefix="llmw2-sheets") as readers:
             groups = list(zip(given, readers.map(self._sheet_items, given), strict=True))
-        ordered = sorted((one for _, many in groups for one in many), key=batch_order)
+        ordered = _filing_order([one for _, many in groups for one in many])  # a later text of the wiki has the last word
         report = BatchReport()
         if not ordered:
             return report
@@ -1041,6 +1193,7 @@ class Wiki:
             planned.single = next(i for i, r in enumerate(planned.reads) if r is filing[0])
         elif filing and plan:
             documents = [(r.source.title, r.source.text) for r in filing if r.source is not None]
+            self._read_ahead()  # before the plan reads the tree: the notes it reads are then the ones every document takes
             try:
                 if fresh:
                     at = [i for i, r in enumerate(planned.reads) if isinstance(r, Read) and r.known is None and r.source is not None]
@@ -1076,35 +1229,41 @@ class Wiki:
         above (links and archived copies follow, "Moved" in `log.md`) and the folder is removed. A top-level folder with no
         note of its own and a single subfolder, itself made by the plans, is a wrapper: the subfolder's notes and subfolders
         go up into it and the subfolder is removed; the top-level folder keeps its name and description. A folder that was
-        there before the batch, one the routing made, and a top-level folder with one note stay. No model is asked.
+        there before the batch, one the routing made, and a top-level folder with one note stay. No model is asked. Each folder
+        is a section of its own, done whole or not at all: one that cannot be tidied now stays as it is, with a warning.
         Returns what moved, in order, as (path before, path after): a note's, or a folder's with all it holds."""
         planned = {f.rel for f in made}
         moved: list[tuple[str, str]] = []
         if not planned:
             return moved
-        with self.store.lock(undo=False):  # a wrapper's subfolders are moved whole
-            while planned:
-                root = self.store.load()
-                for rel in sorted(planned, key=lambda r: r.count("/"), reverse=True):
-                    folder = root.find(rel)
-                    if folder is None or folder.is_root:
-                        planned.discard(rel)
-                        continue
-                    try:
+        while planned:
+            rel, step, after = "", list[tuple[str, str]](), planned
+            try:
+                with self.store.lock():
+                    root = self.store.load()
+                    for rel in sorted(planned, key=lambda r: r.count("/"), reverse=True):
+                        folder = root.find(rel)
+                        if folder is None or folder.is_root:
+                            planned.discard(rel)
+                            continue
                         if folder.depth >= 2 and not folder.subfolders and len(folder.notes) == 1 and folder.parent is not None:
                             note = folder.notes[0].rel
-                            moved.append((note, self.store.move_note(note, folder.parent.rel).rel))
+                            step = [(note, self.store.move_note(note, folder.parent.rel).rel)]
                             self.store.remove_empty_folder(folder.rel, "one note, which moved to the folder above")
                             planned.discard(rel)
                             break
                         if folder.depth == 1 and not folder.notes and len(folder.subfolders) == 1 and folder.subfolders[0].rel in planned:
-                            moved += self._lift(folder, folder.subfolders[0], planned)
+                            step = self._lift(folder, folder.subfolders[0], after := set(planned))
                             break
-                    except InputError:  # a note or a folder is gone (another program): leave this one, go on with the rest
-                        planned.discard(rel)
-                        break
-                else:
+                    else:
+                        return moved
+            except (InputError, OSError) as e:  # another program took a note or a folder away, or holds one: undone, go on with the rest
+                log.warning("%s not tidied: %s", f"/{rel} is" if rel else "the folders of the batch are", e)
+                if not rel:  # not of a folder: the wiki cannot be written now
                     return moved
+                planned.discard(rel)
+                continue
+            moved, planned = moved + step, after
         return moved
 
     def _lift(self, top: Folder, child: Folder, planned: set[str]) -> list[tuple[str, str]]:
@@ -1187,10 +1346,14 @@ class Wiki:
 
         futures: list[concurrent.futures.Future[Prepared | IngestResult | None]] = []
 
+        done = {x.origin.key for x, _ in report.results if x.origin}  # the origins filed, or tried, earlier in this batch
+
         def settle(i: int) -> IngestResult | InputError | ReplyInvalid:
             """Wait for item `i` to be prepared, then file it; its own InputError or ReplyInvalid is its result."""
             try:
                 ready = futures[i].result()
+                if isinstance(ready, IngestResult) and (origin := window[i].origin) is not None and origin.key in done:
+                    ready = self._prepare(self._source_of(window[i]))  # "unchanged" was said before that one was filed: look again
             except (InputError, ReplyInvalid) as e:
                 return e
             assert ready is not None  # only items after a failure are skipped, and the loop stops at that one
@@ -1202,6 +1365,10 @@ class Wiki:
             except NoteChanged as e:  # a note it needed changed meanwhile: nothing of it is written, the next run files it
                 log.warning("%s is not filed, the next run files it: %s", window[i].filename, e)
                 return e
+            except InputError as e:
+                if not ready.source.copy or (self.store.root / ready.source.copy.lstrip("/")).is_file():
+                    raise
+                return e  # its raw copy was forgotten meanwhile: the others are filed
 
         with concurrent.futures.ThreadPoolExecutor(workers, thread_name_prefix="llmw2-prepare") as pool:
             try:
@@ -1218,6 +1385,8 @@ class Wiki:
                     if i == single and isinstance(result, IngestResult) and not fixed:
                         _follow(report, self._split(result))  # it may move the notes of the windows before
                     report.results.append((item, result))
+                    if item.origin is not None:
+                        done.add(item.origin.key)
                     if on_result is not None:
                         on_result(item, result)
             finally:
@@ -1229,6 +1398,7 @@ class Wiki:
         link = item.resource or (item.origin.link if item.origin else None) or item.filename
 
         def source(ctx: StepContext) -> Source:
+            before = None
             if item.text is not None:
                 text = item.text
             else:
@@ -1236,11 +1406,19 @@ class Wiki:
                 if data is None:
                     assert item.fetch is not None  # an Item holds exactly one of text, data and fetch
                     data = item.fetch()
+                before = html_as_it_was(data, item.filename)
                 text = check_extract(self.steps.extract(ctx, data, item.filename))
             name = PurePath(item.filename).name if item.text is None else None  # a sheet or a text is shown as before
-            return Source(
-                text, title_of(item.filename), link, item.origin, dict(item.fields), name, event_at=item.event_at, event_day=item.event_day
-            )
+            external = item.external
+            if not external and item.external_markers is not None:
+                hashes, keys = item.external_markers
+                external = any(content_hash(t) in hashes for t in (text, before) if t) or _origin_in(item.origin, keys)
+            title = item.title if isinstance(item, _Copy) and item.title else title_of(item.filename)
+            return self._not_purged(Source(
+                text, title, link, item.origin, dict(item.fields), name, event_at=item.event_at,
+                event_day=item.event_day, external=external, author=item.author,
+                copy=item.copy if _own(item, self.store.root) else None, before=before,
+            ))
 
         return source
 
@@ -1272,6 +1450,8 @@ class Wiki:
                 fields=dict(item.fields),
                 event_at=item.event_at,
                 event_day=item.event_day,
+                external=item.external,
+                external_markers=item.external_markers,
             )
             for name, text in found
         ]
@@ -1290,6 +1470,7 @@ class Wiki:
     def _ingest(self, source: Callable[[StepContext], Source], before: Sequence[IngestResult] = ()) -> IngestResult:
         """Prepare and file one source, then the split of its folder; `before`: results given earlier in the same call (the sheets
         before this one), pointed at where the split moved their notes too."""
+        self._journal().look()  # for `_not_purged`
         with holding(self._preparing):  # at most `cfg.concurrency` calls prepare at once; they wait here, not for the lock
             ready = self._prepare(source)
         if isinstance(ready, IngestResult):
@@ -1308,18 +1489,35 @@ class Wiki:
         """
         return self._summarize(self._read(source))
 
+    def _not_purged(self, src: Source) -> Source:
+        """A document given again while a purge of it has files to delete still: filed now, or "unchanged", it would go with them. Not asked
+        of the journal's entries, which the filer keeps behind such a purge."""
+        if self._purging(src.origin.key if src.origin is not None else _filer.sha_key(src.text)):
+            raise NoteChanged("a purge of this document has files to delete still (see `status`): it can be filed again once they are gone")
+        return src
+
+    def _purging(self, key: str) -> bool:
+        """Whether a purge of this key, or of the spreadsheet it is a sheet of, has files to delete still, at the last look at the journal.
+        It finds them by their key: before a copy is given another origin, or taken for filed, this is asked."""
+        return any(self._journal().deletes(_entry_key(k)) for k in files_of({key}))
+
     def _read(self, source: Callable[[StepContext], Source]) -> Read:
         """Extract the source and check "unchanged"."""
         librarian = self.librarian()
         with self.tracker.span() as used:
             src = source(librarian.ctx)
-            if not src.text.strip():
+            if not (src.text.strip() or src.before):
                 raise InputError("nothing to ingest: the source is empty")
             self._require_classifier()
             self.store.init()
-            if src.origin is not None and (known := self._unchanged(src.origin, src.text) or self._adopt(src.origin, src.text)):
-                return Read(librarian, used, known=known)
-        return Read(librarian, used, src)
+            for text in (src.text, src.before):
+                if src.origin is None or not text:
+                    continue
+                if known := self._unchanged(src.origin, text, src) or self._adopt(src.origin, text, src.external):
+                    return Read(librarian, used, known=known)
+            if not src.text.strip():
+                raise InputError("nothing to ingest: the source is empty")
+        return Read(librarian, used, replace(src, before=None))
 
     def _summarize(self, read: Read) -> Prepared | IngestResult:
         """What follows `_read`: the result of an unchanged document, or the summarized source ready to be filed."""
@@ -1336,34 +1534,68 @@ class Wiki:
         ready.usage = used
         return ready
 
+    def _read_ahead(self) -> None:
+        """`WikiStore.read_ahead`, with the values `linking.rare_scores` compares where it runs: with a classifier."""
+        self.store.read_ahead(self._search.index.notes, linking.warm if self.classifier is not None else lambda root: None)
+
     def _file(self, prepared: Prepared, folder: str | None = None, fixed: bool = False, *, filing: Filing | None = None) -> IngestResult:
         """File what `_prepare` made, one writer at a time; the origin is checked again, as it may have been filed meanwhile.
 
         `folder` (a label) is where a group of the batch plan goes: the note is filed there without routing. `fixed`: a
         rebuild, which opens no folder. `filing`: the entry of the journal this is the filing of: its id goes in the commit record, with
-        what was done, and the `F` record is written once the section is durable (and, if the process dies before, by whoever recovers)."""
-        told: list[dict[str, Any]] = []
-        hook = (lambda: filing.put(told[0])) if filing is not None else None
-        with self.store.lock(id=filing.entry.id if filing is not None else None, after_commit=hook), self.tracker.filing():
-            if filing is not None:
-                filing.check()  # forgotten by a purge while it was prepared: nothing is written
-            origin = prepared.source.origin  # the librarian reads the tree, then writes on what it read
-            if origin is not None and (known := self._unchanged(origin, prepared.source.text)) is not None:
-                known.usage = prepared.usage
-                if filing is not None:
-                    told.append(self._seen_again(known, filing, self._raw_of(origin)))
-                return known
+        what was done, and the `F` record is written once the section is durable (and, if the process dies before, by whoever recovers).
+
+        When the client answers the models, the section of an entry of the journal does not wait for it with the lock held (`ahead.Kept`):
+        it is filed in the filer's own thread, where there is an undo log to go back with. Any other filing keeps the lock while it asks."""
+        kept = Kept() if filing is not None and self._client_filing else None
+        librarian: Librarian | None = None
+        asked = UsageReport()  # of the calls made between two passes of the section
+        self._read_ahead()
+        while True:
+            told: list[dict[str, Any]] = []
+            hook = (lambda told=told: filing.put(told[0])) if filing is not None else None
             try:
-                result = self._librarian_for(filing, fixed).file(prepared, planned=folder)
-            except BaseException:
-                self.store.forget()  # what a batch kept of the tree may not be what is on disk now
-                raise
-            if filing is not None:
-                related = [i for rel in result.related if (i := self._note_id(rel))]
-                told.append(_filer.frecord(result, filing, related))
-                if (section := txn.current()) is not None:
-                    section.set_result(told[0])
-            return result
+                with self.store.lock(id=filing.entry.id if filing is not None else None, after_commit=hook), self.tracker.filing():
+                    if filing is not None:
+                        filing.check()  # forgotten by a purge while it was prepared: nothing is written
+                    origin = prepared.source.origin  # the librarian reads the tree, then writes on what it read
+                    if filing is None:
+                        self._journal().look()
+                        self._not_purged(prepared.source)
+                    text = prepared.source.text
+                    if origin is not None and (known := self._unchanged(origin, text, prepared.source)
+                                               # the same text filed with no origin meanwhile (`_adopt`, again with the lock held)
+                                               or self._adopt_held(origin, text, prepared.source.external)) is not None:
+                        known.usage = prepared.usage
+                        known.usage.merge(asked)
+                        if filing is not None:
+                            told.append(self._seen_again(known, filing, self._raw_of(origin)))
+                        return known
+                    if librarian is None:
+                        librarian = self._librarian_for(filing, fixed)
+                        if kept is not None:
+                            librarian.through(kept, ahead=False)  # type: ignore[arg-type]  # not ahead: only `take`, which both have
+                    if kept is not None:
+                        kept.start()
+                    try:
+                        result = librarian.file(prepared, planned=folder)
+                    except Unanswered:  # undone by the store, which forgets only what was written
+                        raise
+                    except BaseException:
+                        self.store.forget(origins=kept is None)  # what a batch kept of the tree may not be what is on disk now
+                        raise
+                    result.usage.merge(asked)
+                    if filing is not None:
+                        related = [i for rel in result.related if (i := self._note_id(rel))]
+                        told.append(_filer.frecord(result, filing, related))
+                        if (section := txn.current()) is not None:
+                            section.set_result(told[0])
+                    return result
+            except Unanswered:  # the section is undone and the lock let go
+                assert kept is not None
+                with self.tracker.filing(), self.tracker.span() as used:
+                    kept.ask()
+                asked.merge(used)
 
     def _librarian_for(self, filing: Filing | None, fixed: bool) -> Librarian:
         """The librarian of a section. For an entry the filer files in CROW, it takes the answers asked ahead for the entry's requests
@@ -1379,6 +1611,10 @@ class Wiki:
             librarian.through(answers, ahead=False)
         librarian.on_tree = filer.rehearse_next
         return librarian
+
+    def _held_back(self, entry: _filer.Entry) -> bool:
+        """Whether `entry` is not to be filed, so no model is asked about it (`memory.ClientFiling`)."""
+        return False
 
     def _rehearses(self) -> bool:
         """Whether the filer asks the route of the next entry ahead: in CROW, while it prepares entries ahead (`cfg.concurrency` > 1)."""
@@ -1415,41 +1651,87 @@ class Wiki:
 
         A spreadsheet's sheets ("<key>#<sheet>") are marked with it.
         """
+        self._not_held(key)
         with self.store.lock():
             record = self.store.mark_origin_removed(key)
             for sheet in sorted(self.store.origin_keys(key + "#")) if is_spreadsheet(key) else []:
                 record = self.store.mark_origin_removed(sheet) or record
             return record
 
-    def _adopt(self, origin: Origin, text: str) -> IngestResult | None:
+    def _not_held(self, key: str) -> None:
+        """The document of `key` is gone: a rebuild that stopped, run again, does not follow a file at its path that the rules leave out."""
+        gone = {key, *(key[:i] for i, char in enumerate(key) if char == "#")}  # a sheet too, with its file
+        if gone & txn.read_rebuild(self.store.root)[2]:
+            with self.store.lock():
+                if held := txn.read_rebuild(self.store.root)[2]:
+                    txn.mark_rebuild(self.store.root, held=held - gone)
+
+    def _filed_again(self) -> None:
+        """Called in a section that deletes notes, before it deletes: the files that a rebuild that stopped has filed are no longer due. A
+        hidden file whose copies go now is then not followed by the next sync or rebuild."""
+        held = txn.read_rebuild(self.store.root)[2]
+        if held and (done := held & files_of(self.store.origin_keys(f"{LocalFolderSource.name}:"))):
+            txn.mark_rebuild(self.store.root, held=held - done)
+
+    def _adopt(self, origin: Origin, text: str, external: bool) -> IngestResult | None:
         """The result of an origin no raw copy has, when a copy with this text was filed without one (a single ingest).
 
         The copy takes the origin, so the next sync recognises it: nothing is filed again.
         """
+        # looked first without the lock: a preparation does not wait for the document being filed when there is nothing to adopt
+        if self.store.find_origin(origin.key) is not None or self.store.seen_text(text) is None:
+            return None
         with self.store.lock():
-            if self.store.find_origin(origin.key) is None and self.store.adopt_raw(origin, text):
-                return self._unchanged(origin, text)
-        return None
+            return self._adopt_held(origin, text, external)
 
-    def _unchanged(self, origin: Origin, text: str) -> IngestResult | None:
-        """The result to give back when this origin is already filed with the same content or version."""
+    def _adopt_held(self, origin: Origin, text: str, external: bool) -> IngestResult | None:
+        """`_adopt`, the lock held; not a copy that a purge is to delete."""
+        if origin.id.removeprefix(EXTERNAL_KEY).startswith(LABELLED_KEY):  # the copy has no fields: "unchanged" would lose these
+            return None
+        if self.store.find_origin(origin.key) is not None or self.store.seen_text(text) is None:
+            return None
+        self._journal().look()
+        if self._purging(_filer.sha_key(text)) or not self.store.adopt_raw(origin, text, external):
+            return None
+        return self._unchanged(origin, text)
+
+    def _unchanged(self, origin: Origin, text: str, source: Source | None = None) -> IngestResult | None:
+        """The result to give back when this origin is already filed with the same content or version, or, for a text filed again
+        from its raw copy (`source.copy`), with one that arrived later."""
         record = self.store.find_origin(origin.key)
         if record is None or record.removed:
             return None
-        if record.hash != content_hash(text) and not (origin.version and origin.version == record.version):
+        copy = source.copy if source is not None else None
+        later = copy is not None and record.raw[:20] > copy[:20]
+        same_version = bool(origin.version) and origin.version == record.version
+        if not later and record.hash != content_hash(text) and not same_version:
             return None
         rel = record.notes[-1] if record.notes else ""
         note = self.store.read(rel) if rel else None
+        if note is not None and source is not None and not (copy or same_version) and self._back_to(origin.key, record.raw, note, source):
+            return None
         title, note_id = (note.title, note.id or "") if note is not None else ("", "")
         folder = "/" + rel.rpartition("/")[0]
         return IngestResult("unchanged", rel, title, folder, [], [], [], UsageReport(), note_id=note_id)
 
-    def ask(self, question: str, where: dict[str, Any] | None = None, *, at: datetime | date | None = None) -> Answer:
+    def _back_to(self, key: str, raw: str, note: Note, source: Source) -> bool:
+        """Whether the version of `key` that arrived last (`raw`) is one of an earlier day than another the note holds, which it left in
+        force, and `source` gives its text again as of a later day, or of now: a return to it, not the same document again."""
+        cited = {str(s.get("resource")): s for s in note_sources(note.frontmatter)}
+        last, day = cited.get(raw, {}), source_day({"event_day": source.event_day, "event_at": source.event_at})
+        if not source_day(last) or (day and day <= source_day(last)):
+            return False
+        return any(source_day(last) < source_day(cited[r]) for r in self.store.origins_raws([key]).get(key, ()) if r in cited)
+
+    def ask(
+        self, question: str, where: dict[str, Any] | None = None, *, at: datetime | date | None = None, translation: str = ""
+    ) -> Answer:
         """Answer a question from the wiki. `where` (field -> value) restricts it to the notes whose `fields` hold all of
         them, compared as text. It filters what is read: the rest of the wiki (its pages, links and index) shows every note.
 
         `at` is when the question is asked (a datetime with a time zone, its day in that zone; or a date): the answer is told that day.
-        The search reads the question as it is.
+        The search does not read that day. `translation`: the question in the other language of a wiki with notes in two (`languages`),
+        which the caller translates: the notes are found and chosen by both, the answer is to `question`.
 
         In CROW mode, what `remember` keeps is read before it is filed, as `search` finds it: an entry of the journal whose note the
         index does not have yet may be read and cited as `pending:<id>` (`Answer.citations`, `read_note`), until the index has its
@@ -1470,13 +1752,30 @@ class Wiki:
             raise InputError("`at` is a datetime with a time zone, or a date")
         chars = self.cfg.effective_note_chars  # an entry is read as long as a note may be
         pending = [(self._pending_hit(p), self._pending_note(p, chars)) for p in self._pending(where)] if self.cfg.mode == "crow" else []
-        if day is None:  # as before: a Researcher whose `ask` takes no `day` still answers
-            return self.researcher().ask(question, where, pending)
-        return self.researcher().ask(question, where, pending, day=day)
+        # as before: a Researcher whose `ask` takes no `day`, or no `translation`, still answers
+        more: dict[str, Any] = {k: v for k, v in (("day", day), ("translation", translation.strip())) if v}
+        researcher = self.researcher()
+        try:  # the clients of a wiki in two languages always fill `translation`
+            inspect.signature(researcher.ask).bind(question, where, pending, **more)
+        except TypeError:
+            more.pop("translation", None)
+        return researcher.ask(question, where, pending, **more)
 
-    def search(self, query: str, k: int = 8, where: dict[str, Any] | None = None, passages: int | None = None) -> Hits:
+    def search(
+        self,
+        query: str,
+        k: int = 8,
+        where: dict[str, Any] | None = None,
+        passages: int | None = None,
+        in_force: bool = False,
+        external: bool = True,
+        translation: str = "",
+    ) -> Hits:
         """The best `k` notes for `query` (8 by default, as the command line, the HTTP API and the MCP tool), with no model call
-        of the library. `where` restricts it as in `ask`.
+        of the library. `where` restricts it as in `ask`. `in_force=True` omits fully superseded notes and `external=False` omits
+        external notes and pending entries, both applied before the top-`k` cut. `translation`: the words of `query` in the other
+        language of a wiki with notes in two (`languages`), which the caller translates: it is one search with the words of both, so which
+        of the two arguments holds which language does not matter.
 
         With `search_passages` (on by default; `passages`, when given, says how many characters, 0 for none), each hit also carries in
         `Hit.passages` at most SEARCH_PASSAGES characters of the sources its note cites, word for word: the passages of its latest raw
@@ -1489,7 +1788,8 @@ class Wiki:
         BM25 on each note (title, summary and body, without See also). With an `embedder`, word and meaning rankings are combined
         by Reciprocal Rank Fusion (`fusion="rrf"`, the default), priming the top word and meaning hits; with `fusion="slots"`, the
         first `k - 1` come from the nearest by meaning and one from BM25, no note twice, the rest filled in the order of meaning.
-        The vectors are kept in the bundle under the hash of the note, so a search embeds only the notes new or changed since.
+        The vectors are kept in the bundle under the hash of the note, so a search embeds only the notes new or changed since. While the
+        embedder does not answer the notes are found by their words alone (`Hits.words_alone`), and it is asked again after a minute.
 
         The words of the notes are kept in an index file of the bundle (`.llmw2/cache/search-v<schema>.sqlite`), shared by every process on
         the wiki: a search lists the wiki's files and reads only the notes new or changed since. The file is a cache, never the
@@ -1514,38 +1814,132 @@ class Wiki:
         """
         if not query.strip():
             raise InputError("empty question")
+        if translation.strip():
+            query = f"{query}\n{translation}"
         began = time.monotonic_ns()  # the wait on a build in the background counts from here (`NoteSearch._building`)
+        pending_by_path: dict[str, Pending] = {}
+
+        def queue(building: bool) -> list[SearchPending]:
+            pending_by_path.clear()
+            out: list[SearchPending] = []
+            for p in self._pending(where, building):
+                if not external and (entry := self._journal().entries.get(p.id)) is not None and entry.external:
+                    continue
+                pending_by_path[p.path] = p
+                out.append(self._pending_hit(p))
+            return out
+
+        judged: dict[str, Note] = {}  # the notes `allow` read, not read again for the hits
+
+        def allow(rel: str) -> bool:  # `in_force`, `external`: judged on the note's file, for the notes the ranking comes to
+            note = self.store.note_at(rel)
+            if note is not None:
+                judged[rel] = note
+            if note is None or (not external and note.external):
+                return False
+            return not (in_force and arcs.status(note.frontmatter, note.rel, self._note_exists).startswith("Status: superseded"))
+
         with self._search.index.looked():  # one look at the index's file for the queue (`_pending`) and the search
             # the queue once the index is synced (and the wait on a build over): the file says which of the entries' notes it has
-            found = self._search.find(
-                self.store, query, k, where, lambda building: [self._pending_hit(p) for p in self._pending(where, building)], began
-            )
-        hits = Hits(Hit(rel, title, summary, i) for i, (rel, title, summary) in enumerate(found, 1))
+            found = self._search.find(self.store, query, k, where, queue, began, allow if in_force or not external else None)
+        hits, notes = self._enrich_hits(found, pending_by_path, judged, arcs.shown_by(where, self.store.note_at))
         chars = (SEARCH_PASSAGES if self.cfg.search_passages else 0) if passages is None else passages
         if chars > 0 and hits:
             try:  # the index made, or brought up to the raw folder, in MAKING_S seconds at most
                 best = self._sources.best(self.store, time.monotonic() + MAKING_S)
-                hits = Hits(replace(h, passages=self._passages(query, h.path, chars, best, self._sources.copies)) for h in hits)
+                copies = functools.partial(self._sources.copies, sync=False)  # `best` just looked at the raw folder: once a search
+                hits = Hits(
+                    replace(h, passages=self._passages(query, notes[h.path], chars, best, copies))
+                    if h.path in notes and not h.path.startswith(PENDING)
+                    else h
+                    for h in hits
+                )
             except (sqlite3.Error, Making) as e:  # being made, or its file failed (locked past its wait, a full disk): copies read now
                 level = logging.INFO if isinstance(e, Making) else logging.WARNING
                 log.log(level, "the search reads the sources of its hits without the passages' index: %s", e)
                 read = self._sources.read
-                hits = Hits(replace(h, passages=self._passages(query, h.path, chars, reading.best_passages, read)) for h in hits)
-        hits.partial = found.partial
+                hits = Hits(
+                    replace(h, passages=self._passages(query, notes[h.path], chars, reading.best_passages, read))
+                    if h.path in notes and not h.path.startswith(PENDING)
+                    else h
+                    for h in hits
+                )
+        hits.partial, hits.words_alone = found.partial, found.words_alone
+        if where and not hits and hits.partial is None:
+            hits.unmet = self._unmet(where)
         return hits
 
+    def _unmet(self, where: dict[str, Any]) -> str:
+        """Why `where` keeps no note, for who asked with it: a field no note has, with the names of the fields there are (FIELDS_NAMED at
+        most, those of more notes first), or values no note has; "" when a note has them, and it is the words that found nothing."""
+        waiting = self._pending()
+        names = self._search.index.field_names() + collections.Counter(str(name) for p in waiting for name in p.fields)
+        if none := [name for name in where if str(name) not in names]:
+            there = ", ".join(self._redacted(name)[:40] for name, _ in names.most_common(FIELDS_NAMED))
+            return f"No note has the field {', '.join(none)}. " + (f"Fields there are: {there}." if there else "No note has any field.")
+        if self._search.index.rels(where) or any(fields_match(p.fields, where) for p in waiting):
+            return ""
+        return f"No note has {', '.join(f'{k}={v}' for k, v in where.items())}: a value is compared whole."
+
+    def languages(self) -> list[str]:
+        """The languages the notes are written in, by their English names (Italian, English, French, German, Spanish, Portuguese): those of
+        at least one note in twenty, from the search index and with no model call; none until the index is built."""
+        return self._search.index.languages()
+
+    def _enrich_hits(
+        self, found: Sequence[tuple[str, str, str]], pending: dict[str, Pending], read: dict[str, Note],
+        shown: Callable[[str], bool] | None = None,
+    ) -> tuple[Hits, dict[str, Note]]:
+        """Fill `external`, `day` (latest source's event day only) and `status` (`shown`: `arcs.status`) for the `k` hits returned after
+        ranking."""
+        there: dict[str, bool] = {}
+
+        def exists(rel: str) -> bool:
+            if rel not in there:
+                there[rel] = self._note_exists(rel)
+            return there[rel]
+
+        hits = Hits()
+        notes: dict[str, Note] = {}
+        for i, (rel, title, summary) in enumerate(found, 1):
+            if rel.startswith(PENDING):
+                p = pending.get(rel)
+                note = self._pending_note(p, 0) if p is not None else None
+            else:
+                note = read.get(rel) or self.store.note_at(rel)
+            if note is None:
+                hits.append(Hit(rel, title, summary, i))
+                continue
+            notes[rel] = note
+            day = self._event_day(note)
+            status = _hit_status(arcs.status(note.frontmatter, note.rel, exists, shown))
+            hits.append(Hit(rel, title, summary, i, external=note.external, day=day, status=status))
+        return hits, notes
+
+    def _event_day(self, note: Note) -> str:
+        """Event day of `note`'s latest source ("YYYY-MM-DD"), or "" when it has none."""
+        line = reading.note_day(note, self._raw_day)
+        return line.removeprefix("Day: ") if line.startswith("Day: ") else ""
+
+    def _raw_day(self, raw: str) -> str | None:
+        """The event day of a raw copy ("/raw/…") from its frontmatter (`raw_day`, else `raw_event_at`), cached on this Wiki."""
+        if raw not in self._raw_days:
+            day = self.store.raw_day(raw)
+            if dates.day_of(day) is None:
+                day = self.store.raw_event_at(raw)
+            self._raw_days[raw] = day
+        return self._raw_days[raw]
+
+    def _note_exists(self, rel: str) -> bool:
+        """Whether `rel` is a note file currently on disk in the wiki."""
+        return self.store.is_note_path(rel) and ".." not in rel.split("/") and (self.store.root / rel).is_file()
+
     def _passages(
-        self, query: str, path: str, chars: int, best: Callable[..., list[tuple[Any, int, str]]], sourced: Callable[..., Any]
+        self, query: str, note: Note, chars: int, best: Callable[..., list[tuple[Any, int, str]]], sourced: Callable[..., Any]
     ) -> tuple[str, ...]:
-        """`search` with passages: those of the sources of the note at `path` (`sourced`: `Sources.copies`, or `Sources.read` without
+        """`search` with passages: those of the sources of `note` (`sourced`: `Sources.copies`, or `Sources.read` without
         the index) that match `query` best, in at most `chars` characters (`best`: `Sources.best`, or `reading.best_passages`), each
-        through `redact` as the hit's title and summary; none for a pending entry or a note gone or not readable since the search."""
-        if path.startswith(PENDING):
-            return ()
-        try:
-            note = self.store.read(path)
-        except (OSError, ValueError, InputError):
-            return ()
+        through `redact` as the hit's title and summary."""
         copies, _ = sourced(self.store, [note])
         return tuple(self._redacted(text) for _, _, text in best(query, copies, chars))
 
@@ -1594,6 +1988,9 @@ class Wiki:
             if gone:
                 dropped = hub.unshow_gone(gone)
                 shown = [p for p in shown if p.id not in dropped]
+        if shown:  # of a key kept twice before filing, its last version alone
+            latest = hub.latest()
+            shown = [p for p in shown if (e := hub.entries.get(p.id)) is None or latest.get((e.key, e.external), p.id) == p.id]
         return [p for p in shown if not where or fields_match(p.fields, where)]
 
     def _pending_hit(self, p: Pending) -> SearchPending:
@@ -1604,21 +2001,59 @@ class Wiki:
         """An entry as a note with no folder, whose file is none (a name in the journal's folder that no file has); `body_chars`: it
         holds at most this much of the text (an answer reads it as it reads a note). Made only for `ask` and `read_note`."""
         _, title, summary, _ = self._pending_hit(p)
-        meta = {"title": title, "description": summary, "fields": p.fields}
+        meta: dict[str, Any] = {"title": title, "description": summary, "fields": p.fields}
+        entry = self._journal().entries.get(p.id) if self._hub is not None or (self.cfg.bundle / J.JOURNAL_DIR).is_dir() else None
+        source: dict[str, Any] = {}
+        if entry is not None:
+            if entry.event_at:
+                source["event_at"] = entry.event_at
+            if entry.event_day:
+                source["event_day"] = entry.event_day
+            if entry.external:
+                source["external"] = True
+        if source:
+            meta["sources"] = [source]
         return Note(self.cfg.bundle / J.JOURNAL_DIR / p.id, p.path, meta, p.text[:body_chars])
 
     def read_note(self, path: str) -> Note:
         """The note at a bundle path, or an entry that `search` or `ask` gave as `pending:<id>`: while it is not filed, the entry as a
-        note with no folder; once filed, the note it went in (the `F` record of the journal says which). FileNotFoundError, as for a
-        path with no note, for an entry forgotten by a purge, one this process does not know, and a note gone since."""
+        note with no folder; once filed, the note it went in (the `F` record of the journal says which). One given up, which no search
+        gives (`status` names it), says in its `status` what it was given with and what to do. FileNotFoundError, as for a path with no
+        note, for an entry forgotten by a purge, one this process does not know, and a note gone since."""
         if not path.startswith(PENDING):
             return self.store.read(path)
         found = next((p for p in self._pending() if p.path == path), None)
         if found is not None:
             return self._pending_note(found)
-        if (filed := self._filed_note(path.removeprefix(PENDING))) is not None:
+        ident = path.removeprefix(PENDING)
+        if (filed := self._filed_note(ident)) is not None:
             return self.store.read(filed)
+        hub = self._hub
+        e = hub.entries.get(ident) if hub is not None else None
+        if hub is None or e is None or e.forgotten:
+            raise FileNotFoundError(path)
+        if e.secret:  # neither its text nor its title, whoever asks
+            gone = _filer.Pending.of(e.id, "Set aside", "", {}, "", e.at)
+            note = self._pending_note(gone)
+            note.status = f"Set aside, in no note ({path}, {hub.given(e)}). {_filer.SECRET_HOW}.\n"
+            return note
+        if e.given_up:
+            note = self._pending_note(hub.as_pending(e))
+            note.status = f"Set aside, in no note ({hub.given(e)}). {_filer.ASIDE_HOW}.\n"
+            return note
+        if (newer := hub.latest().get((e.key, e.external), ident)) != ident:  # replaced before it was filed: the new version
+            return self.read_note(PENDING + newer)
         raise FileNotFoundError(path)
+
+    def _set_aside(self) -> str | None:
+        """The line that a search or an answer ends with, over MCP and on the command line, when there are memories given up, as neither
+        shows them; None with none."""
+        if not self._has_journal():
+            return None
+        hub = self._journal()
+        hub.refresh()
+        n = hub.failed_count()
+        return f"{n} memories set aside are in no note and not in these results: status names them" if n else None
 
     def _filed_note(self, ident: str) -> str | None:
         """The note an entry of the journal went in, from its `F` record; None for an entry forgotten, not filed or not known."""
@@ -1941,6 +2376,40 @@ class Wiki:
             return self.store.move_note(path, folder)
 
     @by_author
+    def set_arc(self, path: str, later: str, value: bool, *, of: str = "", author: str | None = None) -> Note:
+        """Take the update arc between two notes off (`value` false) or put back one taken off: the note at `path` is, or is not,
+        amended, replaced or withdrawn by the one at `later` (the same path, with `of` the raw copy of the earlier document, for an arc
+        inside one note). No text changes. An arc taken off stays off when the later document is filed again.
+
+        InputError when there is no note at `path` or it has no such arc to take off or to put back; a `later` note that is gone is fine.
+        """
+        _not_pending(path)
+        with self.store.lock():
+            try:
+                note = self.store.read(path)
+            except FileNotFoundError:
+                raise InputError(f"no note at {path}") from None
+            later, kind = later.strip().lstrip("/"), ""
+            try:
+                other = self.store.read(later) if later != note.rel else None
+            except (OSError, ValueError):  # gone, or a file that cannot be read
+                other = None
+
+            def turned(fm: dict[str, Any]) -> bool:
+                nonlocal kind
+                kind = arcs.turn(fm, CHANGED_BY, later, of, value)
+                return bool(kind)
+
+            if not self.store.change_frontmatter(note, turned):
+                raise InputError(f"/{note.rel} has no {'arc taken off' if value else 'update arc'} from /{later}{of and f' about {of}'}")
+            if other is not None:
+                self.store.change_frontmatter(other, lambda fm: bool(arcs.turn(fm, CHANGES, note.rel, "", value)))
+            past = {"amends": "amended", "replaces": "replaced", "withdraws": "withdrawn"}[kind]
+            text = f"{past} by /{later} again" if value else f"no longer {past} by /{later}"
+            self.store.append_log("Changed", text, note.rel, note.title)
+            return note
+
+    @by_author
     def move_notes(self, moves: Sequence[tuple[str, str]], *, author: str | None = None) -> list[Note]:
         """Move many notes at once, as (note path, folder) pairs, each as `move_note` does; InputError (nothing moved)
         when a note or folder is missing or a note is already in its folder.
@@ -2067,7 +2536,7 @@ class Wiki:
         name = slugify(new_name, max_len=40, fallback="")
         if not name:
             raise InputError("a folder needs a name, in letters or digits")
-        with self.store.lock(undo=False):  # moves or deletes whole folders: not covered by the undo log
+        with self.store.lock():
             root = self._root_of(path)
             folder = self.store.move_folder(root.rel, name)
             self.store.append_log("Renamed folder", f"{root.label} to {folder.label}", f"{folder.rel}/{INDEX}", folder.label)
@@ -2080,7 +2549,7 @@ class Wiki:
         Subfolders keep their structure (one `target` has too is merged), links follow, and each note records the folder it
         came from (`moved_from`). InputError for a folder that is not top-level, or the same twice.
         """
-        with self.store.lock(undo=False):  # moves or deletes whole folders: not covered by the undo log
+        with self.store.lock():
             a, b = self._root_of(source), self._root_of(target)
             if a.rel == b.rel:
                 raise InputError(f"{a.label} cannot be merged into itself")
@@ -2108,6 +2577,7 @@ class Wiki:
             # the notes that link to it, or cite its raw copies, come from the index on disk (`SearchIndex.linking`, the wiki listed
             # under the lock, the notes it has not read as they are now among them): only its folder and those notes are read
             with self.store.session(), self.store.lock():
+                self._filed_again()
                 note = self.store.note_at(path.strip().lstrip("/"))
                 remembered = self._remembered_raws([note]) if note is not None else []
                 deleted = self.store.delete_note(path, linking=lambda targets: _notes_of(index.linking(self.store, targets)))
@@ -2120,6 +2590,7 @@ class Wiki:
             if place:
                 self.store.load()
             with self.store.lock():
+                self._filed_again()
                 root = self.store.load()  # the copy read before the lock, with what changed since listed again: the store's delete takes it
                 note = next((n for n in root.all_notes() if n.rel == path.strip().lstrip("/")), None)
                 remembered = self._remembered_raws([note]) if note is not None else []
@@ -2189,6 +2660,7 @@ class Wiki:
     def delete_folder(self, path: str, *, author: str | None = None) -> Deleted:
         """Delete a folder ("/finance") with everything in it, as `delete_note` does for each note."""
         with self.store.lock(undo=False):  # moves or deletes whole folders: not covered by the undo log
+            self._filed_again()
             root = self.store.load()
             folder = root.find(path)
             tomb = None
@@ -2207,9 +2679,39 @@ class Wiki:
             tomb = self._mark_journal(None)  # every raw copy goes: the journal's done entries go too
             self._search.close()
             self._sources.close()
+            if txn.rebuild_interrupted(self.store.root):  # nothing is due any more, also when this is cut or a rebuild runs now
+                txn.mark_rebuild(self.store.root, held=())
             deleted = self.store.clear()
+            running = FileLock(self.store.root / J.JOURNAL_DIR / "rebuild.lock")
+            if txn.rebuild_interrupted(self.store.root) and running.try_acquire():  # of one that runs now the mark stays until it ends
+                txn.clear_rebuild(self.store.root)
+                running.release()
         self._close_journal(tomb, deleted)
         return deleted
+
+    def _external_markers(self) -> tuple[set[str], set[str]]:
+        """Content hashes and origin keys of the wiki's external raw copies, read before a rebuild deletes them.
+
+        A hash that also belongs to a non-external copy is omitted so `rebuild(raw_items())` keeps a text the user also said
+        themselves as both external and the user's (its external item already carries `external=True`). For a sheet origin key
+        "<base>#<sheet>", "<base>" is kept too so a rebuilt spreadsheet stays external if its sheets change."""
+        hashes: set[str] = set()
+        own_hashes: set[str] = set()
+        keys: set[str] = set()
+        for fm, text in self.store.raw_copies():
+            h = content_hash(_as_ingested(fm, text))
+            if fm.get("external") is not True:
+                own_hashes.add(h)
+                continue
+            hashes.add(h)
+            origin = _origin_of(fm)
+            if origin is not None:
+                keys.add(origin.key)
+                if (base := _origin_base(origin)) is not None:
+                    keys.add(base)
+        if any(n.external and is_imported(n.frontmatter) for n in self.store.load().all_notes()):
+            keys.add(AS_NOTES)  # no origin has this key: `check_rebuild` reads it in the mark
+        return hashes - own_hashes, keys
 
     @by_author
     def rebuild(
@@ -2218,30 +2720,102 @@ class Wiki:
         *,
         concurrency: int | None = None,
         on_result: Callable[[Item, IngestResult | Exception], None] | None = None,
+        imported: bool = False,
         author: str | None = None,
     ) -> BatchReport:
         """File `items` again on the folders the wiki has: every note, raw copy, archived version and sync cursor goes, the
         folders stay with their descriptions, and the documents are filed (`ingest_many` with no plan) among them.
+        The items of this wiki's `raw_items()` keep their raw copy, so a rebuild that stops loses none of them: of the copies
+        read, only those not among the items go; those that arrived since are filed too, and those that cannot be read stay.
 
         No `plan` call is made, so with the same documents, summaries and classifier answers the notes go where they did
         before, apart from the ones that had moved by `_split` into folders that stay. The folders are fixed: a score under
         `tau_path` files the note in the best path's folder (no routing fallback to the LLM), "New subfolder" counts as
         "Here", no folder is created and none is split. Cannot be undone. A rebuild that
-        stops (the report says why) leaves the folders and the notes filed so far; run it again to start over.
+        stops (the report says why) leaves the folders and the notes filed so far; run it again to start over. With no item
+        nothing is deleted, and the report has `stopped`. Nor with imported notes in the wiki, unless `imported` (see `check_rebuild`).
+        InputError, with nothing changed, while another rebuild of the wiki runs, in any process.
         """
-        # A rebuild starts from nothing and, if it is interrupted, is done again from the start: no undo log for each document. A durable
-        # mark says so, and it is made BEFORE anything is deleted (a crash between the two would leave an emptied wiki with no sign);
-        # it is taken away when the rebuild has run to the end with nothing stopped or broken, after what it wrote is on the disk, and
-        # `check` reports it until then.
-        txn.mark_rebuild(self.store.root)
+        running = FileLock(self.store.root / J.JOURNAL_DIR / "rebuild.lock")
+        if not running.try_acquire():
+            raise InputError("another rebuild of this wiki is running, and this one changed nothing: wait for that one to end")
+        try:
+            return self._rebuild(items, concurrency, on_result, imported)
+        finally:
+            running.release()
+
+    def _rebuild(
+        self,
+        items: Iterable[Item],
+        concurrency: int | None,
+        on_result: Callable[[Item, IngestResult | Exception], None] | None,
+        imported: bool,
+    ) -> BatchReport:
+        """`rebuild`, once no other runs."""
+        batch = list(items)
+        if not batch:  # it would only empty the wiki, with what arrived since the items were read
+            files, unread = self.store.raw_files()
+            if not files and not unread and not any(txn.read_rebuild(self.store.root)):  # of a rebuild that was cut nothing is left to
+                txn.clear_rebuild(self.store.root)  # file; the mark that says which documents of a folder are external stays
+            why = f"{len(unread)} raw copies cannot be read, and there is no other document" if unread else "there is no document"
+            return BatchReport(stopped=f"{why} to file: nothing was done")
+        root = self.store.root
+        unreadable: list[str] = []
+        txn.ensure_journal_dir(root)  # a wiki that is not there yet is made
         with self.store.lock(undo=False):  # moves or deletes whole folders: not covered by the undo log
-            self.store.clear(keep_folders=True)
+            self.check_rebuild(batch, imported=imported)
+            # A rebuild starts from nothing and, if it is interrupted, is done again from the start: no undo log for each document. A
+            # durable mark says so, and it is made BEFORE anything is deleted (a crash between the two would leave an emptied wiki with
+            # no sign); it is taken away when the rebuild has run to the end with nothing stopped or broken, after what it wrote is on
+            # the disk, and `check` reports it until then.
+            hashes, keys = self._external_markers()
+            held = None
+            if given := {i.origin.key for i in batch if i.origin and not _own(i, root)}:  # their raw copies go: run again, it follows them
+                known_files = files_of(self.store.origin_keys(f"{LocalFolderSource.name}:", in_force=True))
+                held = given & (known_files | txn.read_rebuild(root)[2])
+            markers = txn.mark_rebuild(root, external_hashes=hashes, external_keys=keys, held=held)
+            batch = [replace(item, external_markers=markers) for item in batch]
+            drop: set[str] | None = None  # every raw copy goes
+            if own := [i for i in batch if _own(i, root)]:
+                known = frozenset[str]().union(*{i.known for i in own})
+                files, unreadable = self.store.raw_files()
+                late = [_as_copy(root, *file) for file in files if file[0] not in known]
+                batch += [replace(item, external_markers=markers) for item in late]
+                drop = set(known) - {i.copy for i in own}
+            cursors = folder_cursors(self)
+            self.store.clear(keep_folders=True, drop_raws=drop)
+            for path, cursor in cursors.items():
+                save_cursor(path, cursor)
         with self.store.undo_suspended():
-            report = self.ingest_many(items, concurrency=concurrency, on_result=on_result, plan=False)
+            report = self.ingest_many(batch, concurrency=concurrency, on_result=on_result, plan=False)
+        for resource in unreadable:
+            report.results.append((Item(resource, text=""), InputError("cannot be read: left as it is")))
         if report.stopped is None and not any(isinstance(r, Exception) and not isinstance(r, InputError) for _, r in report.results):
             txn.sync_tree(self.store.root)
-            txn.clear_rebuild(self.store.root)
+            # under the lock: a delete that has read the mark would write it again
+            with self.store.written_later(), self.store.lock(undo=False):  # no note is written: nothing for the index
+                txn.clear_rebuild(self.store.root)
         return report
+
+    def check_rebuild(self, items: Iterable[Item], *, imported: bool = False) -> None:
+        """Raise `InputError` when a `rebuild` with these items would spoil the notes `import_notes` took in: a model would write
+        their texts again. `imported`: it is what the user wants. Not from a folder when some are external: which of its files made
+        them is not known, and their words would become the user's."""
+        root = self.store.root
+        theirs = [n for n in self.store.load().all_notes() if is_imported(n.frontmatter)] if root.is_dir() else []
+        if theirs and not imported:
+            raise InputError(
+                f"{len(theirs)} imported note(s) would be deleted and their texts written again by a model, with other words, folders, "
+                "links and properties; what was changed in them here, and the words of a note that came with its sources and are not "
+                "in them, would be lost: nothing was done. To do it all the same: "
+                "`llmwiki2 rebuild --imported`, or `imported=True` from Python"
+            )
+        outside = any(n.external for n in theirs) or AS_NOTES in txn.read_rebuild(root)[1]  # there were, before a rebuild that was cut
+        if outside and not all(_own(i, root) for i in items):
+            raise InputError(
+                "the wiki has imported notes that are external, and in a folder they would be taken for the user's words: nothing was "
+                "done. Rebuild from the wiki's own copies, with no folder"
+            )
 
     @by_author
     def purge(self, key: str, *, author: str | None = None, dry_run: bool = False) -> Purged | None:
@@ -2253,12 +2827,15 @@ class Wiki:
         are, no folder made, none split), so no model is asked to take sentences out of a text: what was written from the
         document is not rewritten, it is gone. The links to the notes deleted go from the other notes, index.md is written
         again, and the lines of log.md that name a note or a raw copy deleted say "[purged]" in place of their text; a "Purged"
-        line, with the author and without the document's title, is added. `check()` finds nothing wrong afterwards.
+        line, with the author and without the document's title, is added. `check()` finds nothing wrong
+        afterwards; the journal is cleaned just after (below), and a clean `check()` does not say that the text is gone from it:
+        `pending` and `status()` do.
         The classifier's cache holds hashes and labels, never text: it stays.
 
         The entries `remember` kept under this key (`Receipt.key`) are forgotten too, filed or not, given up or not, with what they were
         filed into: the key a `remember` was given (its origin is "remember::<key>", which purge takes as well), or, without one,
         "text:<sha256 of the text>", which takes out the raw copies of that text saved with no origin.
+        "pending:<id>" of an entry given up takes out that entry alone, with its text: it is in no note, and the notes of its key stay.
         A tombstone, durable before anything is deleted, holds the hash of the key, never the key; the segments of the journal that
         held the entries, and the records of the filings, are zeroed, and the undo log is zeroed whole. The journal's part (the seal, the
         reuse of its segments, `O`) is never done in the call: `pending` always says `"journal"`, and the filer of the process that holds
@@ -2269,9 +2846,10 @@ class Wiki:
         whole (it is short). Not in it, rare: an index file never built whole or of another schema, which the purge builds or makes
         again as a search would.
         What it could not do in that time is in `pending` too, and whoever completes the journal finishes it (a process that dies before
-        is taken up by the next one): `"files"` another writer held the wiki all along, only the tombstone is written and nothing else
-        is done yet; `"undo"` the undo log is not zeroed; `"index"` a reader or a writer of another process held the index or the
-        vectors.
+        is taken up by the next one): `"files"` another writer held the wiki all along, or a program holds a file of it, or an interrupted
+        write cannot be undone yet (`held` says which of the two and what to do): only the tombstone is written and nothing else is done
+        yet; `"undo"` the undo log is not zeroed, or `.llmw2/journal/conflicts` may still name the note (another program holds it);
+        `"index"` a reader or a writer of another process held the index or the vectors.
 
         With `dry_run` nothing is changed: the report says what would go and what would be filed again. If filing the others
         again stops (a model failing, or the wiki's lock not coming in the wait) the report has `stopped` and `errors`: their old raw
@@ -2290,6 +2868,8 @@ class Wiki:
         meanwhile is seen.
         """
         with self.store.session():  # what the store reads in the first step it keeps for the last
+            if (alone := self._given_up(key)) is not None:
+                return self._purge_given_up(alone, dry_run)
             if dry_run:
                 report = self._purge(key, True)
                 queued = self._queued(key) if self._has_journal() else []
@@ -2300,9 +2880,11 @@ class Wiki:
             queued = self._queued(key)
             hub = self._journal()
             kh = _filer.key_hash(_entry_key(key))
-            left = next((t for t in hub.forgets() if t.forget is not None and t.forget.get("kh") == kh), None)  # a purge cut before
+            # a purge cut before is taken up; not with an entry of the key still there: it came after that tombstone, which spares it
+            left = next((t for t in hub.forgets() if t.forget is not None and t.forget.get("kh") == kh), None) if not queued else None
             # a purge of the key whose files are done already leaves nothing to do here: its journal is the filer's (or the close's)
             if not queued and not self._raws_of(key) and (left is None or (left.forget is not None and left.forget.get("files"))):
+                self._not_held(key)
                 return None
             tomb: list[str] = []
 
@@ -2314,41 +2896,92 @@ class Wiki:
 
             def files_done() -> None:  # durable once the section that deleted committed: a filer that takes it up does not scan
                 if tomb:
-                    hub.journal.append(J.T_FILED, {"id": tomb[0], "files": True})
+                    with contextlib.suppress(PermissionError):  # they are gone all the same, and the others are to be filed: a filer looks
+                        hub.journal.append(J.T_FILED, {"id": tomb[0], "files": True})
 
             waits = WaitBudget(_filer.FORGET_WAIT)  # every wait of the purge, in one
             with self.store.waiting(waits):
-                files = True
+                files, held = True, None
                 try:
                     found = self._purge(key, False, mark, files_done)
-                except LockBusy:  # the section that deletes did not get the wiki: nothing is deleted
-                    found, files = None, False
+                except _NOT_NOW as e:  # the section that deletes did not get the wiki, or could not delete a file: nothing is deleted
+                    found, files, held = None, False, None if isinstance(e, LockBusy) else str(e)
                 report = found or Purged()
                 mark()  # no raw copy, or no lock: the tombstone alone, which whoever completes it takes up from the hash
                 if files and found is None:
                     try:
                         with self.store.written_later(), self.store.lock(undo=False):  # no note is written: nothing for the index
-                            if not self._raws_of(key):  # one that came meanwhile is the scan's, at the next look
+                            if self._raws_of(key):  # one that came meanwhile is the scan's, at the next look
+                                files = False
+                            else:
                                 files_done()
-                    except LockBusy:
-                        files = False
+                    except _NOT_NOW as e:
+                        files, held = False, None if isinstance(e, LockBusy) else str(e)
                 hub.refresh()
                 report.entries = len(queued)
                 if not files:  # what a purge cut right after its tombstone leaves: the filer scans for the key and does the rest
-                    report.pending = ["files", "undo", "journal", "index"]
+                    report.pending, report.held = ["files", "undo", "journal", "index"], held
                     if hub.filer is not None:
                         hub.filer.kick()
                     return report
-                wiped = self._wipe_undo()
-                if wiped:
-                    hub.files_done.add(tomb[0])
-                with waits.wait() as wait:
-                    index_done = self._search.forget(self.store, wait)  # and the vectors' journal is cut
-                index_done &= self._sources.forget(self.store)  # the passages of the copies purged, from the files of their index
-                # the journal (seal, reuse, `O`) is the filer's, as for a delete: the tombstone is durable, the call does not pay the seal
-                report.pending = [*([] if wiped else ["undo"]), "journal", *([] if index_done else ["index"])]
-                self._hand_over()
-                return report
+                return self._purged_files(report, tomb[0], waits)
+
+    def _purged_files(self, report: Purged, tomb: str, waits: WaitBudget) -> Purged:
+        """The end of a purge whose files are done: the undo log and the index are emptied here, within its wait, and the journal is left
+        to the filer."""
+        wiped = self._wipe_undo()
+        if wiped:
+            self._journal().files_done.add(tomb)
+        with waits.wait() as wait:
+            index_done = self._search.forget(self.store, wait)  # and the vectors' journal is cut
+        index_done &= self._sources.forget(self.store)  # the passages of the copies purged, from the files of their index
+        # the journal (seal, reuse, `O`) is the filer's, as for a delete: the tombstone is durable, the call does not pay the seal
+        report.pending = [*([] if wiped else ["undo"]), "journal", *([] if index_done else ["index"])]
+        report.held = None if wiped else txn.blocked(self.store.root)
+        report.aside = txn.asides(self.store.root)
+        self._hand_over()
+        return report
+
+    def _forget_cut(self, key: str) -> bool:
+        """Whether a purge of this key wrote its tombstone and has files to delete still: asked again, it goes on."""
+        kh = _filer.key_hash(key)
+        return any(t.forget is not None and t.forget.get("kh") == kh and not t.forget.get("files") for t in self._journal().forgets())
+
+    def _given_up(self, key: str) -> _filer.Entry | None:
+        """The entry of "pending:<id>" when it was given up and nothing was filed from it."""
+        if not key.startswith(PENDING) or not self._has_journal():
+            return None
+        hub = self._journal()
+        hub.refresh()
+        e = hub.entries.get(key.removeprefix(PENDING))
+        return e if e is not None and e.given_up and not e.filed else None
+
+    def _file_anyway(self, ident: str) -> None:
+        """The user's word on a memory set aside as it seems to hold a secret: in the queue again, and filed with no such question."""
+        e = self._given_up(PENDING + ident)
+        if e is None or not e.secret:
+            raise InputError(f"memory {ident} is not set aside for a secret: nothing was changed")
+        if e.external:  # its words are not the user's, and may ask for the reply themselves
+            raise InputError(f"memory {ident} is external, and no reply files it: remember it again without the secret, or forget it")
+        hub = self._journal()
+        if e.late or hub.superseded(e):  # filed now, the older text would pass for the newer
+            raise InputError(f"a later memory with the key of {ident} is in force: forget this one with its id, or remember it again")
+        hub.journal.append(J.T_ABANDON, {"id": ident, "again": True})
+        hub.refresh()
+
+    def _purge_given_up(self, e: _filer.Entry, dry_run: bool) -> Purged:
+        """Take out one entry given up, by its id: no raw copy and no note has its text, so none is deleted, and the other versions of its
+        key stay. Its tombstone names the entry in place of a key; the undo log, the index and the journal are emptied as for a key."""
+        report = Purged(entries=1)
+        if dry_run:
+            return report
+        journal = self._journal().journal
+        tomb = journal.append_entry("", state={"forget": {"files": True, "ids": [e.id]}}).id
+        journal.append(J.T_DONE, {"id": e.id})  # a process of 2.1 does not read `ids`: it would carry the text forward
+        self._journal().refresh()
+        waits = WaitBudget(_filer.FORGET_WAIT)
+        with self.store.waiting(waits):
+            return self._purged_files(report, tomb, waits)
 
     def _hand_over(self, *, refresh: bool = True) -> None:
         """A tombstone was written: the filer of this process, if one runs, looks at it now; the filer of another process that holds the
@@ -2376,9 +3009,9 @@ class Wiki:
             for t in list(hub.forgets()):
                 hub.refresh()
                 now = hub.entries.get(t.id)
-                if now is not None and not now.done:
+                if now is not None and not now.done and not (self._unanswered and not (now.forget or {}).get("files")):
                     self._finish_forget(now)
-        except LockBusy:  # the rest at the next look of a filer
+        except _NOT_NOW:  # the rest at the next look of a filer
             pass
         finally:
             lease.release()
@@ -2406,18 +3039,18 @@ class Wiki:
     def _purge_keys(self) -> set[str]:
         """Every key `purge` takes: the origins, a spreadsheet's own key (its sheets are "<key>#<sheet>"), and "text:<sha256>" for each
         text saved with no origin."""
-        keys = self.store.origin_keys("")
-        keys |= {base for k in keys if (base := k.rpartition("#")[0]) and is_spreadsheet(base)}
+        keys = files_of(self.store.origin_keys(""))
         keys |= {_filer.TEXT_KEY + h.removeprefix("sha256:") for h in self.store.unclaimed_hashes()}
         return keys
 
     def _wipe_undo(self) -> bool:
-        """Zero the undo log whole; False when the purge's wait for the wiki's lock ran out (`WikiStore.waiting`)."""
+        """Zero the undo log whole, and take what is gone out of the file of conflicts; False when the purge's wait for the wiki's lock
+        ran out (`WikiStore.waiting`), or another program holds one of the two."""
         try:
             # no section is open: the undo log of the purge's own sections is zeroed whole; no note is written, nothing for the index
             with self.store.written_later(), self.store.lock(undo=False):
                 txn.wipe(self.store.root)
-        except LockBusy:
+        except _NOT_NOW:
             return False
         return True
 
@@ -2443,7 +3076,7 @@ class Wiki:
             hub.refresh()
         if tomb.id not in hub.files_done:  # once per tombstone in a process: a look again for the index alone does not wipe again
             if not self._wipe_undo():
-                raise LockBusy("the undo log is not zeroed yet")
+                raise LockBusy("the undo log, or the file of conflicts, is not emptied yet")
             hub.files_done.add(tomb.id)
         if waits is None:
             index_done = self._search.forget(self.store, None)  # the readers not waited for: the filer looks again later
@@ -2457,6 +3090,8 @@ class Wiki:
         self, key: str, dry_run: bool, mark: Callable[[], None] | None = None, done: Callable[[], None] | None = None
     ) -> Purged | None:
         rewrites = self.store.log_rewrites
+        if not dry_run:
+            self._not_held(key)
         report = self._purge_files(key, dry_run, mark, done)
         if report is not None:
             report.log_rewritten = self.store.log_rewrites > rewrites
@@ -2523,7 +3158,7 @@ class Wiki:
             with self.store.written_later():  # the index takes them at the end of the purge (`NoteSearch.forget`), within its wait
                 try:
                     refiled = self.ingest_many([item for item, _ in others], plan=False)
-                except LockBusy as e:  # the wait ran out outside the filing of a document: none is counted filed, all keep their copies
+                except _NOT_NOW as e:  # the wait ran out outside the filing of a document: none is counted filed, all keep their copies
                     refiled = BatchReport(not_done=[item for item, _ in others], stopped=str(e))
             report.stopped = refiled.stopped
             report.errors = [(_named(item), str(r)) for item, r in refiled.results if isinstance(r, Exception)]
@@ -2532,7 +3167,7 @@ class Wiki:
             filed = {id(item) for item, r in refiled.results if isinstance(r, IngestResult)}
         try:
             self._purged(key, report, others, filed, elsewhere)
-        except LockBusy as e:  # the purge's wait is over: the raw copies those had before stay, no note cites them
+        except _NOT_NOW as e:  # the purge's wait is over, or a file is held: the raw copies those had before stay, no note cites them
             report.stopped = report.stopped or str(e)
         return report
 
@@ -2545,7 +3180,10 @@ class Wiki:
         """The last section of a purge: the old raw copies of what was filed again go, and the log says it."""
         with self.store.lock():
             if filed:  # the old raw copies of what was filed again go, unless a note still cites them
-                old = [r for item, olds in others if id(item) in filed for r in olds if r not in elsewhere]
+                old = [
+                    r for item, olds in others if id(item) in filed for r in olds
+                    if r not in elsewhere and not (isinstance(item, _Copy) and r == item.copy)  # the copy its new note cites
+                ]
                 gone = Deleted()
                 self.store.remove_raws(old, gone)
                 report.sources += gone.sources
@@ -2581,40 +3219,50 @@ class Wiki:
             copies[resource] = self.store.read_raw(resource)
             fm, text = copies[resource]
             origin = _origin_of(fm)
-            groups.setdefault(origin.key if origin else content_hash(text), []).append(resource)
-        found: list[tuple[Item, list[str]]] = []
+            groups.setdefault(origin.key if origin else content_hash(_as_ingested(fm, text)), []).append(resource)
+        found: list[tuple[str, tuple[Item, list[str]]]] = []
         keyed = [g for g, rs in groups.items() if _origin_of(copies[rs[0]][0]) is not None]
         latest_of = self.store.origins_raws(keyed)  # one look at the raw copies for all the origins
         for group, resources in groups.items():
-            latest = resources[0]
+            latest = max(resources, key=lambda r: r[:20])  # a text kept twice is where it came last
             if group in latest_of:
-                latest = latest_of[group][-1]
-                copies.setdefault(latest, self.store.read_raw(latest))
-            found.append((_raw_item(*copies[latest]), resources))
-        return found
+                newest = ""
+                for resource in latest_of[group]:  # as in `raw_items`: one of an earlier day than another before it changed nothing
+                    copies.setdefault(resource, self.store.read_raw(resource))
+                    if not (day := source_day(copies[resource][0])) or day >= newest:
+                        latest = resource
+                    newest = max(newest, day)
+            found.append((latest[:20], (_as_copy(self.store.root, latest, *copies[latest]), resources)))
+        return [item for _, item in sorted(found, key=lambda f: f[0])]
+
+    def notes_without_copy(self) -> int:
+        """The notes with no raw copy (written by hand): a `rebuild` cannot make them again."""
+        return sum(not raw_sources(n.frontmatter) for n in self.store.load().all_notes())
 
     def raw_items(self) -> list[Item]:
         """The wiki's own raw copies as items for `rebuild`, read now (a rebuild deletes them): the text as it was ingested.
 
-        An origin is filed once, from its latest copy; a copy with no origin, once per text. The title is the copy's, and the
-        origin and the resource are kept, so a later `sync` of the same folder finds each document already filed. A document
-        marked deleted at its source is filed again as any other: the mark is not kept.
+        An origin is filed once, from the version its note has; a copy with no origin, once per text. The title is the copy's, and the
+        origin and the resource are kept, so a later `sync` of the same folder finds each document already filed. They come in the order
+        they had arrived, which `rebuild` keeps. A document
+        marked deleted at its source is filed again as any other, and keeps its mark.
         """
-        latest: dict[str, tuple[int, Item]] = {}
-        seen: set[str] = set()
-        items: list[Item] = []
-        for fm, text in self.store.raw_copies():
-            origin = _origin_of(fm)
-            item = _raw_item(fm, text)
-            if origin is None:
-                if (digest := content_hash(text)) not in seen:
-                    seen.add(digest)
-                    items.append(item)
-                continue
-            seq: int = fm["seq"] if isinstance(fm.get("seq"), int) else 0
-            if origin.key not in latest or seq >= latest[origin.key][0]:
-                latest[origin.key] = (seq, item)
-        return [*items, *(item for _, item in latest.values())]
+        files = self.store.raw_files()[0]
+        known = frozenset(resource for resource, _, _ in files)
+        # in the order the copies arrived: a key that comes again takes the place of its last copy
+        # by an origin's key, else (the text's hash, external or not): with the latest day of the versions so far
+        kept: dict[str | tuple[str, bool], tuple[int, Item, str]] = {}
+        for resource, fm, text in files:
+            item = _as_copy(self.store.root, resource, fm, text, known)
+            # a text known both as external and as the user's stays both
+            key = item.origin.key if item.origin else (content_hash(item.text or ""), item.external)
+            seq: int = fm["seq"] if item.origin and isinstance(fm.get("seq"), int) else 0
+            day = source_day(vars(item)) if item.origin else ""
+            last, other, newest = kept.pop(key, (seq, item, day))
+            # the last that arrived, but one of an earlier day than another before it, which changed nothing in the note
+            stays = day < newest if day and newest and day != newest else seq < last
+            kept[key] = (max(seq, last), other if stays else item, max(day, newest))
+        return [item for _, item, _ in kept.values()]
 
     def find_note(self, note_id: str) -> Note | None:
         """The note of the tree with this stable `id` (archived copies are not searched), or None."""
@@ -2690,6 +3338,15 @@ class Wiki:
 
 def _notes_of(linked: Linked | None) -> list[str] | None:
     return None if linked is None else linked.notes
+
+
+def _hit_status(lines: str) -> str:
+    """`Hit.status` from `arcs.status`: superseded, partly superseded, or in force, amended (without "Status: "); "" otherwise."""
+    first = lines.splitlines()[0] if lines else ""
+    if not first.startswith("Status: "):
+        return ""
+    text = first.removeprefix("Status: ")
+    return "" if text.startswith("checked against") else text
 
 
 def _not_pending(path: str) -> None:

@@ -368,6 +368,7 @@ def entry_meta(
     state: dict[str, Any] | None,
     boot: Any = _NOW,
     event_day: str | None = None,
+    external: bool = False,
 ) -> dict[str, Any]:
     """The metadata of the record of an entry: the one place that makes it, so that the size an admission counts is the size written.
     `boot` ([the boot's id, seconds since it began], `boot_clock`): when it was acknowledged by a clock the wall clock does not move;
@@ -386,6 +387,8 @@ def entry_meta(
         meta["event_at"] = event_at
     if event_day:
         meta["event_day"] = event_day
+    if external:
+        meta["external"] = True
     if boot is _NOW:
         now = boot_clock()
         boot = [now[0], round(now[1], 3)] if now is not None else None
@@ -401,7 +404,8 @@ def entry_size(text: str, **fields: Any) -> int:
     the id, with a placeholder for it)."""
     meta = entry_meta(fields.pop("ident", "0" * 16), fields.pop("key", ""), fields.pop("hash", ""), fields.pop("title", None),
                       fields.pop("origin", None), fields.pop("fields", None), fields.pop("author", None), fields.pop("at", None),
-                      fields.pop("event_at", None), fields.pop("state", None), event_day=fields.pop("event_day", None))
+                      fields.pop("event_at", None), fields.pop("state", None), event_day=fields.pop("event_day", None),
+                      external=fields.pop("external", False))
     return _align(HEAD_SIZE + len(encode_body(meta, text.encode("utf-8", errors="surrogatepass"))))
 
 
@@ -882,7 +886,7 @@ class Journal:
         from llmw2.bundle import txn
 
         txn.ensure_journal_dir(self.root)
-        # Global lock order: admit.lock -> append.lock -> prepare.lock (sync.lock is standalone).
+        # Global lock order: admit.lock -> recycle.lock -> append.lock -> prepare.lock (sync.lock is standalone).
         # _finish_recycling() runs under prepare.lock (never acquires append.lock), so freed segments are ready for _claim_or_make().
         with self._flock("prepare.lock"):
             self._finish_recycling()
@@ -1231,6 +1235,7 @@ class Journal:
         at: str | None = None,
         event_at: str | None = None,
         event_day: str | None = None,
+        external: bool = False,
         id: str | None = None,
         state: dict[str, Any] | None = None,
         sync: bool = True,
@@ -1240,11 +1245,12 @@ class Journal:
     ) -> Ref:
         """An entry (`E`): what `remember` is asked to keep. The id is 16 hex characters, new each time. `at` is when it was acknowledged
         and `event_at` (only when given) when the thing it tells of happened; both are written by `format_at`, as the raw copy writes
-        `event_at`; `event_day` (only when given) is the day of that event where it happened (`format_day`). `state` (only when the
+        `event_at`; `event_day` (only when given) is the day of that event where it happened (`format_day`); `external` (only when true)
+        that the user neither said nor wrote it (`Wiki.remember`). `state` (only when the
         compaction copies an entry forward) is what the filer had written about it (`F`, the attempts, `X`): the copy is one record,
         so that a cut in the middle of it cannot leave an entry without its state."""
         ident = id or secrets.token_hex(8)
-        meta = entry_meta(ident, key, hash, title, origin, fields, author, at, event_at, state, boot, event_day)
+        meta = entry_meta(ident, key, hash, title, origin, fields, author, at, event_at, state, boot, event_day, external)
         return self.append(T_ENTRY, meta, text.encode("utf-8"), sync=sync, admit=admit, admit_wait=admit_wait)
 
     # -- the flush (group commit) ------------------------------------------------------------------------------------------
@@ -1473,15 +1479,40 @@ class Journal:
                         "acknowledged; opening the journal for writing keeps it aside (quarantine), and it is for you to look at",
                     )
                 )
-            elif header is not None and header.flags & FLAG_RECYCLING:
-                out.append(
-                    Problem(
-                        "error",
-                        f"journal segment {header.number} was being reused when a process died: what it held is not read, but the old "
-                        "text may still be on the disk; opening the journal for writing (or forgetting an entry) finishes it",
-                    )
-                )
+            elif header is not None and header.flags & FLAG_RECYCLING and (problem := self._half_reused(path)):
+                out.append(problem)
         return out
+
+    def _half_reused(self, path: Path) -> Problem | None:
+        """What `check` says of a segment whose header has `FLAG_RECYCLING`. `recycle` holds `recycle.lock` from before the flag until
+        after it is gone, and the system frees the lock of a process that dies: still held after a second (another `check` has it for an
+        instant only), the segment is being reused now and there is nothing
+        wrong; free with the flag still there, the process died. Where the lock cannot be tried (a disk that cannot be written, or one
+        with no locks), a warning that says either."""
+        lock = FileLock(self.dir / "recycle.lock")
+        got = False
+        try:
+            if lock.path.exists():  # not made here: `check` reads
+                got = lock.acquire(timeout=1)  # another `check` has it for an instant, a live reuse as long as its zeros take
+                if not got:
+                    return None
+            header = parse_header(_pread_path(path, HEADER_SIZE))  # again: the reuse may have ended since the first look
+        except OSError:
+            return Problem(
+                "warning",
+                "a journal segment is being reused, or its reuse was interrupted (the lock that tells cannot be tried): the old text may "
+                "still be on the disk",
+            )
+        finally:
+            if got:
+                lock.release()
+        if header is None or not header.flags & FLAG_RECYCLING:
+            return None
+        return Problem(
+            "error",
+            f"journal segment {header.number} was being reused when a process died: what it held is not read, but the old "
+            "text may still be on the disk; opening the journal for writing (or forgetting an entry) finishes it",
+        )
 
     def _quarantined(self) -> list[Problem]:
         try:
@@ -1543,23 +1574,24 @@ class Journal:
             return False  # records after a fault were acknowledged and nobody has read them: not to be zeroed
         if mine.invalid_at is not None and _look_after(path.read_bytes(), mine.invalid_at, mine.next_seq, header.salt)[1]:
             return False  # a record that is not valid with valid ones after it
-        with self._flock("append.lock"):
-            now = parse_header(_pread_path(path, HEADER_SIZE))
-            if now is None or now.salt != header.salt or now.number != number or now.flags & FLAG_RECYCLING:
-                return False  # somebody else used or started recycling it
-            held = Header(header.version, number, secrets.randbits(64), self.node_id(), FLAG_RECYCLING)
-            _set_header(path, held)
-        with self._flock("prepare.lock"):
-            now = parse_header(_pread_path(path, HEADER_SIZE))
-            if now is None:
-                return False
-            if now.salt != held.salt:
-                return not bool(now.flags & FLAG_RECYCLING)  # another prepare/finish_recycling already freed (and maybe claimed) it
-            if not now.flags & FLAG_RECYCLING:
-                return False
-            _zero_used(path)
-            _set_header(path, Header(header.version, 0, secrets.randbits(64), self.node_id()))
-        return True
+        with self._flock("recycle.lock"):  # as long as the header has the flag: by it `check` knows a live reuse (`_half_reused`)
+            with self._flock("append.lock"):
+                now = parse_header(_pread_path(path, HEADER_SIZE))
+                if now is None or now.salt != header.salt or now.number != number or now.flags & FLAG_RECYCLING:
+                    return False  # somebody else used or started recycling it
+                held = Header(header.version, number, secrets.randbits(64), self.node_id(), FLAG_RECYCLING)
+                _set_header(path, held)
+            with self._flock("prepare.lock"):
+                now = parse_header(_pread_path(path, HEADER_SIZE))
+                if now is None:
+                    return False
+                if now.salt != held.salt:
+                    return not bool(now.flags & FLAG_RECYCLING)  # another prepare/finish_recycling already freed (and maybe claimed) it
+                if not now.flags & FLAG_RECYCLING:
+                    return False
+                _zero_used(path)
+                _set_header(path, Header(header.version, 0, secrets.randbits(64), self.node_id()))
+            return True
 
     def _finish_recycling(self) -> int:
         """Caller holds `prepare.lock`: zero every segment marked `FLAG_RECYCLING` and mark it free (`number = 0, flags = 0`)."""

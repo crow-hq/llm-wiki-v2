@@ -9,8 +9,9 @@ binary float noise). Charts, SmartArt, headers and footers, image alt text, tabl
 and date placeholders are left out; fill-in lines ("______") become "___". The type is read from the content.
 
 The files come from anywhere, so every read is bounded: an XML part may not inflate past MAX_PART, nor the package past
-MAX_TOTAL, the text stops at MAX_CHARS and says so, the cells of a spreadsheet stop there too, a sheet keeps at most
-MAX_CELLS cells, and any failure is an InputError, so that one bad file never stops a batch.
+MAX_TOTAL (OKF_MAX_XML_MB), a document raises InputError past MAX_TEXT_CHARS (OKF_MAX_TEXT_CHARS), the cells of a
+spreadsheet stop at MAX_CHARS and say so, a sheet keeps at most MAX_CELLS cells, and any failure is an InputError, so
+that one bad file never stops a batch.
 Pure functions of the bytes: this module imports nothing of llmw2 but the error type.
 """
 
@@ -23,6 +24,7 @@ __copyright__ = (
 
 import datetime
 import io
+import os
 import posixpath
 import re
 import xml.etree.ElementTree as ET
@@ -33,11 +35,14 @@ from typing import TypeVar
 from llmw2.errors import InputError
 
 MAX_PART = 64 * 2**20  # bytes of one XML part once inflated
-MAX_TOTAL = 512 * 2**20  # bytes of all the XML parts read from one package, a part read again counted again
+MAX_TOTAL = 200 * 10**6  # bytes of all the XML parts read from one package, a part read again counted again
 MAX_RATIO = 100  # inflated / compressed, past which a part over 1 MB is taken for a zip bomb
-MAX_CHARS = 20_000_000  # characters of Markdown out of one document, and of cells out of one spreadsheet
+MAX_TEXT_CHARS = 10_000_000  # characters of Markdown out of one document (and of text out of one PDF)
+MAX_CHARS = 20_000_000  # characters of cells out of one spreadsheet, and of a spreadsheet read as Markdown
 MAX_CELLS = 2_000_000  # cells of one sheet (rows x used columns): past it the sparsest columns are left out
 MAX_REPEAT = 1024  # copies of one repeated ODF cell
+_RUN_TEXT = re.compile(rb"<[wa]:t(?:\s[^>]*)?>([^<]+)")  # the text of a run of Word or PowerPoint
+_ANY_TEXT = re.compile(rb">([^<]+)")
 
 DOCUMENTS = ("docx", "pptx", "odt")
 SPREADSHEETS = ("xlsx", "ods")
@@ -51,6 +56,7 @@ MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fall
 TEXT = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
 TABLE = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
 OFFICE = "{urn:oasis:names:tc:opendocument:xmlns:office:1.0}"
+HIDDEN = "[hidden on the page] "  # begins a block that holds a text the reader of the page, or of the document, does not see
 _FILL = re.compile(r"_{4,}|\.{5,}|…{3,}|-{6,}")  # a line to fill in, or the dots of a contents line
 MAX_HEADING = 80  # characters of an ODT heading: a longer one is a paragraph styled as a heading
 # Character references XML 1.0 forbids (&#1; …): some generators write them, and expat would refuse the whole part.
@@ -58,6 +64,31 @@ _BAD_REF = re.compile(rb"&#(?:[xX]0*(?:[0-8bBcCeEfF]|1[0-9a-fA-F])|0*(?:[0-8]|1[
 
 Rows = list[list[str]]
 T = TypeVar("T")
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError as e:
+        raise InputError(f"{name} must be a positive integer, not {raw!r}") from e
+    if value <= 0:
+        raise InputError(f"{name} must be a positive integer, not {raw!r}")
+    return value
+
+
+def _max_text_chars() -> int:
+    return _env_int("OKF_MAX_TEXT_CHARS", MAX_TEXT_CHARS)
+
+
+def _over_text(limit: int) -> str:
+    return f"the document exceeds the {limit:,}-character text limit (set OKF_MAX_TEXT_CHARS to raise it)"
+
+
+def _max_xml_bytes() -> int:
+    return _env_int("OKF_MAX_XML_MB", 0) * 10**6 or MAX_TOTAL
 
 
 class _Package(zipfile.ZipFile):
@@ -69,8 +100,8 @@ class _Package(zipfile.ZipFile):
 class _Budget:
     """The characters the cells of a spreadsheet package may still hold; `cut` once a cell did not fit."""
 
-    def __init__(self) -> None:
-        self.left = MAX_CHARS
+    def __init__(self, limit: int | None = None) -> None:
+        self.left = MAX_CHARS if limit is None else limit
         self.cut = False
 
     def take(self, size: int) -> bool:
@@ -91,13 +122,15 @@ class _Budget:
 
 
 class _Full(Exception):
-    """The Markdown reached MAX_CHARS."""
+    """The Markdown of a spreadsheet reached MAX_CHARS."""
 
 
 class _Out:
-    """The Markdown being written, in blocks, stopping at MAX_CHARS."""
+    """The Markdown being written, in blocks: raises past `limit` for documents, cuts at `limit` when `cut` is set."""
 
-    def __init__(self) -> None:
+    def __init__(self, limit: int, *, cut: bool = False) -> None:
+        self.limit = limit
+        self.cut_at_limit = cut
         self.blocks: list[str] = []
         self.size = 0
         self.cut = False
@@ -105,15 +138,17 @@ class _Out:
     def add(self, text: str) -> None:
         if not text:
             return
-        if self.size + len(text) > MAX_CHARS:
-            self.blocks.append(text[: max(MAX_CHARS - self.size, 0)])
+        if self.size + len(text) > self.limit:
+            if not self.cut_at_limit:
+                raise InputError(_over_text(self.limit))
+            self.blocks.append(text[: max(self.limit - self.size, 0)])
             self.cut = True
             raise _Full
         self.blocks.append(text)
         self.size += len(text) + 2
 
     def text(self) -> str:
-        cut = f"\n\n[… the document goes on: text cut at {MAX_CHARS:,} characters]" if self.cut else ""
+        cut = f"\n\n[… the document goes on: text cut at {self.limit:,} characters]" if self.cut else ""
         return "\n\n".join(self.blocks) + cut
 
 
@@ -127,17 +162,19 @@ def markdown(data: bytes) -> str:
 
     def read() -> str:
         z = _open(data)
+        _refuse_early(z)  # before any XML is parsed
         k = _kind(z)
-        out = _Out()
-        try:
-            if k in SPREADSHEETS:
+        if k in SPREADSHEETS:
+            out = _Out(MAX_CHARS, cut=True)
+            try:
                 for name, rows in _sheets(z, k):
                     if t := table(rows):
                         out.add(f"## {name}\n\n{t}")
-            else:
-                {"docx": _docx, "pptx": _pptx, "odt": _odt}[k](z, out)
-        except _Full:
-            pass
+            except _Full:
+                pass
+            return out.text()
+        out = _Out(_max_text_chars())
+        {"docx": _docx, "pptx": _pptx, "odt": _odt}[k](z, out)
         return out.text()
 
     return _reading(read)
@@ -202,13 +239,43 @@ def _kind(z: _Package) -> str:
     raise InputError("not a Word, PowerPoint, Excel or OpenDocument text or spreadsheet file")
 
 
+def _too_large(info: zipfile.ZipInfo) -> bool:
+    """Whether a part declares more than it may inflate to."""
+    return info.file_size > MAX_PART or (info.file_size > 2**20 and info.file_size > MAX_RATIO * max(info.compress_size, 1))
+
+
+def _refuse_early(z: _Package) -> None:
+    """InputError for a DOCX, PPTX or ODT whose text is far over the limit, from a count of the characters between its tags:
+    a small part of the time and memory of parsing it. The exact limit is applied to the Markdown (`_Out`); the margin keeps
+    what the count includes and the Markdown leaves out from refusing a document near the limit."""
+    names = z.namelist()
+    pattern = _RUN_TEXT
+    if "word/document.xml" in names:
+        parts = ["word/document.xml"]
+    elif "ppt/presentation.xml" in names:
+        parts = [n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
+    elif "content.xml" in names and "mimetype" in names and z.getinfo("mimetype").file_size < 100 and z.read("mimetype").endswith(b".text"):
+        parts, pattern = ["content.xml"], _ANY_TEXT
+    else:
+        return
+    limit, chars, total = _max_text_chars(), 0, 0
+    for name in parts:
+        info = z.getinfo(name)
+        total += info.file_size
+        if _too_large(info) or total > _max_xml_bytes():
+            return  # `_xml` refuses it, and says why
+        chars += sum(len(t.decode("utf-8", "replace")) for t in pattern.findall(z.read(name)) if not t.isspace())
+        if chars > limit * 1.2:
+            raise InputError(_over_text(limit))
+
+
 def _xml(z: _Package, name: str) -> ET.Element:
     """A part parsed within limits, with forbidden character references and Word's fallback copies removed."""
     info = z.getinfo(name)
-    if info.file_size > MAX_PART or (info.file_size > 2**20 and info.file_size > MAX_RATIO * max(info.compress_size, 1)):
+    if _too_large(info):
         raise InputError(f"{name} inflates to {info.file_size:,} bytes: too large to read")
-    if z.inflated + info.file_size > MAX_TOTAL:
-        raise InputError(f"the package inflates past {MAX_TOTAL:,} bytes: too large to read")
+    if z.inflated + info.file_size > (limit := _max_xml_bytes()):
+        raise InputError(f"the package inflates past {limit:,} bytes (OKF_MAX_XML_MB): too large to read")
     z.inflated += info.file_size
     parser = ET.XMLParser(target=_Tree())  # whatever the encoding of the part: the parser sees every declaration
     parser.feed(_BAD_REF.sub(b"", z.read(name)))
@@ -257,18 +324,23 @@ def _rels(z: _Package, part: str) -> dict[str, str]:
 
 
 def _wtext(el: ET.Element) -> str:
-    """A paragraph's text: runs, tabs, breaks, note marks; the paragraphs of a text box on lines of their own."""
-    out = []
+    """A paragraph's text: runs, tabs, breaks, note marks; the paragraphs of a text box on lines of their own. It begins with HIDDEN when
+    a run of it is "hidden text" (by its own format: a style is not looked at)."""
+    out, hidden, unseen = [], False, False
     for t in el.iter():
         if t.tag == W + "t":
             out.append(t.text or "")
+            unseen = unseen or (hidden and bool(out[-1].strip()))
         elif t.tag == W + "tab":
             out.append("\t")
         elif t.tag in (W + "br", W + "cr") or (t.tag == W + "p" and t is not el):
             out.append("\n")
         elif t.tag in (W + "footnoteReference", W + "endnoteReference"):
             out.append(f"[^{t.tag[len(W)]}{t.get(W + 'id')}]")
-    return "".join(out).strip()
+        elif t.tag == W + "r":
+            vanish = t.find(f"{W}rPr/{W}vanish")
+            hidden = vanish is not None and vanish.get(W + "val") not in ("0", "false", "off")
+    return HIDDEN * unseen + "".join(out).strip()
 
 
 def _kids(el: ET.Element, tag: str) -> Iterator[ET.Element]:
@@ -588,7 +660,7 @@ def _orows(table_el: ET.Element, notes: list[str], budget: _Budget) -> Rows:
 def _odt(z: _Package, out: _Out) -> None:
     body = _xml(z, "content.xml").find(f"{OFFICE}body/{OFFICE}text")
     notes: list[str] = []
-    budget = _Budget()
+    budget = _Budget(max(out.limit, MAX_CHARS))  # a table is cut only past both
 
     def text(el: ET.Element) -> str:
         return _clean(_otext(el, notes).strip())
@@ -612,7 +684,10 @@ def _odt(z: _Package, out: _Out) -> None:
                         elif c.tag == TEXT + "list":
                             block([c], depth + 1)
             elif el.tag == TABLE + "table":
-                out.add(table([[_clean(c) for c in r] for r in _orows(el, notes, budget)]))
+                rows = _orows(el, notes, budget)
+                if budget.cut:
+                    raise InputError(_over_text(out.limit))
+                out.add(table([[_clean(c) for c in r] for r in rows]))
             elif el.tag in (TEXT + "section", TEXT + "index-body"):  # text:table-of-content and the other indexes left out
                 block(el, depth)
 

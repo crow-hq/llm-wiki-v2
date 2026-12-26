@@ -155,7 +155,9 @@ occurrences in any file, and that `search` returns nothing for the token.
 
 What this does and does not show:
 - The check is made after the drain, not right after the call. The text can stay in the journal for up to about one second
-  after a delete answers, until the filer seals the segment. The call says so in `pending: ["journal"]`.
+  after a delete answers, until the filer seals the segment. The call says so in `pending: ["journal"]`. It takes much longer when entries
+  not filed yet, in the same segments, hold more than half a segment: nothing is reused until they are filed or forgotten, and `status()`
+  says so (`check()` only once four segments wait).
 - A process that read the note before the purge keeps its text in memory until it exits.
 - The tokens are plain strings. The check does not look for paraphrases or for text a model may have copied elsewhere.
 - In the multi-agent runs the models are fakes, so no real model call could have kept a copy. In a separate run with local models
@@ -165,8 +167,19 @@ What this does and does not show:
 
 ## Known limits
 
-- Sections that move or delete whole folders (`rename_root`, `merge_roots`, `delete_folder`, `clear`, a batch's tidy) have no
-  undo. A crash in one is not covered. `check` lists what it finds.
+- `delete_folder` and `clear` have no undo. A crash in one is not covered. `check` lists what it finds.
+- A move of notes or folders that did not end is undone, but on Windows a file that another program holds open without sharing it for
+  deletion cannot go back: until it is closed nothing is filed or moved, and `remember` keeps what it takes in its queue. The error,
+  `status` and the reply of `remember` over MCP name the file, and the wiki goes on by itself once it is closed. A terminal left in the
+  folder can leave it behind, empty.
+- A folder that is a link can be renamed or merged, but if that is cut it is not undone. `check` says so and names where the log is kept. After
+  a merge that was cut a note may be in two places; none is lost.
+- To rename or merge an area takes longer than in 2.1, as every file is made safe first: with 500 notes about 3 s (it was 1) and 12 s (it
+  was 6), the middle of three runs on a busy PC with NTFS.
+- A line added by hand to `log.md` or to an `index.md` between a crash and the next start may be lost. What you change in a note is not.
+- A version before 2.2 that opens a wiki where a move of a folder was cut does not put the folder back: open it with 2.2 first.
+- When an interrupted write touched a folder that is a link out of the wiki, its log and images are kept aside (`.llmw2/journal/aside-*`, named
+  by `check`). A `purge` does not empty them, and they may hold the text of the note: it names that folder (`Purged.aside`), delete it by hand.
 - Each document filed costs a few more disk flushes: about +45 ms on NTFS. A forget on a small wiki is slower than in 1.0.5 by
   tens of milliseconds.
 - Each journal seal writes 16 MiB of real zeros, on every system. Count it in the wear of the disk.
@@ -175,7 +188,8 @@ What this does and does not show:
 - Going back to a 1.x on the same wiki is safe only with an empty queue.
 - A note deleted by a 1.x stays in the search index until the next sync.
 - The parse cache trusts mtime, size, inode and ctime. On Windows a note rewritten with the same size and its old time put back
-  by hand is not seen.
+  by hand is not seen. While the client's models file the memories, on Linux too, a note rewritten in place with the same size and its
+  old time put back may not be seen, and may be written over.
 - Notes edited by hand show up after about a second.
 - When the search index is absent or still building (partial), the first answer with `answer_sources` on (the default) falls back
   to loading the full tree to rank the passages of all cited sources; run `llmwiki2 index` first so `ask` uses the per-copy passage
@@ -188,7 +202,55 @@ What this does and does not show:
 - With a local model that takes one request at a time, the first documents are filed later than in 1.0.5.
 - Measured on Windows/NTFS, and on ext4 in a Linux virtual machine (section 7, test fakes). f2fs, eMMC, aarch64, bare-metal Linux
   and network disks are not tested. No test ran for months.
+- `sync` and `import_notes` of a folder stop when a folder under it cannot be listed, and nothing that cannot be read counts
+  as removed. What earlier pages of a `sync` filed stays. A file that is listed but does not open stops `sync` at that file (`stopped`):
+  what comes after it is filed only once it opens and the command is run again. `import_notes` puts it in `errors` and takes
+  the others. One exception: a folder they may not open and never took a document from (`lost+found` at the top of a Linux disk,
+  `System Volume Information` at the top of a Windows drive) is passed over, with a warning.
+- `rebuild` of a folder refuses when it has no document or a folder of it cannot be opened. It also reads the first
+  byte of every file before anything is deleted, and refuses when one does not open. A file that stops being readable after that
+  check stops the rebuild there (`stopped`): the notes of that file and of those after it are gone until it opens and you run
+  `rebuild` again.
+- A volume unmounted inside the folder (its mount point left empty), a subfolder renamed while the folder is being listed, or a
+  document moved into a new folder that may not be opened (there is a warning), counts as removed: `--purge-removed` deletes it.
 - Timings with test fakes measure the mechanics, not the models.
+- A retry of `remember` with a `key` that arrives after a later text of that key is taken as a new version, and brings the
+  older text back. With the `at` of the first call it is known as a retry only while the journal still holds that first entry:
+  an entry filed is dropped when its segment is reused, and after that the `at` does not help. Do not send again a call that
+  returned. (Without a `key`, the same text is the same memory.)
+- The order of memories queued by a release before 2.2, and copied by it when the journal reused a segment, is found by the
+  boot clock, or by their time across a restart of the machine: a clock set back across a restart can leave the older text in
+  force.
+- Memories are filed one at a time. One that keeps failing for a reason that may pass (a text the model refuses or never finishes) is
+  tried again after a delay that grows up to 5 minutes, and the others go on; those given later under its key wait for it. When another
+  one fails too, with none filed in between, it is the model, and all wait. Nothing is lost, `search` finds them all meanwhile, and
+  after three failures `status` says which one it is, in the process that files (another process does not know of the failures).
+- A memory passed by others counts, once it is filed, as arrived before them: its raw copy is named by the second it was first passed, it
+  is not merged into a note that holds a later text, and the notes filed meanwhile on its subject, or that share a rare value with it, are
+  asked whether they change it. In `classic` mode nobody asks, as for any memory: the two notes stay side by side. A note that holds both
+  an earlier and a later text is asked only for the later: the value of the earlier one stays unmarked, with its date.
+- A `rebuild` from the raw copies and a `purge` tell which of two texts arrived later by the second in the names of their
+  copies. A clock set back between two texts puts the later one first. Texts of one second are not after one another: filed again after a purge, the older one may be merged into the
+  note of the newer.
+- A document that says it replaces another may be merged into the note of the other. That note reads "partly superseded",
+  `in_force=True` keeps it, as it holds the value in force too, and its title may be the earlier document's: read its status and its text.
+  Whether a declared change is marked at all is for the models to recognise, and they miss some.
+- A text kept both with an origin and without one, or a document that came again while a `rebuild` or a `purge` ran, can
+  leave a raw copy no note cites. `check` names it, and the next `rebuild` removes it.
+- A caller that changes the text of the items of `raw_items()` before `rebuild` gets a new copy beside the old one, and the
+  next `rebuild` files both.
+- After a `rebuild` that stopped, no sync cursor says what is filed: that of a folder keeps only the names, times and sizes of its
+  files, and that of a connector of your own is gone. A `sync` run before the rebuild is run again files the documents still to do as if
+  they arrived then, after what was said since. Run the rebuild again first.
+- A process killed while it writes a file can leave a `.tmp` file beside it, which `check` names. Delete it.
+- A text that gives only the new value of a fact, without saying that it changes an earlier one, is often not recorded as a
+  change, and both values may stay, in one note or in two. Write what it replaces ("X is now B, it was A").
+- `remember` with a text that is already in its note (the same `key`, or none) gives back the first receipt: a new `title` or new `fields`
+  given with it are not written. Change them in the note, or remember a text that says what changed.
+- A memory set aside with `fields` cannot be given back whole over MCP: `status` and `read_note` show its fields, but the MCP
+  `remember` takes none. To keep them, remember it again from Python before you forget the one set aside.
+- When memories set aside fill the queue, `remember` refuses every text, also one of those given again. Nothing is lost: read one
+  with `read_note`, `forget` it with its id, then remember its text again.
 
 ## How to verify
 

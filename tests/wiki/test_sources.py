@@ -9,6 +9,7 @@ import json
 import os
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -28,6 +29,7 @@ from llmw2 import (
     sync,
 )
 from llmw2.models.usage import UsageTracker
+from llmw2.sources import estimate
 from tests.wiki.fakes import ContentLLM, FakeClassifier, FakeLLM
 from tests.wiki.problems import errors
 from tests.wiki.test_ingest_many import Probe, make_wiki
@@ -476,6 +478,26 @@ def test_sync_after_the_wiki_is_emptied_files_every_document_again(par: Wiki, tm
     assert len(par.tree().all_notes()) == 2
 
 
+def test_sync_external_marks_every_synced_source(par: Wiki) -> None:
+    files = topic_files("a", "b", "c")
+    own = sync(par, Fake(ChangeBatch([upsert("a")], "c1"), files=files))
+    ext = sync(par, Fake(ChangeBatch([upsert("b"), upsert("c")], "c2"), files=files), external=True)
+
+    assert (own.created, ext.created) == (1, 2)
+    by_origin = {
+        note.frontmatter["sources"][0]["origin"]["id"]: note
+        for note in (par.read_note(n.rel) for n in par.tree().all_notes())
+    }
+    own_src = by_origin["a"].frontmatter["sources"][0]
+    assert not by_origin["a"].external and "external" not in own_src
+    assert "external" not in par.read_note(own_src["resource"]).frontmatter
+    for item_id in ("b", "c"):
+        note = by_origin[item_id]
+        src = note.frontmatter["sources"][0]
+        assert note.external is True and src["external"] is True
+        assert par.read_note(src["resource"]).frontmatter["external"] is True
+
+
 # -- LocalFolderSource ------------------------------------------------------------------
 
 
@@ -713,6 +735,35 @@ def test_cli_sync_with_concurrency_below_one_fails_and_files_nothing(
     assert pllm.calls == []
 
 
+def test_cli_sync_external_marks_synced_sources(
+    bundle: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pllm: ContentLLM
+) -> None:
+    use(monkeypatch, bundle, Probe(pause=0.0), pllm)
+    own_dir, ext_dir = tmp_path / "own", tmp_path / "ext"
+    own_dir.mkdir()
+    ext_dir.mkdir()
+    (own_dir / "a.md").write_text("topic: red-0\nOwn doc.", encoding="utf-8")
+    (ext_dir / "b.md").write_text("topic: red-1\nExternal doc.", encoding="utf-8")
+    (ext_dir / "c.md").write_text("topic: red-2\nAnother external doc.", encoding="utf-8")
+
+    assert cli.main(["--bundle", str(bundle), "sync", str(own_dir)]) == 0
+    assert cli.main(["--bundle", str(bundle), "sync", str(ext_dir), "--external"]) == 0
+
+    wiki = make_wiki(bundle, llm=pllm)
+    by_origin = {
+        note.frontmatter["sources"][0]["origin"]["id"]: note
+        for note in (wiki.read_note(n.rel) for n in wiki.tree().all_notes())
+    }
+    own_src = by_origin["a.md"].frontmatter["sources"][0]
+    assert not by_origin["a.md"].external and "external" not in own_src
+    assert "external" not in wiki.read_note(own_src["resource"]).frontmatter
+    for name in ("b.md", "c.md"):
+        note = by_origin[name]
+        src = note.frontmatter["sources"][0]
+        assert note.external is True and src["external"] is True
+        assert wiki.read_note(src["resource"]).frontmatter["external"] is True
+
+
 # -- HTTP -------------------------------------------------------------------------------
 
 
@@ -736,3 +787,38 @@ def test_http_ingest_rejects_an_origin_without_an_id(client: TestClient) -> None
     response = client.post("/ingest", json={"text": "x", "origin": {"source": "s"}})
 
     assert response.status_code == 422
+
+
+# -- a connector's warnings ---------------------------------------------------------------
+
+
+def test_a_connector_may_give_a_batch_with_no_warnings(classic_wiki: Wiki) -> None:
+    batch = SimpleNamespace(changes=[], cursor="1", more=False)
+    connector: Any = SimpleNamespace(name="mine", account="x", changes=lambda _: batch)
+    assert sync(classic_wiki, connector) == SyncReport()
+
+
+def test_a_connector_that_does_not_go_on_stops_the_sync(classic_wiki: Wiki) -> None:
+    asked: list[str | None] = []
+
+    def changes(cursor: str | None) -> ChangeBatch:
+        asked.append(cursor)
+        return ChangeBatch([], "1", True)
+
+    connector: Any = SimpleNamespace(name="mine", account="x", changes=changes)
+    report = sync(classic_wiki, connector)
+    assert report.stopped is not None and "mine" in report.stopped and asked == [None, "1"]
+    with pytest.raises(InputError, match="mine"):
+        estimate(classic_wiki, connector)
+
+
+def test_empty_pages_that_go_on_are_asked_to_the_end(classic_wiki: Wiki) -> None:
+    connector: Any = SimpleNamespace(name="mine", account="x", changes=lambda at: ChangeBatch([], str(int(at or 0) + 1), (at or "0") < "7"))
+    assert sync(classic_wiki, connector) == SyncReport()
+
+
+def test_the_warnings_of_every_page_are_in_the_report_once(classic_wiki: Wiki) -> None:
+    a, b = ("a", "unreadable"), ("b", "unreadable")
+    pages = {None: ChangeBatch([], "1", True, [a]), "1": ChangeBatch([], "2", False, [a, b])}
+    connector: Any = SimpleNamespace(name="mine", account="x", changes=lambda cursor: pages[cursor])
+    assert sync(classic_wiki, connector).warnings == [a, b]

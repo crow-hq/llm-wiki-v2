@@ -23,6 +23,10 @@ the bundle):
         overwrites does not survive in a copy
   dir   the folder did not exist
   rmdir the folder existed and goes
+  mv    the folder was moved whole to `to`, where nothing was. A record names a path as it was when the record was made, and no name is
+        used again across a move of the section (`Txn._check_names`), so each path has one place in the order of undoing
+  back  made by the recovery: what came after the `mv` that is record `n` is undone, and its folder is going back
+  held  made by the recovery, which stopped: another program holds the file `p` (`blocked`)
   decl  one record for what the section is about to do to several paths: `new` (paths that do not exist yet), `len` (the
         length each path has now, which it will be appended to), `copy` (paths it will rewrite or delete: for each, the file of
         the trash that holds its image and the image's hash). The caller knows them before the first write, and the section
@@ -49,8 +53,12 @@ image (`decl` `copy`) has its hash, and the first write of its path a `post` rec
 never over content somebody else wrote.
 The recovery runs at the first lock, before any other write of this library.
 
-Not covered, as ever: a folder moved by `os.replace` (`replace_dir` refuses inside a transaction: a section that does it opens
-with `lock(undo=False)`), and the caches in `.llmw2/` (a classifier's answers, the vectors).
+A folder moved goes back with whatever was put in it since: whole or, when another program is in it (on Windows such a folder does not
+move) or somebody made the old one again, file by file. Before it goes back, a `back` record says that what came later is undone, and no
+recovery undoes it again. A file that a program holds open and does not let go keeps the log pending and raises `RestoreBlocked`: nobody
+writes on half a wiki, and the next lock goes on from there.
+
+Not covered, as ever: the caches in `.llmw2/` (a classifier's answers, the vectors).
 """
 
 from __future__ import annotations
@@ -72,7 +80,7 @@ import sys
 import threading
 import time
 import zlib
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -90,11 +98,17 @@ GITIGNORE_FILE = f"{JOURNAL_DIR}/.gitignore"
 GITIGNORE_TEXT = "# written by llmw2: transient files of the bundle, never kept in git\n*\n!.gitignore\n"
 ASIDE = "aside"  # the start of the name of a folder that keeps the log and the trash of a section not undone whole
 ELSEWHERE = (
-    "an interrupted write changed files in a folder that is a link out of the wiki, and they were not put back. What they had is kept "
-    "here, in the trash next to this file: put them right, then delete this folder. The files are"
+    "an interrupted write changed files through a link out of the wiki, or moved a folder that is a link or not one of the notes, and it "
+    "was not put back. What was there is kept here, in the trash next to this file: put it right, then delete this folder. It is about"
 )
 RAW = "raw"  # as llmw2.bundle.tree.RAW
+# A record that this version does not know, of another kind or with another `v`, stops the recovery (`_newer`): what an older version must
+# not pass over as it undoes a section takes a kind or a `v` of its own.
 VERSION = 1
+KINDS = frozenset(
+    {"new", "copy", "post", "len", "app", "patch", "dir", "rmdir", "decl", "mv", "back", "held", "filed", "commit"}
+)
+UNKNOWN = {"v": VERSION + 1}  # in the place of a record that is whole and cannot be read: only the version that wrote it can say what it is
 UNDO_SIZE = 1 << 20  # the preallocated log; it grows, once, if a section needs more
 PREALLOCATED = sys.platform != "win32"  # tests set it to run the other format
 REPLACE_ATTEMPTS = 6  # as for a note: a reader may hold the file for a moment on Windows
@@ -102,8 +116,17 @@ _BINARY = getattr(os, "O_BINARY", 0)
 _WINDOWS = os.name == "nt"  # tests set it to run the other rules
 
 
+class Rerun(BaseException):
+    """A section that ends to run again (`ahead.Unanswered`): the store forgets only the folders it wrote in."""
+
+
 class TxnUnsupported(WikiError, RuntimeError):
-    """A write the undo log cannot cover was made inside a transaction (a folder moved by `os.replace`)."""
+    """A write the undo log cannot cover was made inside a transaction (a folder moved out of the wiki, a name used again after a move)."""
+
+
+class RestoreBlocked(WikiError, OSError):
+    """An interrupted section cannot be undone yet: a file that has to go back is held by another program, or a newer version wrote the undo
+    log. It is kept, and the next lock tries again. An `OSError`, which passes: the filer keeps what waits in the queue."""
 
 
 @dataclass
@@ -135,6 +158,15 @@ def active(txn: Txn | None) -> Iterator[None]:
         yield
     finally:
         _current.reset(token)
+
+
+def _within(rel: str, folder: str) -> bool:
+    return rel == folder or rel.startswith(folder + "/")
+
+
+def _rebased(rel: str, was: str, to: str) -> str:
+    """The path `rel` once the folder `was` is `to`."""
+    return to + rel[len(was) :] if _within(rel, was) else rel
 
 
 def digest(data: bytes | None) -> str | None:
@@ -200,6 +232,19 @@ def _place(root: Path, rel: str) -> tuple[str, ...] | None:
         return None
 
 
+def _plain(root: Path, rel: str) -> bool:
+    """Whether `rel` is now where its name says, among the notes: no link or junction on the way, nor is it one, and not in a folder the
+    library keeps for itself. A folder moved whole goes back only from such a place to another, and so does each folder in it when its
+    files go one by one."""
+    parts, place = rel.split("/"), _place(root, rel)
+    if place is None or [*map(os.path.normcase, place)] != [*map(os.path.normcase, parts)] or parts[0].startswith("."):
+        return False
+    try:  # asked of the disk: macOS has one folder for `RAW` and `raw`, and `normcase` does not know
+        return not os.path.samefile(root / parts[0], root / RAW)
+    except OSError:  # one of the two is not there
+        return os.path.lexists(root / RAW) or parts[0].casefold() != RAW
+
+
 def leads_outside(root: Path, rel: str) -> bool:
     """Whether the place of `root / rel`, through the links of the folders above it and its own, is not inside the bundle."""
     return _place(root, rel) is None
@@ -215,7 +260,8 @@ def _strays(root: Path, name: str) -> bool:
 class _Vetter:
     """What `recover` and `conflicts` accept of a log or a file that a bundle somebody else made can hold: a path of the bundle that
     stays in it, a trash name that is a file name and a trash folder that stays in it. Each is decided once, and a refusal is said once.
-    `elsewhere`: the paths refused only because a link of the wiki leads them out of it, as a folder a person keeps on another disk."""
+    `elsewhere`: the paths refused only because a link of the wiki leads them out of it, as a folder a person keeps on another disk, and the
+    moves refused."""
 
     def __init__(self, root: Path, *, own: bool = False) -> None:
         self.root = root
@@ -231,10 +277,22 @@ class _Vetter:
                 log.warning("the undo log names %s %r, which is not used: %s", kind, value, what)
         return self._seen[key]
 
+    def forget(self) -> None:
+        """A folder moved: what its paths lead to is to be decided again."""
+        self._seen.clear()
+
     def path(self, rel: object) -> bool:
         return self._decide(
             "a path", rel, lambda: valid_rel(rel) and self._ours(str(rel)), "it is not a place inside the wiki that the library writes"
         )
+
+    def move(self, was: Any, to: Any) -> bool:
+        """Whether a folder moved whole may go back from `to` to `was`. Asked again when it does: another may have gone back meanwhile."""
+        good = valid_rel(was) and valid_rel(to) and not (_within(was, to) or _within(to, was))
+        if good and (self.own or (_plain(self.root, was) and _plain(self.root, to))):
+            return True
+        self.elsewhere.append(f"{was!r}, moved to {to!r}")
+        return False
 
     def _ours(self, rel: str) -> bool:
         """Whether the place of `rel` after its links is inside the wiki and one the library writes (a link to `.git` is not). `.llmw2/`
@@ -330,12 +388,24 @@ def read_records(path: Path) -> list[dict[str, Any]]:
             continue
         crc, _, body = line.partition(b" ")
         try:
-            if int(crc, 16) != zlib.crc32(body):
+            if not body or int(crc, 16) != zlib.crc32(body):
                 break
-            records.append(json.loads(body))
         except ValueError:
             break
+        try:
+            record = json.loads(body)
+        except ValueError:
+            record = UNKNOWN
+        if not _says(record):
+            break
+        records.append(record)
     return records
+
+
+def _says(record: Any) -> bool:
+    """Whether a record whose checksum is right says something: its kind, or a version that is not this one. If not, the log is damaged, and
+    ends there."""
+    return isinstance(record, dict) and (isinstance(record.get("t"), str) or record.get("v", VERSION) != VERSION)
 
 
 def _read_segment(data: bytes) -> list[dict[str, Any]]:
@@ -344,15 +414,18 @@ def _read_segment(data: bytes) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     if header is None:
         return records
+    if header.version > journal.VERSION:
+        return [UNKNOWN]
     off, seq = journal.HEADER_SIZE, 1
     while True:
         parsed = journal._parse_at(data, off, header.salt)
-        if parsed is None or parsed[0][2] != seq or parsed[0][4] != journal.T_UNDO:
+        if parsed is None or parsed[0][2] != seq:
             return records
-        decoded = journal._decode_body(parsed[1])
-        if decoded is None:
+        decoded = journal._decode_body(parsed[1]) if parsed[0][4] == journal.T_UNDO else None
+        record = decoded[0] if decoded is not None else UNKNOWN
+        if not _says(record):
             return records
-        records.append(decoded[0])
+        records.append(record)
         off, seq = off + journal._align(journal.HEAD_SIZE + parsed[0][0]), seq + 1
 
 
@@ -424,10 +497,12 @@ class Txn:
         self._state: dict[str, str] = {}  # rel -> the kind of its first record
         self._lens: dict[str, int] = {}  # rel -> the length a path had before this section appended to it (kinds `dlen`, `len`)
         self._images: dict[str, tuple[str, str]] = {}  # rel -> (trash file, hash) of a declared image not written yet (kind `dcopy`)
+        self._gone: set[str] = set()  # the paths declared as files to delete
         self._patches: dict[str, list[tuple[int, bytes, bytes]]] = {}  # rel -> (offset, was, is) of what this section overwrote in place
         self._written: dict[str, bytes | None] = {}  # rel -> what it holds now, for a file this section wrote whole
         self._flush: dict[str, Path] = {}  # files to flush at commit
         self._folders: dict[str, Path] = {}  # folders whose entries changed: flushed at commit (POSIX)
+        self.moves: list[tuple[str, str]] = []  # folders moved whole: (before, after)
         self.committed = False
         self.closed = False  # the section is over (committed and emptied, or rolled back)
         self.result: dict[str, Any] | None = None  # kept in the commit record, with `id`: see `set_result`
@@ -478,6 +553,8 @@ class Txn:
     def _put(self, record: dict[str, Any], *, flush: bool = True) -> None:
         """Append a record and make it durable: the caller changes the bundle only after this returns. Without `flush`, written and
         not flushed: it outlives the process, not a loss of power (a `post` record of a declared image, see `_declared`)."""
+        if self.moves:
+            self._check_names(record)
         fd = self._open()
         if self._seg is not None:
             self._seg.put(record, flush=flush)
@@ -524,13 +601,18 @@ class Txn:
         new: Sequence[str | os.PathLike[str]] = (),
         extend: Sequence[str | os.PathLike[str]] = (),
         images: Sequence[str | os.PathLike[str]] = (),
+        gone: bool = False,
     ) -> None:
         """One record for the paths this section is about to make (`new`), append to (`extend`), or rewrite or delete (`images`: their
         image goes to the trash first, all of them, and the trash is flushed once): what a path of each kind needs to be undone is known
         before the first write, so the section pays one flush for them all. A path that is not made after all, or that is rewritten
         instead of appended to, costs nothing here (a rewrite gets its own `copy` record then); an image of a path left as it is costs
-        a hard link, and its undo finds the path as it was."""
+        a hard link, and its undo finds the path as it was. `gone`: the `images` are of files to delete, as notes moved."""
         with self._guard:
+            for rel in [self.rel(path) for path in images] if gone else ():
+                if rel in self._state and rel not in self._gone:  # written in this section already: it has its record
+                    self._put({"t": "post", "p": rel, "post": None}, flush=False)
+                    self._gone.add(rel)
             fresh_new: list[str] = []
             lengths: dict[str, int] = {}
             copies: dict[str, list[str | None]] = {}
@@ -567,6 +649,9 @@ class Txn:
                 record["len"] = lengths
             if copies:
                 record["copy"] = copies
+                if gone:
+                    record["gone"] = True
+                    self._gone.update(copies)
             self._put(record)
             for rel, (name, pre) in copies.items():
                 self._state[rel] = "dcopy"
@@ -602,7 +687,8 @@ class Txn:
             _fsync_path(tmp)
             os.replace(tmp, target)
             _fsync_path(target.parent, directory=True)
-        self._put({"t": "post", "p": rel, "post": post(now)}, flush=False)
+        if (after := post(now)) is not None or rel not in self._gone:  # said already
+            self._put({"t": "post", "p": rel, "post": after}, flush=False)
         self._state[rel] = "copy"
         return True
 
@@ -782,6 +868,31 @@ class Txn:
             self._state.setdefault(rel, "rmdir")
             self._folder_of(Path(path))
 
+    def before_move(self, src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        """A folder is about to be moved whole, to a place in the wiki where nothing is: one record, whatever it holds."""
+        was, to = self.rel(src), self.rel(dst)
+        with self._guard:
+            used = any(_within(rel, to or "") for rel in self._state) or any(_within(rel, was or "") for rel in self._images)
+            if was is None or to is None or used or os.path.lexists(dst):
+                raise TxnUnsupported(f"a transaction cannot move {src} to {dst}: a place not in the wiki, or used already, or declared")
+            self._put({"t": "mv", "p": was, "to": to})
+            self.moves.append((was, to))
+            # what the section wrote in it is flushed where it is now
+            self._flush = {(now := _rebased(rel, was, to)): self.root / now for rel in self._flush}
+            folders = [self.root / _rebased(self.rel(folder) or "", was, to) for folder in self._folders.values()]
+            self._folders = {str(folder): folder for folder in folders}
+            self._folder_of(Path(src))
+            self._folder_of(Path(dst))
+
+    def _check_names(self, record: dict[str, Any]) -> None:
+        """TxnUnsupported for a record that names a path where a folder moved in this section was: the name would mean two things."""
+        names = [record[k] for k in ("p", "to") if k in record]
+        if record["t"] == "decl":
+            names = [name for k in ("new", "len", "copy") for name in record.get(k, ())]
+        for name in names:
+            if any(_within(name, was) for was, _ in self.moves):
+                raise TxnUnsupported(f"a transaction cannot write {name}: it moved the folder that was there")
+
     # -- the end of the section ---------------------------------------------------------------------------------
 
     def set_result(self, result: dict[str, Any]) -> None:
@@ -945,10 +1056,22 @@ def rmtree(path: str | os.PathLike[str], *, ignore_errors: bool = False) -> None
 
 
 def replace_dir(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
-    """`os.replace` of a folder: the undo log cannot cover it, so a section that moves one opens with `lock(undo=False)`."""
+    """Move a folder whole, to a place where nothing is."""
     if (t := current()) is not None and (t.rel(src) is not None or t.rel(dst) is not None):
-        raise TxnUnsupported("a folder cannot be moved inside a transaction: open the section with lock(undo=False)")
-    os.replace(src, dst)
+        t.before_move(src, dst)
+    _rename(src, dst)
+
+
+def _rename(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+    """`os.replace`, tried again for a moment while another program holds the file (for a folder, any file in it) open (Windows)."""
+    for attempt in range(REPLACE_ATTEMPTS):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(0.01 * 2**attempt)
 
 
 # -- recovery ---------------------------------------------------------------------------------------------------------
@@ -968,17 +1091,66 @@ def ensure_journal_dir(root: Path) -> None:
 REBUILD_FILE = f"{JOURNAL_DIR}/rebuild"
 
 
-def mark_rebuild(root: Path) -> None:
+def read_rebuild(root: Path) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """What an interrupted rebuild's mark keeps: the external documents' content hashes and origin keys, and the origin keys of the files
+    of a folder that the wiki held and it was to file again; empty when none or plain."""
+    data = _read(Path(root) / REBUILD_FILE)
+    try:
+        parsed = json.loads(data.decode("utf-8")) if data else None
+    except (UnicodeDecodeError, ValueError):
+        parsed = None
+    kept = parsed if isinstance(parsed, dict) else {}
+    hashes, keys, held = (
+        frozenset(x for x in (kept.get(name) or ()) if isinstance(x, str)) for name in ("external_hashes", "external_keys", "held")
+    )
+    return hashes, keys, held
+
+
+def mark_rebuild(
+    root: Path,
+    *,
+    external_hashes: Iterable[str] = (),
+    external_keys: Iterable[str] = (),
+    held: Iterable[str] | None = None,
+) -> tuple[frozenset[str], frozenset[str]]:
     """A rebuild is starting without an undo log for each document: this mark, durable, says so, and is taken away when it is over.
-    A process that dies in between leaves it, and `check` says the rebuild was interrupted and is to be run again."""
+    A process that dies in between leaves it, and `check` says the rebuild was interrupted and is to be run again.
+
+    Also keeps the content hashes and origin keys of the external documents the wiki had before anything was deleted, united with
+    any left by an earlier interrupted rebuild, written via a flushed temporary file and `os.replace` so a crash never loses the
+    old content; and `held`, the origin keys of the files of a folder it had and is to file again (None: those of the mark there is).
+    Returns the united `(hashes, keys)`."""
     root = Path(root)
     ensure_journal_dir(root)
+    prev_hashes, prev_keys, prev_held = read_rebuild(root)
+    hashes = prev_hashes | frozenset(external_hashes)
+    keys = prev_keys | frozenset(external_keys)
     path = root / REBUILD_FILE
-    with open(path, "wb") as f:
-        f.write(b"a rebuild was running: a wiki found with this file is half built; run the rebuild again\n")
-        f.flush()
-        os.fsync(f.fileno())
+    payload = {
+        "note": "a rebuild was running: a wiki found with this file is half built; run the rebuild again",
+        "external_hashes": sorted(hashes),
+        "external_keys": sorted(keys),
+        "held": sorted(prev_held if held is None else held),
+    }
+    data = (json.dumps(payload, ensure_ascii=True) + "\n").encode("ascii")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(REPLACE_ATTEMPTS):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.01 * 2**attempt)
+    finally:
+        tmp.unlink(missing_ok=True)
     _fsync_path(path.parent, directory=True)
+    return hashes, keys
 
 
 def sync_tree(root: Path) -> None:
@@ -1045,7 +1217,7 @@ def pending(root: Path) -> bool:
     if data[:8] != journal.MAGIC:
         return True
     records = _read_segment(data)
-    if not records or any(r.get("t") == "commit" for r in records):
+    if not _newer(records) and (not records or any(r.get("t") == "commit" for r in records)):
         if _owes_filed(records):
             return True  # committed, and the `F` record of its entry was not written: somebody has to
         if key is not None:
@@ -1068,6 +1240,10 @@ class _Path:
     adds: list[tuple[int, str | None]] = field(default_factory=list)  # (length, hash) of each piece appended
     declared: bool = False  # from a `decl` record: no hash of what it was going to hold
     patches: list[dict[str, Any]] = field(default_factory=list)  # the `patch` records: bytes overwritten in place
+    to: str = ""  # of a folder moved (`mv`): where it went
+
+
+Moves = Sequence[tuple[str, _Path]]  # folders moved whole: where each was, and its `mv` record
 
 
 def file_committed(root: Path, done: Restored) -> None:
@@ -1106,6 +1282,8 @@ def recover(
         return report
     vet = _Vetter(root, own=own)
     records = read_records(undo)
+    if why := _newer(records):
+        raise RestoreBlocked(why)
     if not records:
         if pending(root):  # nothing whole in it: a record torn as it was written, whose change was never made
             _truncate(undo)
@@ -1121,8 +1299,13 @@ def recover(
         _clear_trash(root)
         return report
     paths: dict[str, _Path] = {}
+    moves: list[tuple[str, _Path]] = []
     for i, rec in enumerate(records):
         kind = rec.get("t")
+        if kind == "mv":
+            if vet.move(rec.get("p"), rec.get("to")):
+                moves.append((rec["p"], _Path("mv", i, to=rec["to"])))
+            continue
         if kind == "decl":
             new, lengths, copies = (rec.get(k) for k in ("new", "len", "copy"))
             for name in new if isinstance(new, list) else []:
@@ -1133,7 +1316,8 @@ def recover(
                     paths.setdefault(name, _Path("len", i, size=int(n), declared=True))
             for name, image in (copies if isinstance(copies, dict) else {}).items():
                 if vet.path(name) and isinstance(image, list) and len(image) == 2 and vet.trash(image[0]):
-                    paths.setdefault(name, _Path("copy", i, trash=image[0], pre=image[1], declared=True))
+                    posts: set[str | None] = {None} if rec.get("gone") else set()
+                    paths.setdefault(name, _Path("copy", i, trash=image[0], pre=image[1], posts=posts, declared=True))
             continue
         rel = rec.get("p")
         if not isinstance(rel, str) or not vet.path(rel) or (kind in ("copy", "patch") and not vet.trash(rec.get("trash"))):
@@ -1170,15 +1354,30 @@ def recover(
             if "addn" in rec:
                 one.adds.append((int(rec["addn"]), rec.get("addh")))
     conflicts: dict[str, str] = {}
-    touched_names = {root / rel for rel in paths}
+    touched_names = {root / rel for rel in [*paths, *(name for was, one in moves for name in (was, one.to))]}
     for path in touched_names:  # the temporary files of writes the crash cut go first: a folder they are in must be empty to go
         with contextlib.suppress(OSError):
             for tmp in path.parent.glob(f".{path.name}.*.tmp"):
                 tmp.unlink(missing_ok=True)
-    for rel, one in sorted(paths.items(), key=lambda kv: -kv[1].first):
+    moved = moves or any(None in one.posts for one in paths.values())  # or a note moved: written in one place, deleted in the other
+    undone = min((r["n"] for r in records if r.get("t") == "back" and isinstance(r.get("n"), int)), default=len(records))
+    for rel, one in sorted([*paths.items(), *moves], key=lambda kv: -kv[1].first):
+        if one.first > undone:  # a recovery before this one did it, and its name may be another file's now
+            continue
+        images = [t for t in (one.trash, *(p.get("trash") for p in one.patches)) if t is not None]
+        if not (vet.move(rel, one.to) if one.kind == "mv" else vet.path(rel) and all(map(vet.trash, images))):
+            continue  # asked again after a move: a folder that is back may hold a link
+        if one.kind == "mv":
+            left = [m for m in reversed(moves) if m[1].first <= one.first]
+            conflicts = _undo_move(root, records, left, conflicts, {p.parent for p in touched_names})
+            vet.forget()
+            report.paths += 1
+            continue
         try:
             why = _undo_one(root / rel, one, root / TRASH_DIR)
         except OSError as e:
+            if moved and isinstance(e, PermissionError):  # left as it is: a note in two places, or links that lead to neither
+                raise _stopped(undo, records, rel, e) from e
             why = f"could not be put back ({e})"
         if why is None:
             report.paths += 1
@@ -1211,6 +1410,140 @@ def _set_aside(root: Path) -> str:
     if (root / TRASH_DIR).is_dir() and not _strays(root, TRASH_DIR):
         shutil.copytree(root / TRASH_DIR, root / folder / "trash", symlinks=True)
     return f"{folder}/undo"
+
+
+def asides(root: Path) -> list[str]:
+    """The folders of `_set_aside` that nobody has deleted yet."""
+    return sorted(p.relative_to(root).as_posix() for p in (Path(root) / JOURNAL_DIR).glob(f"{ASIDE}-*"))
+
+
+def _undo_move(
+    root: Path, records: list[dict[str, Any]], moves: Moves, conflicts: dict[str, str], folders: Iterable[Path]
+) -> dict[str, str]:
+    """Put back the first folder of `moves` (those not undone yet, the last moved first), now that what came after its move is undone. That
+    is made durable first, with the `conflicts` met, and the log says so (`back`): a recovery that starts over (a crash, a file held open)
+    goes on from here. Returns the conflicts under the names their files have now."""
+    was, one = moves[0]
+    if (done := {"t": "back", "n": one.first}) not in [{k: r.get(k) for k in done} for r in records]:
+        for folder in folders:
+            _fsync_path(folder, directory=True)
+        if conflicts:
+            _note_conflicts(root, conflicts, moves)
+        _add_record(root / UNDO_FILE, records, done)
+    stayed = _move_back(root, records, one.to, was)
+    return {**{_rebased(rel, one.to, was): why for rel, why in conflicts.items()}, **stayed}
+
+
+def _stopped(undo: Path, records: list[dict[str, Any]], rel: str, e: OSError) -> RestoreBlocked:
+    """The error of a recovery that cannot go on, as another program holds the file `rel`; the log names it, for `blocked`."""
+    if (last := {"t": "held", "p": rel}) != {k: records[-1].get(k) for k in last}:
+        _add_record(undo, records, last)
+    return RestoreBlocked(f"{_waits_for(rel)} ({e.strerror})")
+
+
+def _waits_for(rel: str) -> str:
+    return (
+        f"/{rel} is held by another program: close it there, and the wiki goes on by itself. If none holds it, it may not be "
+        "written: give that permission back. A move was interrupted and is being undone: until then nothing is written, and what is "
+        "remembered waits"
+    )
+
+
+def _newer(records: list[dict[str, Any]]) -> str | None:
+    """What to do, when a newer version wrote the log: what it says is not known, so nothing is undone and the log is not emptied."""
+    if all(r.get("v", VERSION) == VERSION and r.get("t") in KINDS for r in records):
+        return None
+    return (
+        f"/{UNDO_FILE} was written by a newer version of llmwiki2: open the wiki with that version, which puts back a write that was cut. "
+        "Until then nothing is written, and what is remembered waits. If all is well there and this message stays, delete that file: "
+        "nothing is lost. If you do not have that version, delete it too: the wiki goes on as it is now, but a write that was cut stays "
+        "half done (`check` says what is wrong), and what its notes held before is lost"
+    )
+
+
+def blocked(root: Path) -> str | None:
+    """What to do, when the last recovery stopped at a file that another program holds, or a newer version wrote the log; else None. It
+    tries nothing."""
+    records = read_records(Path(root) / UNDO_FILE) if not _strays(Path(root), UNDO_FILE) and pending(root) else []
+    if why := _newer(records):
+        return why
+    last = records[-1] if records else {}
+    return _waits_for(last["p"]) if last.get("t") == "held" and isinstance(last.get("p"), str) else None
+
+
+def _move_back(root: Path, records: list[dict[str, Any]], now: str, was: str) -> dict[str, str]:
+    """Move the folder `now` back to `was`; the files that stay, and why: another file has their place (somebody made the old folder
+    again), a link is on the way. RestoreBlocked when a program holds a file and does not let it go: the others are back."""
+    top, back = root / now, root / was
+    if not top.is_dir() or any(p.exists() and os.path.samefile(top, p) for p in (back, *back.parents)):  # it never left, or is back already
+        return {}
+    if not os.path.lexists(back):
+        with contextlib.suppress(OSError):  # Windows: a program is in the folder, or has a file of it open. Its files may still move
+            back.parent.mkdir(parents=True, exist_ok=True)
+            _rename(top, back)
+            return {}
+    stayed: dict[str, str] = {}
+    held: tuple[str, OSError] | None = None
+    for folder, _, files in os.walk(top, topdown=False):
+        here = Path(folder).relative_to(root).as_posix()
+        if not _plain(root, here):  # a junction (Windows): what it leads to is not of this folder
+            continue
+        home = root / (to := _rebased(here, now, was))
+        made = False
+        if _plain(root, to):
+            with contextlib.suppress(OSError):
+                home.mkdir(parents=True, exist_ok=True)
+                made = True
+        for name in files:
+            path, place, rel = Path(folder) / name, home / name, f"{here}/{name}"
+            try:
+                if made and not os.path.lexists(place):
+                    _rename(path, place)
+                elif made and _plain(root, f"{to}/{name}") and _plain(root, rel) and place.is_file() and _read(place) == _read(path):
+                    _remove(path)
+                else:
+                    stayed[rel] = f"its folder went back to /{was}, where another file or a link has its place"
+            except PermissionError as e:
+                held = held or (place.relative_to(root).as_posix() if e.filename == str(place) else rel, e)
+            except OSError as e:
+                stayed[rel] = f"it could not go back to /{was} ({e})"
+        if made:
+            _fsync_path(home, directory=True)  # before the folder the files were in goes: the next recovery would not know of this one
+        with contextlib.suppress(OSError):  # not empty, or a program is in it
+            os.rmdir(folder)
+    if held is not None:
+        raise _stopped(root / UNDO_FILE, records, *held) from held[1]
+    if top.is_dir() and not stayed:
+        log.warning("/%s is not needed any more, and stays as a program is in it, or a link: delete it", now)
+    return stayed
+
+
+def _add_record(undo: Path, records: list[dict[str, Any]], record: dict[str, Any]) -> None:
+    """Write `record` after the whole `records` of the log (over one the crash cut) and flush it."""
+    data = _read(undo) or b""
+    segment, off = data[:8] == journal.MAGIC, 0
+    if segment:
+        header, off = journal.parse_header(data), journal.HEADER_SIZE
+        assert header is not None
+        for _ in records:
+            parsed = journal._parse_at(data, off, header.salt)
+            assert parsed is not None
+            off += journal._align(journal.HEAD_SIZE + parsed[0][0])
+        body = journal.encode_body({"v": VERSION, **record})
+        whole = journal.pack_record(header.salt, len(records) + 1, 0, journal.T_UNDO, 0, body) + bytes(journal.HEAD_SIZE)  # and an end
+    else:
+        for line in [line for line in data.splitlines(keepends=True) if line.strip()][: len(records)]:
+            off = data.index(line, off) + len(line)
+        whole = b"\n" + _encode(record)  # the end of the line before may be what a loss of power cut
+    fd = os.open(undo, os.O_RDWR | _BINARY)
+    try:
+        journal._pwrite(fd, whole, off)
+        if not segment:
+            os.ftruncate(fd, off + len(whole))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    records.append(record)
 
 
 def _tail_is_ours(tail: bytes, adds: list[tuple[int, str | None]]) -> bool:
@@ -1333,10 +1666,13 @@ def _truncate(undo: Path) -> None:
 def wipe(root: Path) -> None:
     """Write zeros over every byte the undo log holds that is not zero, flush them, then give a segment a new salt and cut a file of lines
     to nothing: the paths and titles of the sections before are gone from it, whatever their length was. The caller holds the bundle's
-    lock with no section open (`Wiki.purge`, after its sections); the trash is emptied too."""
+    lock with no section open (`Wiki.purge`, after its sections); the trash is emptied too, and the conflicts file keeps only what
+    `conflicts` still gives."""
     undo = Path(root) / UNDO_FILE
     data = None if _strays(Path(root), UNDO_FILE) else _read(undo)  # a log that is a link elsewhere is not written over
     if data is not None:
+        if why := _newer(read_records(undo)):
+            raise RestoreBlocked(why)
         segment = data[:8] == journal.MAGIC
         used = len(data.rstrip(b"\0"))
         start = journal.HEADER_SIZE if segment else 0
@@ -1355,6 +1691,16 @@ def wipe(root: Path) -> None:
         finally:
             os.close(fd)
     _clear_trash(root)
+    if not _strays(Path(root), CONFLICTS_FILE) and (noted := _read(Path(root) / CONFLICTS_FILE)):  # last: another program may hold it
+        kept = b"".join(line + b"\n" for _, line in _noted(Path(root)).values())  # a note that is gone, or was put right, is named no more
+        fd = os.open(Path(root) / CONFLICTS_FILE, os.O_RDWR | _BINARY)
+        try:
+            journal._pwrite(fd, kept.ljust(len(noted), b"\n"), 0)  # empty lines: cut here, the file still takes the next one
+            os.fsync(fd)
+            os.ftruncate(fd, len(kept))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def _discard(path: str | os.PathLike[str]) -> None:
@@ -1401,15 +1747,19 @@ def _clear_trash(root: Path) -> None:
             _discard(entry.path)
 
 
-def _note_conflicts(root: Path, conflicts: dict[str, str]) -> None:
-    """Add the paths that were left alone to `.llmw2/journal/conflicts`, with the hash of what each held then."""
+def _note_conflicts(root: Path, conflicts: dict[str, str], moves: Moves = ()) -> None:
+    """Add the paths that were left alone to `.llmw2/journal/conflicts`, with the hash of what each held then, under the names they will
+    have once the folders of `moves` (the last moved first) are back."""
     ensure_journal_dir(root)
     if _strays(root, CONFLICTS_FILE):
         log.warning("the conflicts file of %s is a link that leads outside the wiki: it is not written", root)
         return
     lines = []
     for rel, why in conflicts.items():
-        lines.append(json.dumps({"p": rel, "why": why, "h": digest(_read(root / rel))}, ensure_ascii=True))
+        h = digest(_read(root / rel))
+        for was, one in moves:
+            rel = _rebased(rel, one.to, was)
+        lines.append(json.dumps({"p": rel, "why": why, "h": h}, ensure_ascii=True))
     with open(root / CONFLICTS_FILE, "ab") as f:
         f.write(("\n".join(lines) + "\n").encode("ascii"))
         f.flush()
@@ -1418,8 +1768,12 @@ def _note_conflicts(root: Path, conflicts: dict[str, str]) -> None:
 
 def conflicts(root: Path) -> list[tuple[str, str]]:
     """(path, why) for the paths a recovery left alone and nobody has changed since (a path edited after is settled)."""
-    root = Path(root)
-    found: dict[str, str] = {}
+    return sorted((rel, why) for rel, (why, _) in _noted(Path(root)).items())
+
+
+def _noted(root: Path) -> dict[str, tuple[str, bytes]]:
+    """`conflicts`, each path with why and its line of the file."""
+    found: dict[str, tuple[str, bytes]] = {}
     vet = _Vetter(root)
     data = _read(root / CONFLICTS_FILE) or b""
     for line in data.splitlines():
@@ -1430,8 +1784,12 @@ def conflicts(root: Path) -> list[tuple[str, str]]:
             continue
         if not vet.path(rel):
             continue
-        if digest(_read(root / rel)) == h:
-            found[rel] = why
+        try:
+            same = digest(_read(root / rel)) == h
+        except PermissionError:  # held by another program: not known to be put right
+            same = True
+        if same:
+            found[rel] = (why, line)
         else:
             found.pop(rel, None)
-    return sorted(found.items())
+    return found

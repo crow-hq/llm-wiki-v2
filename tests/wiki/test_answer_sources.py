@@ -108,6 +108,27 @@ def test_on_a_passage_of_a_source_of_a_note_found_is_read_in_no_more_characters(
     on_wiki.close()
 
 
+def test_the_words_a_note_says_are_not_lost_for_another_passage(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    # ARRANGE: two short notes, both read; the first says its source word for word, so no passage of that source is read
+    wiki = Wiki(WikiConfig(bundle=bundle, mode="crow", crow=CrowConfig(k=2, rerank=False)), llm=llm, classifier=classifier)
+    wiki.init()
+    code = "The gate of the north garden opens with the code 8052."
+    days = "The gate of the north garden opens with the code 4169 on working days. The garden closes at dusk; the keeper lives next door."
+    raw_note(wiki, "Gate of the north garden", f"# Overview\n\n{code}", code)
+    text = "# Overview\n\nOn working days the code of the north garden gate is 4169.\n\n# Details\n\nThe garden closes at dusk."
+    raw_note(wiki, "Gate on working days", text, days)
+    llm.add(ANSWER, "Answer.")
+
+    # ACT
+    answer = wiki.ask("With which code does the gate of the north garden open?")
+
+    # ASSERT: the answer reads both notes, and the code of each
+    prompt = next(msgs[-1]["content"] for op, msgs in llm.calls if op == ANSWER)
+    assert len(answer.notes) == 2 and "4169" in prompt
+    assert "8052" in prompt
+    wiki.close()
+
+
 def test_a_passage_of_a_source_with_no_day_says_none() -> None:
     near = note("a.md", " ".join(f"Fact {j} of the plan." for j in range(400)))
     copy = reading.Copy("/raw/a.md", f"{FILLER} The plan was signed in Lisbon last Friday. {FILLER}", near)
@@ -192,6 +213,27 @@ def test_with_passages_is_never_longer_than_the_notes_alone(sizes: list[int], ro
         assert "The plan was signed in Lisbon." in "\n".join(n.full_text() for n in given)
     plain, none = reading.with_passages(QUESTION, notes, room, [], lambda raw: None)
     assert none == 0 and [n.full_text() for n in plain] == [n.full_text() for n in alone]
+
+
+@pytest.mark.parametrize("size", [40, 400, 4_000])
+@pytest.mark.parametrize("at", [0, 0.5, 1])
+def test_a_note_keeps_the_words_a_passage_was_left_out_for(size: int, at: float) -> None:
+    # ARRANGE: six notes, the last of which says a passage of its source word for word; the sources of the others say more than they do
+    said = "The plan was signed in Lisbon by the zebra team."
+    parts = [f"Item {j} of the widget list was kept." for j in range(size // 40)]
+    parts.insert(int(at * len(parts)), said)
+    notes = [note(f"n{i}.md", " ".join(f"Fact {i}.{j} of the plan." for j in range(size // 20))) for i in range(5)]
+    notes.append(note("said.md", "\n\n".join(parts)))
+    copies = [reading.Copy(f"/raw/{i}.md", f"{FILLER} The plan was signed on day {i}. {FILLER}", n) for i, n in enumerate(notes[:5])]
+    copies.append(reading.Copy("/raw/said.md", said, notes[5]))
+
+    # ACT
+    given, count = reading.with_passages("Where was the plan signed?", notes, 60_000, copies, lambda raw: None)
+
+    # ASSERT: its words are there, in no more characters than the notes alone; on notes long enough passages of the others are read too
+    assert said in "\n".join(n.full_text() for n in given)
+    assert sum(reading.room_of(n) for n in given) <= sum(reading.room_of(n) for n in reading.within(QUESTION, notes, 60_000))
+    assert count > 0 or size < 4_000
 
 
 def test_pieces_are_words_and_marks() -> None:

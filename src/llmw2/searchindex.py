@@ -62,6 +62,8 @@ INDEX_FILE = f".llmw2/cache/search-v{SCHEMA}.sqlite"  # the postings of the note
 BATCH = 4096  # notes read, hashed and counted together: a build touches each page of the postings once a lot, not once 512 notes
 CHECKPOINT_PAGES = 16000  # the WAL is written into the file this often (8 MB at 512-byte pages): fewer checkpoints, fewer bytes per note
 BUILD_CACHE_KB = 65536  # page cache of the connection that builds the index from many notes (the default is 2 MB)
+# a language of the wiki (`languages`): this share of a sample of its notes at least, and this many; the notes of the sample
+LANGUAGE_SHARE, LANGUAGE_NOTES, LANGUAGE_SAMPLE = 0.05, 5, 400
 HOT_ENTRIES = 1_500_000  # postings a process keeps in memory, 8 bytes each (12 MB); beyond that the least recently asked for go
 NUMPY_POSTINGS = 20_000  # with numpy installed (`llmwiki2[fast]`), a query whose words are in this many notes or more sums in numpy
 BUSY_S = 180  # seconds a writer waits for the lock at most each time: one lot of a build (BATCH notes) per process ahead of it
@@ -354,10 +356,27 @@ class SearchIndex:
         if self.path is None or not self.path.exists():
             return 0
         try:
-            with contextlib.closing(sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, timeout=0)) as db:
+            with contextlib.closing(sqlite3.connect(f"{self.path.absolute().as_uri()}?mode=ro", uri=True, timeout=0)) as db:
                 return int(db.execute("SELECT count(*) FROM docs WHERE bad = 0").fetchone()[0])
         except sqlite3.Error:
             return 0
+
+    def languages(self) -> list[str]:
+        """The languages the notes are written in, by their English names in order: `lexical.language_in` of the words counted of a sample
+        of them. Read as `notes` is, waiting for nobody; none with no file, or one not built whole."""
+        if self.path is None or not self.path.exists():
+            return []
+        try:
+            with contextlib.closing(sqlite3.connect(f"{self.path.absolute().as_uri()}?mode=ro", uri=True, timeout=0)) as db:
+                if db.execute("SELECT 1 FROM meta WHERE k = 'complete'").fetchone() is None:
+                    return []
+                # scattered ids, always the same: neighbours are often one document in its two languages
+                sample = "SELECT id FROM docs WHERE bad = 0 ORDER BY id * 7919 % 10007 LIMIT ?"
+                rows = db.execute(f"SELECT counts FROM docbody WHERE id IN ({sample})", (LANGUAGE_SAMPLE,)).fetchall()
+            found = Counter(lexical.language_in(_decode(counts)) for (counts,) in rows)
+        except (sqlite3.Error, zlib.error, ValueError):  # ValueError: a row that does not hold words and numbers
+            return []
+        return sorted(name for name, n in found.items() if name and n >= max(LANGUAGE_NOTES, LANGUAGE_SHARE * len(rows)))
 
     @property
     def in_memory(self) -> bool:
@@ -1294,6 +1313,18 @@ class SearchIndex:
                 ids.update(notes)
         return frozenset(ids)
 
+    def field_names(self) -> Counter[str]:
+        """The names of the `fields` of the notes, and how many notes have each."""
+
+        def run() -> Counter[str]:
+            self.matching({})  # the notes by their fields text, made or kept
+            names: Counter[str] = Counter()
+            for text, notes in (self._groups or {}).items():
+                names.update({str(name): len(notes) for name in unpack_fields(text) or {}})
+            return names
+
+        return self._guarded(run)
+
     def rels(self, where: dict[str, Any] | None = None) -> list[str]:
         """The paths of the notes the file holds that `where` keeps (every note without it), in the order of the tree (`tree_key`), less
         those gone from the listing while a writer holds the file. They are what this process read of the file, listed or not: a note
@@ -1750,7 +1781,7 @@ def build_state(path: Path) -> str | None:
     there = path.exists()
     if there:
         try:
-            with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as db:
+            with contextlib.closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=0)) as db:
                 if db.execute("SELECT 1 FROM meta WHERE k = 'complete'").fetchone() is not None:
                     return None
         except sqlite3.Error:

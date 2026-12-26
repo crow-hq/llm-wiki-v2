@@ -35,19 +35,21 @@ __copyright__ = (
 
 import importlib.util
 import ipaddress
+import json
 import os
 import re
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Coroutine, Iterable
 from importlib import resources
 from pathlib import PurePath
-from typing import Any
+from typing import Annotated, Any, get_args
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 from starlette.types import ASGIApp, Lifespan, Message, Receive, Scope, Send
@@ -55,11 +57,12 @@ from starlette.types import ASGIApp, Lifespan, Message, Receive, Scope, Send
 from llmw2 import __version__
 from llmw2.audit import AUDIT_MIN, HEALTH_MAX_SHARE, HEALTH_MIN_FILED
 from llmw2.bundle.files import READABLE, SUFFIXES
-from llmw2.bundle.origin import Origin
+from llmw2.bundle.origin import Origin, parse_at
 from llmw2.bundle.store import authored
-from llmw2.bundle.tree import graph
+from llmw2.bundle.tree import CHANGED_BY, arc_state, arcs_of, graph
+from llmw2.bundle.txn import RestoreBlocked
 from llmw2.config import _BOOL_ENV, WikiConfig, missing_keys
-from llmw2.errors import ConfigError, InputError, ModelError
+from llmw2.errors import ConfigError, InputError, ModelError, ignored
 from llmw2.models.classifier import probe as probe_classifier
 from llmw2.models.classifier import probe_config
 from llmw2.models.llm import context_warning, live_models, probe
@@ -103,11 +106,14 @@ class IngestRequest(BaseModel):
     title: str | None = None
     resource: str | None = None
     origin: OriginModel | None = None
+    external: bool = False
+    at: str | None = None
 
 
 class AskRequest(BaseModel):
     question: str
     where: dict[str, str] | None = None
+    translation: str | None = None
 
 
 class FolderRequest(BaseModel):
@@ -119,6 +125,13 @@ class FolderRequest(BaseModel):
 class MoveRequest(BaseModel):
     path: str
     folder: str
+
+
+class ArcRequest(BaseModel):
+    path: str
+    later: str
+    value: bool
+    of: str = ""
 
 
 class DescribeRequest(BaseModel):
@@ -210,6 +223,28 @@ class MemoryChanges(BaseModel):
 
     mcp: str | None = None
     mcp_models: str | None = None
+
+
+class Route(APIRoute):
+    """A route whose answer, when it is a JSON object, names in `ignored` what it was given and does not take: a parameter of the address
+    (with its "?") or a field of the body."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        serve = super().get_route_handler()
+        bodies = [t for p in self.dependant.body_params for t in get_args(p.field_info.annotation) or [p.field_info.annotation]]
+        known = {f"?{p.alias}" for p in self.dependant.query_params} | {name for t in bodies for name in getattr(t, "model_fields", ())}
+
+        async def said(request: Request) -> Response:
+            response = await serve(request)
+            given = [f"?{name}" for name in request.query_params]
+            if bodies and await request.body():
+                given += await request.json() or []
+            line = ignored(given, known, f"{request.method} {self.path}")
+            if line and response.media_type == "application/json" and isinstance(out := json.loads(bytes(response.body)), dict):
+                return JSONResponse({**out, "ignored": line}, response.status_code)
+            return response
+
+        return said
 
 
 def hostname(request: Request) -> str:
@@ -323,13 +358,13 @@ def mcp_installed() -> bool:
     return importlib.util.find_spec("mcp") is not None
 
 
-def memory_endpoint(wiki: Callable[[], Wiki]) -> tuple[ASGIApp, Lifespan[Any] | None]:
+def memory_endpoint(wiki: Callable[[], Wiki], tools: str = "") -> tuple[ASGIApp, Lifespan[Any] | None]:
     """/mcp and the lifespan it runs with. Without the mcp extra, an endpoint that says what to install."""
     if not mcp_installed():
         return JSONResponse({"detail": NO_MCP}, status_code=501), None  # a response is an ASGI app too, for any method
     from llmw2.memory import Memory  # mcp comes with the extra only, so the memory is imported only with it
 
-    memory = Memory(wiki)
+    memory = Memory(wiki, tools=tools)
     return memory, memory.lifespan
 
 
@@ -355,9 +390,10 @@ def create_app(
         wiki: Wiki = app.state.wiki
         return wiki
 
-    memory, lifespan = memory_endpoint(current)  # /mcp: its sessions run with the app, its tools on the wiki of the moment
+    memory, lifespan = memory_endpoint(current, wiki.cfg.mcp_tools)  # /mcp: its sessions run with the app, on the wiki of the moment
     # No /docs, /redoc or /openapi.json: a local service, and the schema would map it for any page that can reach it.
     app = FastAPI(title="llmwiki2", version=__version__, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.router.route_class = Route
 
     def refusal(request: Request) -> JSONResponse | None:
         """The answer to a request that may not be served at all, or None."""
@@ -400,6 +436,11 @@ def create_app(
     async def config_error(request: Request, e: ConfigError) -> JSONResponse:
         return JSONResponse({"detail": str(e)}, status_code=503)
 
+    # A file held open by another program while an interrupted move is undone: it passes, and the message says what to close.
+    @app.exception_handler(RestoreBlocked)
+    async def restore_blocked(request: Request, e: RestoreBlocked) -> JSONResponse:
+        return JSONResponse({"detail": str(e)}, status_code=503)
+
     # FastAPI's own 422 lists pydantic errors; the page shows `detail` as text, so say it in one line.
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, e: RequestValidationError) -> JSONResponse:
@@ -431,26 +472,44 @@ def create_app(
     def ingest(req: IngestRequest) -> dict[str, Any]:
         # No write lock: the wiki bounds reading and summarizing by its concurrency, and files under the bundle's lock.
         origin = Origin(**req.origin.model_dump()) if req.origin else None
-        return current().ingest(req.text, title=req.title, resource=req.resource, origin=origin).to_dict()
+        at = parse_at(req.at)
+        return current().ingest(req.text, title=req.title, resource=req.resource, origin=origin, external=req.external, at=at).to_dict()
 
     @app.post("/upload")
-    async def upload(request: Request, filename: str) -> dict[str, Any]:
-        """Catalogue one file sent as the raw request body (?filename=notes.pdf)."""
+    async def upload(request: Request, filename: str, at: str | None = None, external: bool = False) -> dict[str, Any]:
+        """Catalogue one file sent as the raw request body (?filename=notes.pdf&at=...)."""
         if PurePath(filename).suffix.lower() not in SUFFIXES:
             raise HTTPException(415, f"{filename}: not a file the wiki reads ({READABLE})")
+        when = parse_at(at)
         data = await request.body()  # BodyLimit caps it while it arrives
-        return await run_in_threadpool(lambda: current().ingest_file(data, filename).to_dict())
+        return await run_in_threadpool(lambda: current().ingest_file(data, filename, external=external, at=when).to_dict())
 
     @app.post("/ask")
     def ask(req: AskRequest) -> dict[str, Any]:
-        return current().ask(req.question, req.where).to_dict()
+        return current().ask(req.question, req.where, translation=req.translation or "").to_dict()
 
     @app.get("/search")
-    def search(q: str, k: int = 8) -> dict[str, Any]:
+    def search(
+        q: str,
+        k: int = 8,
+        in_force: bool = False,
+        external: bool = True,
+        translation: str = "",
+        where: Annotated[list[str] | None, Query()] = None,
+    ) -> dict[str, Any]:
         """The best notes for `q` with no model call (`Wiki.search`): what a search box shows as one types; with `partial` (the notes
-        indexed so far, of those listed) while the index is being built, when the hits may be partial."""
-        hits = current().search(q, k=max(1, min(k, 50)))
-        out: dict[str, Any] = {"hits": [h.to_dict() for h in hits]}
+        indexed so far, of those listed) while the index is being built, when the hits may be partial. `where=KEY=VALUE` (repeatable):
+        only the notes whose `fields` have these values, as `llmwiki2 search --where`."""
+        wanted: dict[str, Any] = {}
+        for pair in where or []:
+            key, sep, value = pair.partition("=")
+            if not sep or not key:
+                raise InputError(f"where wants KEY=VALUE, not {pair!r}")
+            wanted[key] = value
+        hits = current().search(
+            q, k=max(1, min(k, 50)), where=wanted or None, in_force=in_force, external=external, translation=translation
+        )
+        out: dict[str, Any] = {"hits": [h.to_dict() for h in hits], **({"message": hits.message} if hits.message else {})}
         return {**out, "partial": hits.partial.to_dict()} if hits.partial is not None else out
 
     @app.get("/tree")
@@ -470,7 +529,10 @@ def create_app(
             raise HTTPException(400, str(e)) from e
         except FileNotFoundError as e:
             raise HTTPException(404, f"no note at {path}") from e
-        return {"path": n.rel, "title": n.title, "summary": n.summary, "tags": n.tags, "frontmatter": n.frontmatter, "body": n.body}
+        out = {"path": n.rel, "title": n.title, "summary": n.summary, "tags": n.tags, "frontmatter": n.frontmatter, "body": n.body}
+        if state := arc_state(arcs_of(n.frontmatter, CHANGED_BY)):  # as in `GET /tree`
+            out["state"] = state
+        return {**out, "status": n.status.strip()} if n.status else out  # a memory set aside says so
 
     @app.delete("/note")
     def delete_note(path: str) -> dict[str, Any]:
@@ -497,6 +559,15 @@ def create_app(
             except InputError as e:
                 raise HTTPException(400, str(e)) from e
         return note(moved.rel)
+
+    @app.post("/note/arc")
+    def set_arc(req: ArcRequest) -> dict[str, Any]:
+        with write_lock:
+            try:
+                updated = current().set_arc(req.path, req.later, req.value, of=req.of)
+            except InputError as e:
+                raise HTTPException(400, str(e)) from e
+        return note(updated.rel)
 
     @app.post("/audit")
     def audit(req: AuditRequest | None = None) -> list[dict[str, Any]]:

@@ -66,6 +66,22 @@ def test_malformed_frontmatter_raises(text: str, message: str) -> None:
         OKFDocument.parse(text)
 
 
+@pytest.mark.parametrize("as_written", [False, True])
+@pytest.mark.parametrize("value", [
+    "[" * 30_000, "{a: " * 30_000, "\n  " + "- " * 30_000 + "x", "\n" + "\n".join(" " * n + "a:" for n in range(1, 1_500)),
+], ids=["lists", "mappings", "lists on one line", "lines"])
+def test_values_one_in_another_by_the_thousand_raise_and_do_not_end_the_process(value: str, as_written: bool) -> None:
+    with pytest.raises(OKFDocumentError, match="Invalid YAML in frontmatter"):
+        OKFDocument.parse(f"---\na: {value}\n---\nBody", as_written=as_written)
+
+
+def test_many_values_side_by_side_are_read() -> None:
+    text = "---\ntype: Note\nrows: [" + ", ".join(["[1, yes, 12:30]"] * 1_100) + "]\n---\nBody"
+
+    assert OKFDocument.parse(text).frontmatter["rows"][-1] == [1, True, 750]
+    assert OKFDocument.parse(text, as_written=True).frontmatter["rows"][-1] == ["1", "yes", "12:30"]
+
+
 def test_empty_frontmatter_block_is_an_empty_mapping() -> None:
     assert OKFDocument.parse("---\n---\nBody\n") == OKFDocument({}, "Body")
 

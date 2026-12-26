@@ -361,6 +361,46 @@ def test_ingest_many_prepares_the_next_documents_while_one_is_being_filed(bundle
     assert overlapped
 
 
+def test_ingest_many_prepares_a_document_read_while_another_holds_the_lock(bundle: Path) -> None:
+    filing = threading.Event()  # document 0 is inside a serial step, the wiki's lock held
+    prepared = threading.Event()  # document 1 is summarized
+
+    def hold_filing(name: str, args: tuple[Any, ...]) -> None:
+        if name == "route" and args[1].title == "About red-0":
+            filing.set()
+            assert prepared.wait(TIMEOUT), "no document was prepared while the first was filed"
+
+    def prepare(source: Source) -> None:
+        if source.text.startswith("topic: red-1\n"):
+            prepared.set()
+
+    def late() -> bytes:  # read once the lock is taken: "unchanged" is looked for without it
+        assert filing.wait(TIMEOUT)
+        return b"topic: red-1\nline of document 1."
+
+    second = Item("doc-01.md", fetch=late, origin=Origin("test", "acct", "doc-01"))
+    wiki = make_wiki(bundle, concurrency=2, steps=Probe(pause=0.01, hook=prepare, serial_hook=hold_filing).steps)
+
+    report = wiki.ingest_many([item(0), second])
+
+    assert len(filed(report)) == 2
+
+
+def test_a_text_filed_without_an_origin_while_it_was_prepared_is_not_filed_again(bundle: Path) -> None:
+    other = make_wiki(bundle)
+
+    def prepare(source: Source) -> None:
+        other.ingest(source.text)  # the same text, by a caller that has no origin for it
+
+    wiki = make_wiki(bundle, steps=Probe(hook=prepare).steps)
+
+    report = wiki.ingest_many([item(0)])
+
+    assert [r.action for _, r in report.results if isinstance(r, IngestResult)] == ["unchanged"]
+    assert len(list((bundle / "raw").glob("*.md"))) == 1
+    assert wiki.origin(item(0).origin.key) is not None  # the next sync knows it
+
+
 # -- nothing lost ---------------------------------------------------------------------
 
 
@@ -723,3 +763,19 @@ def test_the_steps_of_filing_run_on_the_calling_thread(bundle: Path) -> None:
     wiki.ingest_many([item(n) for n in range(5)])
 
     assert seen == {caller}
+
+
+@pytest.mark.parametrize("concurrency", [1, 4])
+def test_the_same_origin_twice_in_a_batch_leaves_the_later_one(bundle: Path, concurrency: int) -> None:
+    """A wiki holds A; a batch gives B then A: A was "unchanged" when read, and is looked at again after B is filed."""
+    wiki = make_wiki(bundle, concurrency=concurrency)
+    origin = Origin("test", "", "k")
+    a, b = "topic: anchor-1\nThe budget is code-1.", "topic: anchor-1\nThe budget is code-2."
+    wiki.ingest(a, origin=origin)
+
+    report = wiki.ingest_many([Item("1.md", text=b, origin=origin), Item("2.md", text=a, origin=origin)])
+
+    assert [r.action for _, r in report.results] == ["merged", "merged"]
+    record = wiki.origin(origin.key)
+    assert record is not None and wiki.store.read(record.raw.lstrip("/")).body.strip() == a
+    wiki.close()

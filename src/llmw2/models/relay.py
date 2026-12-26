@@ -32,7 +32,7 @@ from typing import Any, Literal
 import httpx
 
 from llmw2.config import ClassifierConfig, LLMConfig, WikiConfig
-from llmw2.errors import ModelError
+from llmw2.errors import ModelError, SecretFound, StepError
 from llmw2.models.classifier import Classifier
 from llmw2.models.llm import LLM
 from llmw2.models.typed import TYPED_DECISIONS, answers, decision_prompt
@@ -41,6 +41,7 @@ from llmw2.models.usage import UsageTracker
 # Seconds a call waits for the client's reply before it fails, as a model that does not answer. While a remember files,
 # it holds the wiki for writing: a client that went away keeps it this long at most (see `Relay.call`).
 PATIENCE = 300.0
+TAKEN = 90.0  # seconds a request handed out stays with the session that took it before another can take it
 GATHER = 0.1  # seconds with no new call before the calls made together (the parts of a long document) go out together
 GATHER_MAX = 1.0  # seconds a gathering lasts at most
 CLIENT = "your MCP client"  # who answers, in the errors
@@ -49,6 +50,15 @@ CLIENT = "your MCP client"  # who answers, in the errors
 # as the SDK sends it (text and structured content; Claude Code takes 25k tokens from a tool by default).
 LLM_CONFIG = LLMConfig(provider="custom", base_url="mcp://client", model="mcp-client", read_chars=40_000)
 CLASSIFIER_CONFIG = ClassifierConfig(provider="custom", base_url="mcp://client", model="mcp-client", request_chars=40_000)
+
+# Asked in the same request as the folder of a memory (`RelayClassifier.looks`). Measured with chat models in these words and at this
+# threshold, not with Jev or Laya: change either and it is to be measured again.
+SECRET = {
+    "type": "noul",
+    "instructions": "The text states the actual value of a password, PIN, access code, key or recovery code, not just where it is kept "
+    "or who has it.",
+}
+SECRET_AT = 0.5
 
 Kind = Literal["decide", "write"]
 
@@ -82,10 +92,11 @@ class Relay:
         self.error: BaseException | None = None
         self._changed = threading.Condition()
         self._asked: dict[str, Request] = {}  # calls waiting for a reply
-        self._handed: set[str] = set()  # those given to the client
+        self._handed: dict[str, float] = {}  # request id -> time.monotonic() when last handed out
         self._replies: dict[str, str] = {}
         self._ids = itertools.count(1)
         self._gone = False  # a call went without a reply
+        self._taking = False  # one next() is gathering and handing out requests
 
     @property
     def done(self) -> bool:
@@ -116,6 +127,7 @@ class Relay:
             self._changed.notify_all()
             self._changed.wait_for(lambda: request.id in self._replies or self._gone, timeout=self.patience)
             del self._asked[request.id]
+            self._handed.pop(request.id, None)
             if request.id in self._replies:
                 return self._replies.pop(request.id)
             if self._gone:  # another call went without a reply meanwhile
@@ -135,22 +147,41 @@ class Relay:
         with self._changed:
             return self._changed.wait_for(lambda: self.done, timeout=timeout)
 
-    def next(self, timeout: float) -> list[Request]:
-        """From the tool: the calls not handed out yet, as soon as there are some.
+    def next(self, timeout: float, *, wait: bool = False) -> list[Request]:
+        """From the tool: the calls not handed out yet (or handed out over `TAKEN` seconds ago), as soon as there are some.
 
-        It returns at once, with nothing, when the work is done or a request already handed out waits for its reply.
+        Unless `wait`, returns at once with nothing when a request taken less than `TAKEN` seconds ago still waits for its reply.
+        Only one caller gathers and takes requests at a time.
         """
         with self._changed:
-            self._changed.wait_for(lambda: self.done or bool(self._fresh() or self._awaited()), timeout=timeout)
-            deadline = time.monotonic() + GATHER_MAX
-            while self._fresh() and not self.done and time.monotonic() < deadline:  # the calls made together go out together
-                asked = len(self._asked)
-                self._changed.wait(GATHER)
-                if len(self._asked) == asked:
+            end = time.monotonic() + timeout
+            while True:
+                now = time.monotonic()
+                if self.done or (not self._taking and not wait and not self._fresh(now) and self._awaited(now)):
+                    return []
+                if not self._taking and self._fresh(now):
                     break
-            fresh = self._fresh()
-            self._handed.update(r.id for r in fresh)
-            return fresh
+                if (left := end - now) <= 0:
+                    return []
+                if not self._taking and (until := self._expires(now)) is not None:
+                    left = min(left, until)
+                self._changed.wait(left)
+            self._taking = True
+            try:
+                deadline = time.monotonic() + GATHER_MAX
+                while self._fresh() and not self.done and time.monotonic() < deadline:  # the calls made together go out together
+                    asked = len(self._asked)
+                    self._changed.wait(GATHER)
+                    if len(self._asked) == asked:
+                        break
+                now = time.monotonic()
+                fresh = [] if self.done else self._fresh(now)
+                for r in fresh:
+                    self._handed[r.id] = now
+                return fresh
+            finally:
+                self._taking = False
+                self._changed.notify_all()
 
     def awaited(self) -> list[Request]:
         """The requests handed out that still wait for their reply."""
@@ -165,11 +196,20 @@ class Relay:
             self._changed.notify_all()
             return unknown
 
-    def _fresh(self) -> list[Request]:
-        return [r for rid, r in self._asked.items() if rid not in self._handed]
+    def _fresh(self, now: float | None = None) -> list[Request]:
+        t = time.monotonic() if now is None else now
+        return [
+            r for rid, r in self._asked.items()
+            if rid not in self._replies and (rid not in self._handed or t - self._handed[rid] >= TAKEN)
+        ]
 
-    def _awaited(self) -> list[Request]:
-        return [r for rid, r in self._asked.items() if rid in self._handed and rid not in self._replies]
+    def _awaited(self, now: float | None = None) -> list[Request]:
+        t = time.monotonic() if now is None else now
+        return [r for rid, r in self._asked.items() if rid not in self._replies and rid in self._handed and t - self._handed[rid] < TAKEN]
+
+    def _expires(self, now: float) -> float | None:
+        times = [self._handed[rid] for rid in self._asked if rid in self._handed and rid not in self._replies]
+        return max(0.0, min(times) + TAKEN - now) if times else None
 
 
 def relayed(cfg: WikiConfig) -> WikiConfig:
@@ -213,15 +253,26 @@ class RelayClassifier(Classifier):
     """The typed classifier whose decisions the client answers, with a light model of its own."""
 
     ahead = False  # a request the client got stays its to answer: none goes out that may not be needed
+    looks = False  # the next folder asked for goes with `SECRET`, once: a yes is `SecretFound` (`memory.ClientFiling` sets it)
 
     def __init__(self, relay: Relay, usage: UsageTracker) -> None:
         super().__init__(CLASSIFIER_CONFIG, usage, client=idle_http())
         self.relay = relay
 
     def ask(self, state: str, questions: dict[str, dict[str, Any]], *, op: str = "") -> dict[str, dict[str, Any]]:
-        """The client's answers to the questions, read as System One's; an unusable reply falls to the LLM (ModelError)."""
-        reply = self.relay.call("decide", op or "decide", TYPED_DECISIONS, decision_prompt(state, questions))
+        """The client's answers to the questions, read as System One's; an unusable reply falls to the LLM (ModelError), or with
+        `SECRET` is asked again (StepError)."""
+        looks = self.looks and op == "route"
+        asked = {**questions, "s": SECRET} if looks else questions
+        reply = self.relay.call("decide", op or "decide", TYPED_DECISIONS, decision_prompt(state, asked))
         try:
-            return answers(reply, questions)
+            if looks and answers(reply, asked)["s"]["noul"] >= SECRET_AT:
+                raise SecretFound("the memory seems to hold a secret")
+            got = answers(reply, questions)  # read as without `SECRET`: a folder is not chosen with every one at 0
         except ValueError as e:
+            if looks:  # with a `ModelError` the LLM would choose the folder, and the text be filed with the question unanswered
+                raise StepError("secret", "the reply does not say both the folder and whether the text holds a secret") from e
             raise ModelError(f"{CLIENT} replied to a decision without the expected answers: {e}") from e
+        if looks:
+            self.looks = False
+        return got

@@ -339,7 +339,7 @@ function unfold(b) {
   b.dx = (b.side === "left" ? 30 : box.x + box.w + 40) - (V.x + V.k * b.p[0]); // in the room its view leaves beside the documents
   stage.ui.classList.add("has-panel");
   requestAnimationFrame(() => panel.classList.add("in"));
-  f.set({ ...stage.base, highlight: b.lit, arcFocus: b.arcs === false ? null : b.lit, arcLabels: true, lens: b.lens === "changes", tile: b.lens === "formats" ? 1.3 : 1 });
+  f.set({ ...stage.base, highlight: b.lit, arcFocus: b.arcs === false ? null : b.lit, arcLabels: true, lens: b.lens === "changes", formats: b.lens === "formats", tile: b.lens === "formats" ? 1.3 : 1 });
   placeCards(b);
   stage.ui.querySelector(".vy-tether").classList.add("in");
 }

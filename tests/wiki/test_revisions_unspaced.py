@@ -13,6 +13,7 @@ __copyright__ = (
 import sys
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -118,6 +119,7 @@ def twice(
     classifier: FakeClassifier | None = None,
     revisions: str = "replace",
     merge: Callable[..., NoteDraft] = unusable,
+    months: tuple[int, int] | None = None,
 ) -> IngestResult:
     """A file ingested, then another (or its new version) that matches the note, with a local writer whose `merge` fails."""
     steps = replace(OFFLINE, route=in_root, match=same_note, consolidate=lambda *a: True, merge=merge)
@@ -130,8 +132,9 @@ def twice(
     )
     wiki.init()
     first, second = (Origin("local", "", i) for i in ids) if ids else (None, None)
-    wiki.ingest_file(old.encode(), "note.md", origin=first)
-    return wiki.ingest_file(new.encode(), "note.md", origin=second)
+    earlier, later = ({"at": datetime(2026, m, 2, tzinfo=UTC), "fields": {f"month-{m}": "yes"}} for m in months) if months else ({}, {})
+    wiki.ingest_file(old.encode(), "note.md", origin=first, **earlier)  # type: ignore[arg-type]
+    return wiki.ingest_file(new.encode(), "note.md", origin=second, **later)  # type: ignore[arg-type]
 
 
 ENGLISH = (
@@ -153,6 +156,33 @@ def test_a_new_version_replaces_the_note_when_the_merge_is_rejected(
     [archived] = archive_files(bundle)
     assert note.frontmatter["previous_version"] == f"/{archived.relative_to(bundle).as_posix()}"
     assert "12" in read(archived).body
+
+
+def test_an_earlier_version_that_arrives_after_leaves_that_note_as_it_was(bundle: Path, llm: FakeLLM) -> None:
+    result = twice(bundle, llm, ENGLISH.replace("12", "24"), ENGLISH, months=(5, 3))
+
+    note = read(bundle / result.note)
+    assert result.action == "merged" and "24" in note.body and "12 months" not in note.body and archive_files(bundle) == []
+    assert note.frontmatter["fields"] == {"month-5": "yes"} and len(note.frontmatter["sources"]) == 2
+
+
+def test_a_return_to_a_text_that_had_arrived_late_is_no_retry(bundle: Path, llm: FakeLLM) -> None:
+    steps = replace(OFFLINE, route=in_root, match=same_note, consolidate=lambda *a: True, merge=unusable)
+    writer = {"provider": "ollama", "model": "small", "base_url": "http://localhost:1234/v1"}
+    wiki = Wiki(WikiConfig(bundle=bundle, mode="classic", llm=writer), llm=llm, steps=steps)
+    wiki.init()
+    new = ENGLISH.replace("12", "24")
+
+    def given(text: str, month: int | None, version: str | None = None) -> tuple[str, bool]:
+        origin = Origin("local", "", "note.md", version=version)
+        done = wiki.ingest(text, title="note.md", origin=origin, at=datetime(2026, month, 2, tzinfo=UTC) if month else None)
+        return done.action, "of 12 months" in read(bundle / done.note).body.split("## Changes")[0]
+
+    assert [given(new, 5), given(ENGLISH, 3), given(ENGLISH, 3)] == [("created", False), ("merged", False), ("unchanged", False)]
+    assert [given(ENGLISH, 6), given(ENGLISH, 6), given(ENGLISH, 3)] == [("merged", True), ("unchanged", True), ("unchanged", True)]
+    assert [given(new, 7), given(ENGLISH, 3, "v1"), given(ENGLISH, 8, "v1")] == [("merged", False), ("merged", False), ("unchanged", False)]
+    assert [given(ENGLISH, None), given(ENGLISH, None)] == [("merged", True), ("unchanged", True)]
+    wiki.close()
 
 
 def test_a_text_that_does_not_fit_the_merge_is_such_a_merge(bundle: Path, llm: FakeLLM) -> None:

@@ -16,13 +16,14 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import contextlib
 import logging
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property, partial
 from typing import Any, Literal
 
-from llmw2.agents import arcs, echo, linking, note_checks, revisions, steps_classic, steps_crow
+from llmw2.agents import arcs, echo, lexical, linking, note_checks, revisions, steps_classic, steps_crow
 from llmw2.agents.ahead import AheadClassifier, AheadLLM, Answers
 from llmw2.agents.base import Decision, clean_tags, fields_conflict, omitted_headings, unique_objects
 from llmw2.agents.data import Candidate, NoteDraft, Route, Source
@@ -39,12 +40,13 @@ from llmw2.agents.steps import (
     check_summarize,
     decision_hash,
 )
+from llmw2.bundle.document import OKFDocumentError
 from llmw2.bundle.origin import content_hash
 from llmw2.bundle.sheets import brief
-from llmw2.bundle.store import WikiStore, utc_now
-from llmw2.bundle.tree import Folder, Note, slugify, within_area, within_folder
+from llmw2.bundle.store import WikiStore, current_author, raw_sources, utc_now
+from llmw2.bundle.tree import Folder, Note, is_imported, is_raw, note_sources, slugify, within_area, within_folder
 from llmw2.config import WikiConfig
-from llmw2.errors import ModelError, ReplyInvalid, StepError
+from llmw2.errors import InputError, ModelError, ReplyInvalid, StepError
 from llmw2.models.classifier import Classifier
 from llmw2.models.llm import LLM
 from llmw2.models.usage import UsageReport
@@ -139,12 +141,15 @@ class Librarian:
         *,
         fixed: bool = False,
         redact: Callable[[str], str] | None = None,
+        lexical_index: lexical.Bm25Cache | None = None,
     ) -> None:
         self.store = store
         self.redact = redact
         self.cfg = cfg
         self.steps = steps
-        self.ctx = StepContext(llm, classifier, prompts, cfg, system_prompt="librarian/system", fixed=fixed)
+        self.ctx = StepContext(
+            llm, classifier, prompts, cfg, system_prompt="librarian/system", fixed=fixed, lexical_index=lexical_index
+        )
         # told the tree a section reads, once it has loaded it (the filer: `Filer.rehearse_next`); None: nobody
         self.on_tree: Callable[[Folder], None] | None = None
 
@@ -235,13 +240,18 @@ class Librarian:
         `planned`, a folder label, is where the batch plan put the document's group: it is filed there and not routed."""
         steps, ctx = self.steps, self.ctx
         source, cand = prepared.source, prepared.candidate
+        if source.copy and not (self.store.root / source.copy.lstrip("/")).is_file():
+            raise InputError(f"forgotten while the wiki was being filed again: {source.copy} is gone")
         read = _read(source)  # what the steps read; the raw copy keeps `source` whole
         ctx.source = read
         ctx.candidate = cand
         ctx.decisions = list(prepared.decisions)
         ctx.flat_answers = {}  # the flat Choice is asked once per document
+        ctx.relate_ahead = None  # this librarian may have run part of a section before (`Wiki._file`)
         with ctx.llm.usage.span() as used:
             root = self.store.load()
+            if ctx.lexical_index is not None and len(ctx.lexical_index):
+                ctx.lexical_index.prune({n.rel for n in root.all_notes()})
             if self.on_tree is not None:
                 self.on_tree(root)
             route, pool, theirs, match, same = self._route_and_match(root, cand, read, planned)
@@ -265,10 +275,12 @@ class Librarian:
             if match is not None and merging:
                 if not same:
                     draft = revisions.revise(ctx, match, read) if self.cfg.revisions == "replace" else None
+                # an earlier version of the document, which changes nothing in the note: neither its labels nor what it left out
+                old = draft is not None and revisions.late(match, read)
                 if draft is not None:
                     self.store.check_unchanged(match)  # the revision was made from the note as read: not over a hand edit
-                    archived = self.store.archive_note(match)
-                    revised = True
+                    if draft.body != match.main_body():  # an earlier version of the document changes nothing in the note
+                        archived, revised = self.store.archive_note(match), True
                 else:
                     try:
                         draft = check_merge(steps.merge(ctx, match, read))
@@ -281,9 +293,13 @@ class Librarian:
                     newer = revisions.revise(ctx, match, read, section=True) if self._in_a_section(draft, match, cand, read) else None
                     if newer is not None:
                         self.store.check_unchanged(match)
-                        draft, archived, revised = newer, self.store.archive_note(match), True
+                        draft, old = newer, revisions.late(match, read)
+                        if draft.body != match.main_body():
+                            archived, revised = self.store.archive_note(match), True
                 self.store.check_unchanged(match)  # the draft merges what was read: a note edited since is left as it is
-                raw_slug, _ = self.store.declare_filing(None, raw_title=self.raw_title(source, cand), note_title=None)
+                raw_slug, _ = self.store.declare_filing(
+                    None, raw_title=self.raw_title(source, cand), note_title=None, arrived=source.arrived
+                )
                 raw, ref = self.save_source(source, cand, slug=raw_slug)
                 note = self.store.update_note(
                     match,
@@ -292,9 +308,9 @@ class Librarian:
                     body=draft.body,
                     tags=clean_tags(draft.tags),
                     source=ref,
-                    fields={**read.fields, **draft.fields},
+                    fields=None if old else {**read.fields, **draft.fields},
                     previous_version=archived or None,
-                    omitted=omitted_headings(read.text, draft.body, [] if revised else _earlier(match)),
+                    omitted=None if old else omitted_headings(read.text, draft.body, [] if revised else _earlier(match)),
                 )
                 action: Literal["created", "merged"] = "merged"
             else:
@@ -331,7 +347,9 @@ class Librarian:
                     )
                     created += [folder.label] if is_new else []
                 note_title = self.shown(cand.title).strip() or "Untitled"
-                raw_slug, note_slug = self.store.declare_filing(folder, raw_title=self.raw_title(source, cand), note_title=note_title)
+                raw_slug, note_slug = self.store.declare_filing(
+                    folder, raw_title=self.raw_title(source, cand), note_title=note_title, arrived=source.arrived
+                )
                 raw, ref = self.save_source(source, cand, slug=raw_slug)
                 note = self.store.write_note(
                     folder,
@@ -376,6 +394,10 @@ class Librarian:
             # the arcs of the notes the document changes (`agents.arcs`)
             if updates is not None and updates.answers and (written := arcs.write(self.store, root, updates, note, ref["title"])):
                 ctx.decide("arcs", "code", f"{written} update arcs written")
+            # and those of the notes with a later document, filed before it; an external document changes external notes only
+            asked = [n for n in ctx.newer if n.rel != note.rel and (note.external or not n.external)]
+            if late := sum(self._changed_since(root, note, n, _arrived(read)) for n in asked):
+                ctx.decide("arcs", "code", f"{late} update arcs written from later documents")
             verb = ("Revised" if revised else "Merged") if action == "merged" else "Created"
             via = f", via {','.join(self.cfg.llm.pin_provider)}" if self.cfg.llm.pin_provider else ""
             kept = f", previous version archived at {archived}" if revised else ""
@@ -386,7 +408,8 @@ class Librarian:
             text = f"from {raw} ({steps.name} {self.hash}, {self.cfg.llm.model}{via}){kept}{routed}"
             self.store.append_log(verb, text, note.rel, note.title)
             if deviated is not None:
-                self.store.append_log("Deviated note", _overflow_text(note.rel, deviated, self.cfg.max_top_folders), note.rel, note.title)
+                why = "a text filed again opens none" if ctx.fixed else f"limit of {self.cfg.max_top_folders}"
+                self.store.append_log("Deviated note", _overflow_text(note.rel, deviated, why), note.rel, note.title)
         total = prepared.usage.copy()
         total.merge(used)
         return IngestResult(
@@ -412,9 +435,13 @@ class Librarian:
         does not see it."""
         steps, ctx = self.steps, self.ctx
         ctx.update_ahead = None  # a new version of a document the wiki holds is no other document: no question about what it changes
-        if refused is None and (known := self._of_origin(root, read)) is not None:  # `file` records the decisions, once it is taken
+        ctx.newer = []
+        known = self._of_origin(root, read) if refused is None else None
+        if known is not None and not _later(known, read):  # `file` records the decisions, once it is taken
             ctx.home = known.folder.rel if known.folder else ""
             route = Route(known.folder or root, False, [known.folder or root])
+            if _arrived(read):
+                self._update_ahead(root, route, read, cand)  # for `ctx.newer`
             return route, [known], {**read.fields, **cand.fields}, known, True
         placed = root.find(planned.strip("/")) if planned else None
         if placed is not None:
@@ -429,11 +456,24 @@ class Librarian:
         pool = unique_objects(n for f in [*route.candidates, route.folder] for n in f.notes)
         pool = [n for n in pool if n is not refused and (n.folder is None or n.folder.is_routable)]  # nor into a closed folder
         theirs = {**read.fields, **cand.fields}  # the document's fields: its own, and what the summary made of them
-        mergeable = [n for n in pool if not fields_conflict(n.frontmatter.get("fields"), theirs)]
-        if len(mergeable) < len(pool):  # a note whose fields differ from the document's on a shared key is not merged into
-            ctx.decide("match", "code", f"{len(pool) - len(mergeable)} excluded by fields")
+        # an external text never changes a note that is not external, nor is one that is taken for the user's by a text of theirs in it;
+        # and an imported note stays as somebody wrote it: a document gets a note of its own beside it
+        alike = [n for n in pool if n.external == read.external and not is_imported(n.frontmatter)]
+        if len(alike) < len(pool):
+            ctx.decide("match", "code", f"{len(pool) - len(alike)} excluded by origin")
+        agree = [n for n in alike if not fields_conflict(n.frontmatter.get("fields"), theirs)]
+        if len(agree) < len(alike):  # a note whose fields differ from the document's on a shared key is not merged into
+            ctx.decide("match", "code", f"{len(alike) - len(agree)} excluded by fields")
+        mergeable = [n for n in agree if not _later(n, read)]
+        ctx.relate_ahead = same = None
+        if len(mergeable) < len(agree):
+            ctx.decide("match", "code", f"{len(agree) - len(mergeable)} excluded by order of arrival")
+            if steps.match is steps_crow.match and ctx.classifier is not None:  # one of them on its subject may change it
+                same = steps.match(ctx, [n for n in agree if _later(n, read)], cand)
         ctx.relate_ahead = self._relate_ahead(root, route, pool, cand)
         ctx.update_ahead = self._update_ahead(root, route, read, cand)
+        if same is not None and same not in ctx.newer:
+            ctx.newer.append(same)
         return route, pool, theirs, check_match(steps.match(ctx, mergeable, cand), mergeable), False
 
     def _in_a_section(self, draft: NoteDraft, match: Note, cand: Candidate, read: Source) -> bool:
@@ -446,15 +486,21 @@ class Librarian:
     def _of_origin(self, root: Folder, read: Source) -> Note | None:
         """The note that already cites the document's origin key, in whatever folder it is: a new version of a document belongs to the
         note the earlier one made, and the route, which reads only the new text, may well choose another folder. The note that cites
-        the latest copy; None for a document with no origin, one no note cites, a note that is not in the tree or is in a closed folder,
-        or one whose `fields` conflict with the document's own (`Source.fields`, not what the summary made of them)."""
+        the latest copy, the imported ones left out; None for a document with no origin, one no note cites, a note that is not in the
+        tree or is in a closed folder, one that is external when the document is not (or the reverse), or one whose `fields` conflict
+        with the document's own (`Source.fields`, not what the summary made of them)."""
         record = self.store.find_origin(read.origin.key) if read.origin is not None else None
         if record is None or not record.notes:
             return None
-        folder, _, name = record.notes[-1].lstrip("/").rpartition("/")  # the note that cites the newest copy
-        where = root.find(folder)
-        note = where.note(name.removesuffix(".md")) if where is not None else None
-        if note is None or where is None or not where.is_routable or fields_conflict(note.frontmatter.get("fields"), read.fields):
+        for rel in reversed(record.notes):  # first the note that cites the newest copy
+            folder, _, name = rel.lstrip("/").rpartition("/")
+            where = root.find(folder)
+            note = where.note(name.removesuffix(".md")) if where is not None else None
+            if note is None or not is_imported(note.frontmatter):
+                break
+        if note is None or where is None or not where.is_routable or note.external != read.external or is_imported(note.frontmatter):
+            return None
+        if fields_conflict(note.frontmatter.get("fields"), read.fields):
             return None
         return note
 
@@ -488,7 +534,7 @@ class Librarian:
     def _update_ahead(self, root: Folder, route: Route, read: Source, cand: Candidate) -> arcs.UpdateAhead | None:
         """The notes the document may change (`agents.arcs`), found on the tree as it is before the document is filed, in the reach of
         `link_scope` from the folder it is routed to: CROW's `match` asks about them. None unless the match is CROW's own and there is a
-        classifier, or when no note shares a rare value with the document."""
+        classifier, or when no note shares a rare value with the document. An external document changes external notes only."""
         if self.steps.match is not steps_crow.match or self.ctx.classifier is None:
             return None
         allow: Callable[[Note], bool] | None = None
@@ -496,8 +542,34 @@ class Librarian:
             folder = route.folder
             here = Note(folder.path / ".to-be.md", f"{folder.rel}/.to-be.md".lstrip("/"), {}, "", folder)
             allow = partial(within_area if self.cfg.link_scope == "root" else within_folder, here)
+        if read.external:
+            near = allow
+            allow = lambda n: (n.external or _later(n, read)) and (near is None or near(n))  # noqa: E731
         found, naming = arcs.candidates(root, read.title or cand.title, read.text, allow)
-        return arcs.ahead_of(found, read.event_day or utc_now().date().isoformat(), naming)
+        ctx = self.ctx
+        ctx.newer = [n for n in found if _later(n, read)]
+        found = [n for n in found if not _later(n, read)]
+        return arcs.ahead_of(found, read.event_day or _day(_arrived(read)) or utc_now().date().isoformat(), naming)
+
+    def _changed_since(self, root: Folder, note: Note, newer: Note, arrived: str) -> int:
+        """The arcs from `newer`, a note filed before `note` though it holds documents that came after it (`arrived`): asked as when it is
+        the one being filed, on the texts of those documents alone when it holds earlier ones too."""
+        sources = [s for s in note_sources(newer.frontmatter) if is_raw(s.get("resource"))]
+        late = [s for s in sources if str(s["resource"])[5:20] > arrived]
+        told = Candidate(newer.title, newer.summary, [], newer.main_body())
+        if len(late) < len(sources):
+            texts: list[str] = []
+            for source in reversed(late):  # the state is cut at its end
+                with contextlib.suppress(OSError, InputError, OKFDocumentError):  # a copy that cannot be read
+                    texts.append(self.store.read_raw(str(source["resource"]))[1])
+            told = Candidate(str(late[-1].get("title") or newer.title), "", [], "\n\n".join(texts))
+        if not told.body:
+            return 0
+        ctx = self.ctx
+        ctx.update_ahead = arcs.ahead_of([note], str(late[-1].get("event_day") or _day(str(late[-1]["resource"])[5:20])))
+        self.steps.match(ctx, [], told)
+        updates, ctx.update_ahead = ctx.update_ahead, None
+        return arcs.write(self.store, root, updates, newer, newer.title) if updates is not None and updates.answers else 0
 
     def rehearse(self, prepared: Prepared, root: Folder) -> None:
         """What `file` would ask the models first for `prepared` on `root` (the route, its LLM fallback, the match, the consolidation),
@@ -523,15 +595,44 @@ class Librarian:
         Saved this late so an interrupted ingest leaves no raw copy that no note cites. `slug`: the file name `declare_filing` chose.
         """
         title = self.raw_title(source, cand)
-        raw = self.store.save_raw(
-            source.text, title=title, resource=source.resource, origin=source.origin, slug=slug, event_at=source.event_at,
-            event_day=source.event_day,
-        )
+        author = source.author or current_author()
+        # filed again from its raw copy: that copy stands, with its time of arrival
+        if source.copy and self.store.reuse_raw(source.copy, source.text, source.external):
+            raw, author = source.copy, source.author
+        else:
+            raw = self.store.save_raw(
+                source.text, title=title, resource=source.resource, origin=source.origin, slug=slug, event_at=source.event_at,
+                event_day=source.event_day, external=source.external, author=author,
+            )
         ref: dict[str, Any] = {"resource": raw, "title": title, "hash": content_hash(source.text)}
+        if source.event_at:
+            ref["event_at"] = source.event_at
+        if source.event_day:
+            ref["event_day"] = source.event_day
+        if source.external:
+            ref["external"] = True
+        if author:
+            ref["author"] = author
         if source.origin is not None:
             ref["origin"] = source.origin.to_dict()
         ref["steps"] = {"name": self.steps.name, "hash": self.hash}
         return raw, ref
+
+
+def _later(note: Note, read: Source) -> bool:
+    """Whether `note` holds a text that arrived after `read`, which is filed again or was passed by others: by the second in the names of
+    the copies."""
+    mine = _arrived(read)
+    return bool(mine) and any(r[5:20] > mine for r in raw_sources(note.frontmatter))
+
+
+def _arrived(read: Source) -> str:
+    """When a text filed out of its turn arrived ("YYYYMMDD-HHMMSS"); "" for one filed as it comes."""
+    return read.copy[5:20] if read.copy else read.arrived or ""  # "/raw/YYYYMMDD-HHMMSS-…"
+
+
+def _day(arrived: str) -> str:
+    return f"{arrived[:4]}-{arrived[4:6]}-{arrived[6:8]}" if arrived else ""
 
 
 def _earlier(note: Note) -> list[str]:
@@ -540,13 +641,13 @@ def _earlier(note: Note) -> list[str]:
     return [str(h) for h in held] if isinstance(held, list) else []
 
 
-def _overflow_text(rel: str, overflow: dict[str, float], limit: int) -> str:
-    """The log line of a note the limit on top-level folders deviated: the root it went to and the probabilities that chose it."""
+def _overflow_text(rel: str, overflow: dict[str, float], why: str) -> str:
+    """The log line of a note that no new top-level folder was opened for: the root it went to and the probabilities that chose it."""
     if "declared" in overflow:
         where = rel.rpartition("/")[0]
-        return f"filed in /{where} (the declared overflow folder): no new top-level folder could be opened (limit of {limit})"
+        return f"filed in /{where} (the declared overflow folder): no new top-level folder could be opened ({why})"
     odds = f"p_none {overflow['p_none']}, p_root {overflow['p_root']}" if "p_root" in overflow else "chosen by words, no probabilities"
-    return f"filed in /{rel.split('/', 1)[0]} ({odds}): no new top-level folder could be opened (limit of {limit})"
+    return f"filed in /{rel.split('/', 1)[0]} ({odds}): no new top-level folder could be opened ({why})"
 
 
 def _read(source: Source) -> Source:

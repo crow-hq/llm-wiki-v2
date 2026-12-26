@@ -174,9 +174,10 @@ pip install llmwiki2
 llmwiki2                              # the page opens: pick a provider, paste its key, Save and start
                                       # one OpenRouter or OrcaRouter key covers the writer and the classifier
 llmwiki2 sync ~/Shared/handbook       # or keep a whole folder in step with the wiki
+llmwiki2 sync ~/Vault --as-notes      # or take in an Obsidian vault or another OKF wiki as it is, with no model
 ```
 
-- **Drop anything:** text, Markdown, PDF, Word, PowerPoint, Excel, OpenDocument. Each lands in the right folder, merged with
+- **Drop anything:** text, Markdown, HTML, PDF, Word, PowerPoint, Excel, OpenDocument. Each lands in the right folder, merged with
   what the wiki already knows; a spreadsheet gives a note per sheet.
 - **Ask in plain words:** when the notes it reads disagree, the answer is prompted to give every value.
 - **It stays right as it grows:** on 1,000 Enron mails, the right note was among those CROW read every time, against 76% at the start falling to 60% at the end with the LLM deciding alone ([benchmarks](https://github.com/crow-hq/llm-wiki-v2/blob/main/benchmarks/README.md#crow-as-the-wiki-grows)).

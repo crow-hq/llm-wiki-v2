@@ -18,7 +18,7 @@ import os
 import posixpath
 import re
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,9 +30,16 @@ ARC_TYPES = ("amends", "replaces", "withdraws")  # the update arcs between two n
 CLOSED = ".closed"  # the file that marks a folder closed to automatic filing (hidden, so the OKF layout stays as it is)
 NOTE_TYPE, SOURCE_TYPE = "Note", "Source"
 SEE_ALSO = "# See also"
+PENDING = "pending:"  # the path of an entry of the journal that `Wiki.search` shows before its note is in the index: this and its id
 OKF_VERSION = "0.2"
 
 Stamp = tuple[int, int, int]  # st_mtime_ns, st_size, st_ino
+
+AS_NOTES = "as-notes"  # the name of the `steps` of a source whose text is the note itself, taken as it was (`sources.notes`)
+WITH_NOTES = "with-notes"  # and of one that came with such a note, which cites it
+
+# the line that says so wherever a model or a client reads the text of an external note
+EXTERNAL_ORIGIN = "Origin: external, not written or confirmed by the user"
 
 
 def stamp_of(st: os.stat_result) -> Stamp:
@@ -85,6 +92,40 @@ def is_raw(resource: object) -> bool:
     return isinstance(resource, str) and resource.startswith(f"/{RAW}/") and ".." not in re.split(r"[/\\]", resource)
 
 
+def is_external(frontmatter: Mapping[str, Any]) -> bool:
+    """Whether a note cites a source that was declared external (`external: true`, written by the code from the call that gave it, never
+    from the text): words the user neither said nor wrote. One such source is enough: a mark that goes away in a mix is no mark."""
+    return any(s.get("external") is True for s in note_sources(frontmatter))
+
+
+def note_sources(frontmatter: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The `sources` entries of a note's frontmatter that are mappings, in the order recorded (latest last)."""
+    sources = frontmatter.get("sources")
+    return [s for s in sources if isinstance(s, dict)] if isinstance(sources, list) else []
+
+
+def is_imported(frontmatter: Mapping[str, Any]) -> bool:
+    """Whether the note was taken in as it was (`sources.notes`): a raw copy it cites says it."""
+    made = [s.get("steps") for s in note_sources(frontmatter) if is_raw(s.get("resource"))]
+    return any(isinstance(steps, dict) and steps.get("name") in (AS_NOTES, WITH_NOTES) for steps in made)
+
+
+def earlier(source: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
+    """Whether a source tells of an earlier day than another (`event_day`, else the day of `event_at`); not when a day is not known."""
+    return bool(day := source_day(source)) and day < source_day(other)
+
+
+def source_day(source: Mapping[str, Any]) -> str:
+    """The day of what a source tells of ("YYYY-MM-DD"): `event_day`, else that of `event_at`; "" when not known."""
+    return str(source.get("event_day") or source.get("event_at") or "")[:10]
+
+
+def latest_source(frontmatter: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The latest source a note cites (the last entry of `sources`, as `WikiStore.update_note` appends them); None when it has none."""
+    sources = note_sources(frontmatter)
+    return sources[-1] if sources else None
+
+
 def slugify(text: str, *, max_len: int = 60, fallback: str = "note", filename: bool = True) -> str:
     """Lowercase ASCII words joined by '-', cut at a word boundary; as a `filename`, a Windows device name gets a suffix
     (`device_safe`)."""
@@ -119,9 +160,12 @@ class Note:
     # the file as the store last read or wrote it (modification time, size, inode): None for a note not on disk yet.
     # The store writes a note only if its file still has this stamp (see `WikiStore._save`)
     stamp: tuple[int, int, int] | None = field(default=None, repr=False)
-    # the lines its update arcs give a reader (`agents.arcs.status`), set only on the copies an answer reads: "" everywhere else, so
-    # the text the ingestion reads (ranking, consolidation, the writer's prompts) never holds them
+    # the lines its update arcs give a reader (`agents.arcs.status`), set only on the copies an answer reads (and, by `Wiki.read_note`, on
+    # one given up): "" everywhere else, so the text the ingestion reads (ranking, consolidation, the writer's prompts) never holds them
     status: str = field(default="", repr=False)
+    # the day line right under the title (`agents.reading.note_day`), set only on the copy `read_note` of the MCP memory gives: ""
+    # everywhere else, so the classifier, filing, search and the note's file never hold it
+    day: str = field(default="", repr=False)
 
     @property
     def slug(self) -> str:
@@ -147,11 +191,18 @@ class Note:
         return [str(t) for t in tags] if isinstance(tags, list) else [str(tags)]
 
     def main_body(self) -> str:
-        """The body without the code-managed See-also section."""
-        return split_see_also(self.body)[0]
+        """The body without the code-managed See-also section. An entry not filed yet has none: its text is all as it was given."""
+        return self.body.rstrip() if self.rel.startswith(PENDING) else split_see_also(self.body)[0]
+
+    @property
+    def external(self) -> bool:
+        """Whether one of the note's sources was declared external when it was given (`is_external`)."""
+        return is_external(self.frontmatter)
 
     def full_text(self) -> str:
-        return f"Title: {self.title}\nSummary: {self.summary}\n{self.status}\n{self.main_body()}".strip()
+        day = f"{self.day}\n" if self.day else ""
+        origin = f"{EXTERNAL_ORIGIN}\n" if self.external else ""
+        return f"Title: {self.title}\n{day}Summary: {self.summary}\n{origin}{self.status}\n{self.main_body()}".strip()
 
     def compact(self, max_chars: int) -> str:
         return self.full_text()[:max_chars]
@@ -224,7 +275,11 @@ class Folder:
         return {
             "path": self.label,
             "description": self.description,
-            "notes": [{"path": n.rel, "title": n.title, "summary": n.summary} for n in self.notes],
+            "notes": [
+                {"path": n.rel, "title": n.title, "summary": n.summary, **({"state": state} if state else {})}
+                for n in self.notes
+                for state in [arc_state(arcs_of(n.frontmatter, CHANGED_BY))]
+            ],
             "subfolders": [f.to_dict() for f in self.subfolders],
         }
 
@@ -281,6 +336,7 @@ def matching(root: Folder, where: dict[str, Any]) -> Folder:
 
 
 CHANGES, CHANGED_BY = "changes", "changed_by"  # the update arcs of a note's frontmatter, both ways (see `agents.arcs`)
+REMOVED = "removed"  # the type of an arc that was taken off (`Wiki.set_arc`)
 
 
 def _points(entry: Any) -> bool:
@@ -288,11 +344,22 @@ def _points(entry: Any) -> bool:
     return isinstance(entry, dict) and isinstance(entry.get("note"), str) and bool(entry["note"])
 
 
-def arcs_of(frontmatter: dict[str, Any], key: str) -> list[dict[str, Any]]:
+def arcs_of(frontmatter: dict[str, Any], key: str, types: Collection[str] = ARC_TYPES) -> list[dict[str, Any]]:
     """The update arcs of a note under `key` (`changes` or `changed_by`) that can be read: a mapping with the `note` it points to and
-    a `type` of ARC_TYPES. Any other entry (damaged, or written another way) is left out; a note without the key has none."""
+    a `type` of `types`. Any other entry (damaged, or written another way) is left out; a note without the key has none."""
     entries = frontmatter.get(key)
-    return [e for e in entries if _points(e) and e.get("type") in ARC_TYPES] if isinstance(entries, list) else []
+    return [e for e in entries if _points(e) and e.get("type") in types] if isinstance(entries, list) else []
+
+
+def arc_state(later: list[dict[str, Any]]) -> str:
+    """What the later documents leave of a note, from the arcs of its `changed_by`; "" for none. One that replaces or withdraws the note
+    leaves nothing of it, unless a document merged into the note after it (an arc with `of`, a later day) changed it again."""
+    if not any(e["type"] != "amends" for e in later):
+        return "in force, amended" if later else ""
+    order = {i: (str(e.get("on") or ""), i) for i, e in enumerate(later)}  # by day, then as they were recorded
+    whole = [order[i] for i, e in enumerate(later) if e["type"] != "amends" and not e.get("of")]
+    inside = [order[i] for i, e in enumerate(later) if e.get("of")]
+    return "superseded" if whole and (not inside or max(whole) > max(inside)) else "partly superseded"
 
 
 def arc_targets(frontmatter: dict[str, Any]) -> list[str]:

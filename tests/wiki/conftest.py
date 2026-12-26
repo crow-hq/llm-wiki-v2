@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import json
 import os
 import socket
 from collections.abc import Iterator
@@ -127,6 +129,20 @@ def bundle(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
+def bundle_2_1_1(bundle: Path) -> Path:
+    """A wiki written by the version 2.1.1 itself with `ContentLLM`, in classic mode: two documents of a connector "mine", one of them
+    synced twice, a text ingested ("crane-1"), a note written by hand, and one entry in the journal that was never filed ("lamp-1")."""
+    files = json.loads((Path(__file__).parent / "data" / "wiki_2_1_1.json").read_text(encoding="utf-8"))
+    for rel, content in files.items():
+        path = bundle / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # a segment of the journal is filled up with zeros, which the file of this test leaves out
+        text = content.encode() if isinstance(content, str) else base64.b64decode(content["base64"]).ljust(content["size"], b"\0")
+        path.write_bytes(text)
+    return bundle
+
+
+@pytest.fixture
 def classic_wiki(bundle: Path, llm: FakeLLM) -> Wiki:
     wiki = Wiki(WikiConfig(bundle=bundle, mode="classic"), llm=llm)
     wiki.init()
@@ -152,10 +168,12 @@ def client(classic_wiki: Wiki) -> TestClient:
 
 @pytest.fixture(autouse=True)
 def no_ollama_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A wiki on Ollama asks the model's window as it opens (`ollama_num_ctx`): not of an Ollama that may run on this computer."""
-    from llmw2 import wiki
+    """A wiki on Ollama asks the model's window as it opens (`ollama_num_ctx`), and `setup` the models it has: not of an Ollama that may
+    run on this computer."""
+    from llmw2 import cli, wiki
 
     monkeypatch.setattr(wiki, "ollama_num_ctx", lambda cfg: None)
+    monkeypatch.setattr(cli, "ollama_models", list)
 
 
 @pytest.fixture(autouse=True)

@@ -107,6 +107,8 @@ def cap_roots(ctx: StepContext, root: Folder, cand: Candidate, route: Route) -> 
     """
     if not (route.folder.is_root and (route.new or route.create)) or len(root.subfolders) < ctx.cfg.max_top_folders:
         return route
+    if ctx.fixed and _all_closed(ctx, root):  # the notes are deleted already: one folder over the limit, and nothing is lost
+        return route
     if route.create and any(f.name == slugify(route.create[0][0], max_len=40, fallback="") for f in root.subfolders):
         return route
     best, overflow = _likeliest_root(ctx, root, cand)
@@ -118,17 +120,21 @@ def keep_folders(ctx: StepContext, root: Folder, cand: Candidate, route: Route) 
     """In a rebuild (`ctx.fixed`) a route that would open a folder files the note in the one it stands in.
 
     Whatever step made the route, as for `cap_roots`. At the root, which holds no notes, the likeliest top-level folder
-    takes it; a tree with no folder is left to the route, as there is nothing to file in.
+    takes it; a tree with no open folder is left to the route, as there is nothing to file in.
     """
     if not (ctx.fixed and (route.new or route.create)):
         return route
     if not route.folder.is_root:
         return Route(route.folder, False, route.candidates)
-    if not root.subfolders:
+    if _all_closed(ctx, root):
         return route
     best, overflow = _likeliest_root(ctx, root, cand)
     ctx.decide("route", "code", f"{best.label} ({HERE})", fallback=True)
     return Route(best, False, [best], overflow=overflow)
+
+
+def _all_closed(ctx: StepContext, root: Folder) -> bool:
+    return not any(f.routable for f in root.subfolders) and _declared_overflow(ctx, root) is None
 
 
 def _declared_overflow(ctx: StepContext, root: Folder) -> Folder | None:
@@ -502,7 +508,8 @@ def _closest(
     rest = [n for n in notes if n.rel not in given]
     order = first[:top]
     if len(order) < top and rest:
-        ranked = lexical.rank(text, {n.rel: n.full_text() for n in rest})
+        docs = {n.rel: n.full_text() for n in rest}
+        ranked = ctx.lexical_index.rank(text, docs, prune=False) if ctx.lexical_index is not None else lexical.rank(text, docs)
         by_rel = {n.rel: n for n in rest}
         own = [r for r in ranked if home is not None and (folder := by_rel[r].folder) is not None and folder.rel == home]
         taken = set(own)

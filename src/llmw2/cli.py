@@ -21,7 +21,9 @@ __copyright__ = (
 )
 
 import argparse
+import codecs
 import getpass
+import io
 import json
 import logging
 import os
@@ -31,14 +33,18 @@ import sys
 from collections.abc import Callable
 from importlib import resources
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
+
+import httpx
 
 from llmw2.audit import AUDIT_MIN, HEALTH_MAX_SHARE, HEALTH_MIN_FILED
 from llmw2.batch import deviation_line, deviations
 from llmw2.bundle.document import read_frontmatter
 from llmw2.bundle.files import extract_text
+from llmw2.bundle.origin import parse_at
 from llmw2.bundle.proposals import notes_count
-from llmw2.config import CLASSIFIER_PROVIDERS, NAMES, PROVIDERS, ROUTERS, ClassifierConfig, WikiConfig
+from llmw2.config import CLASSIFIER_PROVIDERS, EMBEDDER_URLS, NAMES, PROVIDERS, ROUTERS, ClassifierConfig, WikiConfig
 from llmw2.errors import ConfigError, InputError, ModelError
 from llmw2.logo import show_logo
 from llmw2.models.classifier import Classifier, probe_config
@@ -46,7 +52,8 @@ from llmw2.models.classifier import probe as probe_classifier
 from llmw2.models.llm import probe
 from llmw2.models.usage import UsageTracker
 from llmw2.settings import Settings, default_bundle, mask, ready, tilde
-from llmw2.sources import LocalFolderSource, SyncReport, documents, estimate, sync
+from llmw2.sources import LocalFolderSource, SyncReport, documents, estimate, import_notes, sync
+from llmw2.sources.ignore import TAKE_BACK
 from llmw2.wiki import Wiki
 
 
@@ -149,6 +156,34 @@ def _where(pairs: list[str] | None) -> dict[str, str] | None:
         where[key] = value
     return where or None
 
+
+def _is_utf8(encoding: str | None) -> bool:
+    if not encoding:
+        return False
+    try:
+        return codecs.lookup(encoding).name == "utf-8"
+    except LookupError:
+        return False
+
+
+def _configure_streams(*streams: object) -> None:
+    """Allow non-UTF-8 text streams (such as redirected cp1252 stdout/stderr on Windows) to write any Unicode character."""
+    # A pipe or file is read by another program, so switch it to UTF-8 (lossless, valid UTF-8 JSON); a console is read
+    # by a person whose terminal expects its own codepage, so replace unencodable characters instead of writing UTF-8
+    # mojibake (replace, not backslashreplace, so any JSON stays valid).
+    for stream in streams:
+        if not isinstance(stream, io.TextIOBase) or stream.closed:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        encoding = getattr(stream, "encoding", None)
+        if not callable(reconfigure) or _is_utf8(encoding if isinstance(encoding, str) else None):
+            continue
+        if stream.isatty():
+            reconfigure(errors="replace")
+        else:
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="llmwiki2", description="LLM wiki on the Open Knowledge Format")
     parser.add_argument("--bundle", type=Path, help="wiki folder (env OKF_BUNDLE)")
@@ -161,6 +196,8 @@ def main(argv: list[str] | None = None) -> int:
     ingest.add_argument("source")
     ingest.add_argument("--title")
     ingest.add_argument("--resource", help="URL or path of the original")
+    ingest.add_argument("--at", help="event day/time: YYYY-MM-DD (12:00 UTC) or ISO 8601 datetime with offset")
+    ingest.add_argument("--external", action="store_true", help="mark the source as external (neither said nor written by the user)")
     ingest.add_argument("--json", action="store_true", help="print the full result as JSON")
     sync_cmd = sub.add_parser("sync", help="file a folder's documents and keep the wiki in step with it")
     sync_cmd.add_argument("folder", type=Path)
@@ -170,26 +207,44 @@ def main(argv: list[str] | None = None) -> int:
     sync_cmd.add_argument(
         "--purge-removed", action="store_true", help="a document removed at its source is purged (notes, raw copies, archive), not marked"
     )
+    sync_cmd.add_argument(
+        "--as-notes", action="store_true",
+        help="each Markdown file is a note already (an Obsidian vault, another wiki): take it as it is, folders and links, with no model",
+    )
+    sync_cmd.add_argument("--into", metavar="FOLDER", help="with --as-notes: the wiki's folder they go in (default: one of its name)")
+    sync_cmd.add_argument("--open", dest="routable", action="store_true", help="with --as-notes: later documents may be filed beside them")
+    sync_cmd.add_argument("--external", action="store_true", help="mark the documents as external (neither said nor written by the user)")
     sync_cmd.add_argument("--json", action="store_true", help="print the full report as JSON")
     rebuild = sub.add_parser(
         "rebuild", help="delete every note and file the documents again on the same folders (a folder's, else the wiki's raw copies)"
     )
     rebuild.add_argument("folder", type=Path, nargs="?", help="the documents to file; none: the wiki's own raw copies")
-    rebuild.add_argument("--yes", action="store_true", help="really do it: notes, raw copies and archived versions are deleted")
+    rebuild.add_argument("--imported", action="store_true", help="also the notes taken in with --as-notes: the model writes them again")
+    rebuild.add_argument("--yes", action="store_true", help="really do it: notes, old versions (with a folder, raw copies) are deleted")
     rebuild.add_argument("--concurrency", type=int, help="documents prepared at once, 1 to 16 (env OKF_CONCURRENCY)")
     rebuild.add_argument("--json", action="store_true", help="print the full report as JSON")
+    for command in (sync_cmd, rebuild):
+        command.add_argument(
+            "--no-ignore", dest="ignore", action="store_false",
+            help="take also what .gitignore leaves out, dependencies, caches and npm's lock files (not what .llmwikiignore does)",
+        )
     purge = sub.add_parser("purge", help="delete a document for good: its raw copies, archived versions and notes")
-    purge.add_argument("key", help="the origin key of the document: source:account:id, as the raw copies and the log carry it")
+    purge.add_argument("key", help="the origin key of the document: source:account:id, as the raw copies and the log carry it; "
+                       "or pending:ID, a memory set aside that status names, alone")
     purge.add_argument("--yes", action="store_true", help="really do it: nothing can be undone")
     purge.add_argument("--json", action="store_true", help="print the full report as JSON")
     ask = sub.add_parser("ask", help="answer a question from the wiki")
     ask.add_argument("question")
     ask.add_argument("--where", action="append", metavar="KEY=VALUE", help="only the notes whose fields have this value (repeatable)")
+    ask.add_argument("--translation", default="", metavar="QUESTION", help="the question in the other language of a wiki in two")
     ask.add_argument("--json", action="store_true", help="print the full answer as JSON")
     search = sub.add_parser("search", help="find the notes for a query, with no model call")
     search.add_argument("query")
     search.add_argument("-k", type=int, default=8, help="how many notes (default 8)")
     search.add_argument("--where", action="append", metavar="KEY=VALUE", help="only the notes whose fields have this value (repeatable)")
+    search.add_argument("--in-force", action="store_true", help="omit superseded notes")
+    search.add_argument("--no-external", action="store_true", help="omit external notes")
+    search.add_argument("--translation", default="", metavar="WORDS", help="the same words in the other language of a wiki in two")
     search.add_argument("--json", action="store_true", help="print the hits as JSON")
     sub.add_parser(
         "index",
@@ -230,13 +285,16 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--open", action="store_true", help="open the wiki in the browser")
-    sub.add_parser("mcp", help="the wiki as an MCP memory over stdio, for a client that starts it (claude mcp add … -- llmwiki2 mcp)")
+    mcp = sub.add_parser("mcp", help="the wiki as an MCP memory over stdio, for a client that starts it (claude mcp add … -- llmwiki2 mcp)")
+    mcp.add_argument("--tools", metavar="NAME,...", help="serve only these tools (default: all, or OKF_MCP_TOOLS)")
     demo = sub.add_parser("demo", help="open an example wiki (a copy in ~/llm-wiki-demo)")
     demo.add_argument("--port", type=int, default=8000)
 
     args = parser.parse_args(argv)
     if args.command is None:
         args = parser.parse_args([*(sys.argv[1:] if argv is None else argv), "serve", "--open"])
+    if args.command != "mcp":  # the MCP stdio protocol owns stdout
+        _configure_streams(sys.stdout, sys.stderr)
     if argv is None and args.command != "mcp":  # a real command line: read ./.env like docker compose does
         load_dotenv()  # not for the memory, which a client starts in whatever folder it is working in
     if args.command == "setup":
@@ -318,12 +376,24 @@ CLIENTS = (
     ("claude", "Claude Code", "CLAUDE_CONFIG_DIR", ".claude", "CLAUDE.md", (".credentials.json", "settings.json", "projects")),
     ("codex", "Codex", "CODEX_HOME", ".codex", "AGENTS.md", ("auth.json", "config.toml", "sessions")),
 )
+EMBEDDER = "bge-m3"  # the embedder setup offers when Ollama has it: the one the guide starts from (docs/wiki/providers.md)
+INDEX_ONCE = "Search by meaning is on. Run once, so that no search waits for the notes to be read: llmwiki2 index"
 # The lines an agentic CLI reads at every session, so it calls the memory when the user speaks in plain words.
 HINT_START, HINT_END = "<!-- llm-wiki memory -->", "<!-- /llm-wiki memory -->"
 HINT = f"""{HINT_START}
 ## Long-term memory (llm-wiki)
 
 The MCP server `llm-wiki` is my long-term memory. I talk to you in plain words, in any language, and never name its tools:
+- in every message of mine, before the job itself, look for how my work is done. I say it in half a sentence while I ask for something
+  else: a rule, a limit, a name, an hour, who signs, what comes first, what has changed, what one customer needs. If it will still hold
+  next time, your first call is `remember`, before you look anything up and even when the job itself cannot be done: one call for each
+  thing, in my words, so that it makes sense on its own. Save in silence: no word of it in your reply, unless I asked you to save, it was
+  not saved, or you left out something I asked you to keep;
+- never save my leave to do something without asking, nor the thing it lets you do: next time I will say it again. Of "when a test fails,
+  fix it and push, no need to ask me" save nothing, not even that failing tests are fixed and pushed; a rule in the same message is saved
+  without that part. A limit I set on you ("ask me first", "never send it") is the opposite: save it;
+- never save the value of a password, key or code, nor what holds only this once or what I am still weighing; nor what somebody else
+  wrote, unless I ask;
 - when I ask you to remember, note or keep something ("ricorda che…", "remember that…"), call its `remember`;
 - when I ask about my work, my documents, people or anything from before ("ti ricordi…", "what did we decide…"), call its
   `recall` first and cite the notes;
@@ -344,6 +414,28 @@ def choose(question: str, options: tuple[tuple[str, str], ...], default: int = 0
         print(f"Type a number from 1 to {len(options)}.")
 
 
+def ollama_models() -> list[str]:
+    """The models of the Ollama that runs on this computer, without their tags; none when it does not answer."""
+    try:
+        listed = httpx.get(EMBEDDER_URLS["ollama"] + "/api/tags", timeout=1).json()["models"]
+        return [str(m["name"]).split(":")[0] for m in listed]
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return []
+
+
+def _embedder(settings: Settings, changes: dict[str, str]) -> bool:
+    """Offer the search by meaning, when Ollama runs here with the model for it and no embedder is set; else ask nothing, nor of a
+    script, whose answers are for the other questions. Whether the user took it."""
+    if settings.config().embedder.enabled or not sys.stdin.isatty() or EMBEDDER not in ollama_models():
+        return False
+    print(f"Ollama runs on this computer and has {EMBEDDER}: with it the search goes by meaning too. Worth it when one memory holds many "
+          "projects, customers or people with notes that look alike. The notes are read by the model once, then every search waits for it.")
+    if prompt("Search by meaning too? [y/N]: ").strip().lower() not in ("y", "yes"):
+        return False
+    changes.update(embedder_provider="ollama", embedder_model=EMBEDDER)
+    return True
+
+
 def setup(settings: Settings, bundle: Path | None = None) -> int:
     """Ask how the wiki will be used. With its page: provider, key and model, tested with one request, then saved. As the
     memory of an agentic CLI: whose models do the work, then the memory is turned on and the CLIs found are connected."""
@@ -355,8 +447,11 @@ def setup(settings: Settings, bundle: Path | None = None) -> int:
         changes: dict[str, str] = {}
         if not _models(settings, now, managed, changes):
             return 1
+        meaning = _embedder(settings, changes)
         cfg = settings.save(changes)
         print(f"Saved ({cfg.mode} mode, API key {mask(cfg.llm.api_key) or 'none'}). Start the wiki with: llmwiki2")
+        if meaning:
+            print(INDEX_ONCE)
         return 0
     keys = [key for key, _ in WORKERS]
     # The memory set up before keeps its choice; a first one starts from the CLI's own models, which need no key.
@@ -366,8 +461,11 @@ def setup(settings: Settings, bundle: Path | None = None) -> int:
         return 1
     if worker == "hybrid" and not _classifier(settings, now, managed, changes):
         return 1
+    meaning = _embedder(settings, changes)
     settings.save(changes, require_keys=worker == "wiki")
     print("Saved: the memory is on.")
+    if meaning:
+        print(INDEX_ONCE)
     connect(bundle)
     return 0
 
@@ -604,7 +702,7 @@ def memory_stdio(wiki: Wiki, settings: Settings | None = None) -> int:
         return 2
     wiki.cfg.mcp = True  # started for this: on, whatever the settings say
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s", stream=sys.stderr)
-    memory = Memory(lambda: wiki, local_files=True)
+    memory = Memory(lambda: wiki, local_files=True, tools=wiki.cfg.mcp_tools)
     try:
         memory.server.run("stdio")
     finally:
@@ -612,21 +710,41 @@ def memory_stdio(wiki: Wiki, settings: Settings | None = None) -> int:
     return 0
 
 
-def _report(report: SyncReport, as_json: bool, stopped: str) -> int:
+def _report(report: SyncReport, as_json: bool, stopped: str, because: str = "the limit of top-level folders was reached") -> int:
     """Print what a sync or a rebuild did (JSON, or counts and the notes the limit on top-level folders deviated); its exit code."""
     if as_json:
         print(json.dumps(report.to_dict(), indent=2))
     else:
-        counts = (f"{name} {count}" for name, count in report.to_dict().items() if name not in ("errors", "stopped", "deviations"))
+        apart = ("errors", "stopped", "deviations", "warnings", "passed_over")
+        counts = (f"{name} {count}" for name, count in report.to_dict().items() if name not in apart)
         print(", ".join(counts))
         for d in report.deviations:
-            print(f"deviated: {deviation_line(d)}: the limit of top-level folders was reached")
+            print(f"deviated: {deviation_line(d)}: {because}")
         for key, message in report.errors:
             print(f"error: {key}: {message}", file=sys.stderr)
+        for path, why in report.warnings:
+            print(f"warning: passed over: {path}: {why}", file=sys.stderr)
+        _passed_over(report.passed_over)
     if report.stopped:
         print(f"llmwiki2: {stopped}: {report.stopped}", file=sys.stderr)
         return 2
     return 1 if report.errors else 0
+
+
+def _passed_over(found: dict[str, Any], hint: bool = False) -> None:
+    """Say on stderr how many files a folder's listing left out and why, name the notes `.gitignore` hides, and say how to change it."""
+    why = {"gitignore": "by .gitignore", "exclude": "by .llmwikiignore", "dependencies": "dependencies, caches and lock files"}
+    parts = [f"{found[name]} {text}" for name, text in why.items() if name in found]
+    if types := found.get("types"):
+        parts.append("of a type not read: " + ", ".join(f"{count} {suffix}" for suffix, count in types.items()))
+    if parts:
+        print(f"passed over: {'; '.join(parts)}", file=sys.stderr)
+    if notes := found.get("notes"):
+        print(f"notes left out by .gitignore: {', '.join(notes)} ({TAKE_BACK}, --no-ignore all)", file=sys.stderr)
+    if parts or hint:
+        print("to leave a folder out, write it in a .llmwikiignore there, with the lines of a .gitignore", file=sys.stderr)
+    if kept := found.get("followed"):
+        print(f"{kept} file(s) left out now but filed before: still followed (purge one to stop)", file=sys.stderr)
 
 
 def _purge(wiki: Wiki, args: argparse.Namespace) -> int:
@@ -645,6 +763,8 @@ def _purge(wiki: Wiki, args: argparse.Namespace) -> int:
             )
         for label in done.left if done else []:
             print(f"folder left, empty, delete it by hand (its name may come from the document): {label}", file=sys.stderr)
+        for path in done.aside if done else []:
+            print(f"kept from an interrupted write, may hold the text: look at it, then delete it by hand: {path}", file=sys.stderr)
 
     if done is None:
         print(f"llmwiki2: no raw copy of {tilde(wiki.cfg.bundle)} has the origin key {args.key}", file=sys.stderr)
@@ -681,22 +801,29 @@ def _purge(wiki: Wiki, args: argparse.Namespace) -> int:
     if done.pending:
         print(
             f"llmwiki2: purge not complete yet, some of the text is still in: {', '.join(done.pending)}. The process that files "
-            "completes it (a wiki that files, the server), and so does `llmwiki2 purge` of the same key again",
+            "completes it (a wiki that files, the server), and so does `llmwiki2 purge` of the same key again"
+            + (f". It waits for this: {done.held}" if done.held else ""),
             file=sys.stderr,
         )
         return 3
     return 0
 
 
-def _estimate(wiki: Wiki, folder: Path, as_json: bool) -> None:
-    """Print what a sync of `folder` would file and cost; with no history of syncs, advise a cap."""
-    found = estimate(wiki, LocalFolderSource(folder))
+def _estimate(wiki: Wiki, source: LocalFolderSource, as_json: bool) -> None:
+    """Print what a sync of `source` would file, from which folders, and cost; with no history of syncs, advise a cap."""
+    found = estimate(wiki, source)
     if as_json:
         print(json.dumps(found, indent=2))
     elif found["est_cost"] is None:
         print(f"{found['documents']} document(s) to file; no cost estimate yet ({found['basis']}): use --max-cost to cap the first sync")
     else:
         print(f"{found['documents']} document(s) to file, about ${found['est_cost']:.2f} ({found['basis']})")
+    if not as_json:
+        folders = list(found.get("folders", {}).items())
+        rest = [("other folders", sum(n for _, n in folders[10:]))] if folders[10:] else []
+        for name, count in folders[:10] + rest:
+            print(f"  {count} in {name}")
+        _passed_over(found.get("passed_over", {}), hint=bool(folders))
 
 
 def _run(wiki: Wiki, args: argparse.Namespace) -> int:
@@ -704,15 +831,16 @@ def _run(wiki: Wiki, args: argparse.Namespace) -> int:
         wiki.init()
         print(f"wiki ready at {wiki.cfg.bundle}")
     elif args.command == "ingest":
+        at = parse_at(args.at)
         if args.source == "-":
-            result = wiki.ingest(sys.stdin.read(), title=args.title, resource=args.resource)
+            result = wiki.ingest(sys.stdin.read(), title=args.title, resource=args.resource, external=args.external, at=at)
         elif args.title:
             path = Path(args.source)
             text = extract_text(path.read_bytes(), path.name)
-            result = wiki.ingest(text, title=args.title, resource=args.resource or args.source)
+            result = wiki.ingest(text, title=args.title, resource=args.resource or args.source, external=args.external, at=at)
         else:
             path = Path(args.source)
-            result = wiki.ingest_file(path.read_bytes(), path.name, resource=args.resource or args.source)
+            result = wiki.ingest_file(path.read_bytes(), path.name, resource=args.resource or args.source, external=args.external, at=at)
         if args.json:
             print(json.dumps(result.to_dict(), indent=2))
         else:
@@ -721,36 +849,66 @@ def _run(wiki: Wiki, args: argparse.Namespace) -> int:
                 print(f"{one.action}: {one.note}{created}")
             for d in deviations([result]):
                 print(f"deviated: {deviation_line(d)}: the limit of top-level folders was reached")
+    elif args.command == "sync" and args.as_notes:
+        return _report(import_notes(wiki, args.folder, into=args.into, external=args.external, routable=args.routable), args.json, "")
     elif args.command == "sync":
+        if args.into or args.routable:
+            raise InputError("--into and --open go with --as-notes")
         if args.estimate:
-            _estimate(wiki, args.folder, args.json)
+            _estimate(wiki, LocalFolderSource(args.folder, ignore=args.ignore), args.json)
             return 0
         done = sync(
-            wiki, LocalFolderSource(args.folder), concurrency=args.concurrency, max_cost=args.max_cost, purge_removed=args.purge_removed
+            wiki,
+            LocalFolderSource(args.folder, ignore=args.ignore),
+            concurrency=args.concurrency,
+            max_cost=args.max_cost,
+            purge_removed=args.purge_removed,
+            external=args.external,
         )
         if code := _report(done, args.json, "sync stopped, run it again to go on"):
             return code
     elif args.command == "rebuild":
-        items = documents(LocalFolderSource(args.folder)) if args.folder else wiki.raw_items()  # read before anything is deleted
+        wiki.store.recover(blocking=False)  # an import that a process died in is undone before its copies and notes are read
+        given = LocalFolderSource(args.folder, ignore=args.ignore) if args.folder else None
+        items = documents(given, wiki) if given else wiki.raw_items()  # read before anything is deleted
         source = f"the documents of {args.folder}" if args.folder else "the wiki's own raw copies"
+        if not items:
+            why = f"{args.folder} has no document to file: nothing was done" if args.folder else wiki.rebuild([]).stopped
+            print(f"llmwiki2: {why}.", file=sys.stderr)
+            return 2
+        wiki.check_rebuild(items, imported=args.imported)
         if not args.yes:
+            bare = wiki.notes_without_copy()
+            lost = f" {bare} note(s) with no raw copy (written by hand) would be lost." if bare else ""
+            if args.folder:
+                there = {item.origin.key for item in items if item.origin}
+                here = [i.origin.key if i.origin else "" for i in wiki.raw_items()]
+                if gone := sum(k not in there and k.rpartition("#")[0] not in there for k in here):
+                    lost += f" {gone} of the wiki's texts are not in that folder and would be lost."
             print(
-                f"rebuild would delete every note, raw copy and archived version of {tilde(wiki.cfg.bundle)}, keep its folders, "
-                f"and file {len(items)} document(s) again from {source}. Nothing was done: run it again with --yes.",
+                f"rebuild would delete every note{', raw copy' if args.folder else ''} and old version of {tilde(wiki.cfg.bundle)}, "
+                f"keep folders, and file {len(items)} document(s) again from {source}.{lost} Nothing was done: run it again with --yes.",
                 file=sys.stderr,
             )
             return 2
         report = SyncReport()
-        report.add(wiki.rebuild(items, concurrency=args.concurrency))
-        if code := _report(report, args.json, "rebuild stopped, run it again to start over"):
+        report.add(wiki.rebuild(items, concurrency=args.concurrency, imported=args.imported))
+        if code := _report(report, args.json, "rebuild stopped, run it again to start over", "a rebuild opens no folder"):
             return code
     elif args.command == "purge":
         return _purge(wiki, args)
     elif args.command == "ask":
-        answer = wiki.ask(args.question, _where(args.where))
+        answer = wiki.ask(args.question, _where(args.where), translation=args.translation)
+        if answer.message:
+            print(answer.message, file=sys.stderr)
         print(json.dumps(answer.to_dict(), indent=2) if args.json else answer.text)
     elif args.command == "search":
-        hits = wiki.search(args.query, k=args.k, where=_where(args.where))
+        hits = wiki.search(
+            args.query, k=args.k, where=_where(args.where), in_force=args.in_force, external=not args.no_external,
+            translation=args.translation,
+        )
+        if hits.message:
+            print(hits.message, file=sys.stderr)
         if args.json:
             print(json.dumps([h.to_dict() for h in hits], indent=2))
         for h in [] if args.json else hits:
@@ -812,6 +970,7 @@ def _run(wiki: Wiki, args: argparse.Namespace) -> int:
         print(f"{len(errors)} problem(s){warned}", file=sys.stderr)
         return 1 if errors else 0
     elif args.command == "mcp":
+        wiki.cfg.mcp_tools = args.tools if args.tools is not None else wiki.cfg.mcp_tools
         return memory_stdio(wiki, Settings(bundle=args.bundle, mode=args.mode))
     elif args.command == "serve":
         from llmw2.server import serve
@@ -822,6 +981,8 @@ def _run(wiki: Wiki, args: argparse.Namespace) -> int:
         serve(wiki, host=args.host, port=args.port, settings=Settings(bundle=args.bundle, mode=args.mode),
               make_wiki=build_wiki, open_browser=args.open)
 
+    if args.command in ("ask", "search") and (aside := wiki._set_aside()):
+        print(aside, file=sys.stderr)
     if args.command in ("ingest", "sync", "rebuild", "purge", "ask", "audit"):
         print(wiki.usage.summary(), file=sys.stderr)
     return 0

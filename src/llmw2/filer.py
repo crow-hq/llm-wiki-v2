@@ -37,6 +37,7 @@ import concurrent.futures
 import contextlib
 import contextvars
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -45,7 +46,7 @@ import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -54,6 +55,8 @@ from llmw2.agents.ahead import Answers
 from llmw2.bundle import journal as J
 from llmw2.bundle import txn
 from llmw2.bundle.filelock import FileLock
+from llmw2.bundle.origin import given_at
+from llmw2.bundle.tree import PENDING as PENDING
 from llmw2.bundle.tree import is_remote
 from llmw2.errors import FilerError, InputError, NoteChanged, QueueFull, ReplyInvalid, StepError
 
@@ -82,6 +85,19 @@ LEASE_POLL = 0.2  # a process that does not file looks again for the lease this 
 IDLE_POLL = 0.05  # the filer looks at the journal for entries of other processes this often
 RETRY_FIRST = 2.0  # seconds before an entry that failed for a reason that may pass is tried again, doubling
 RETRY_LAST = 300.0
+FAILED_NAMED = 5  # entries given up that the warning of `status` names
+# what to do with one, as `status` and `Wiki.read_note` say it: whoever reads the notes knows whether they hold a newer value, the code not
+ASIDE_HOW = (
+    "If the notes already hold a newer value, forget with the id; if not, remember the same text with exactly these and, once it is filed, "
+    "forget with the id"
+)
+HELD_ENDS = "once the model answers, filing goes on by itself"  # the end of `Hub.held`
+HOLDS_SECRET = "it seems to hold a secret"  # the start of the reason (`X`) of an entry set aside for it: no one shows its text or title
+SECRET_HOW = (
+    "It seems to hold a secret (a password, a PIN, a key), or nobody answered whether it does: it is in no note, and its text stays on "
+    "this disk until you forget it. Tell the user, remember it again without the secret, then forget with the id. If the user says that "
+    "it holds none and wants it kept, call reply with the filing job and {\"pending:<id>\": \"file\"} (refused for an external one)"
+)
 ATTEMPTS = 3  # failed attempts for a reason that will not pass (the entry is the problem) before the entry is given up (`X`)
 ENTRY_OVERHEAD = 1024  # bytes an entry costs in the journal besides its text (its record, and the records of its state)
 AHEAD = 2  # entries the filer keeps prepared or being prepared, as a multiple of `cfg.concurrency`: a slow summary at the head does not
@@ -124,7 +140,22 @@ def key_hash(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
-PENDING = "pending:"  # the path of an entry that `Wiki.search` shows before its note is in the index: this and its id
+def _delay(tries: int) -> float:
+    """The seconds to wait after as many tries that failed one after the other: they double, up to `RETRY_LAST`."""
+    return min(RETRY_LAST, RETRY_FIRST * 2.0 ** min(tries - 1, 30))
+
+
+def _in_front(tomb: Entry, entry: Entry | None) -> bool:
+    """Whether the purge of `tomb` has files to delete still, found by the key of `entry`, which was remembered after it: filed before
+    they are gone, the entry would go with them."""
+    return entry is not None and _deletes(tomb, entry.key)
+
+
+def _deletes(tomb: Entry, key: str) -> bool:
+    forget = tomb.forget or {}
+    return not forget.get("files") and forget.get("kh") == key_hash(key)
+
+
 PENDING_SUMMARY = 200  # characters of the text an entry shown by `search` has for summary
 
 
@@ -174,7 +205,11 @@ class Entry:
     at: str  # when it was acknowledged
     event_at: str | None
     seg: int
+    # (segment, number) of its first record: the order of the journal, which a copy carried forward keeps (`carry`). The third part
+    # places a copy made before the copies kept it (`Hub._place`): before the entry it was copied after
+    pos: tuple[int, int, str] = (0, 0, "~")
     event_day: str | None = None  # the day of the event where it happened (`format_day`), when `remember` was given an `at`
+    external: bool = False  # declared external by the caller (`Wiki.remember`)
     seen: float = field(default_factory=time.monotonic)  # when this process first read it
     age0: float = 0.0  # how old it was then, by the wall clock (`at`): the one time its age trusts that clock (`Hub.age`)
     boot: tuple[str, float] | None = None  # when it was acknowledged by the boot clock (`journal.boot_clock`); None: written without
@@ -184,6 +219,9 @@ class Entry:
     attempts: int = 0  # `A` records
     error: str | None = None  # the last error of an attempt, in this process
     cost: int = 0  # bytes of its record in the journal, and of the records of its state: counted once, when it is read
+    allowed: bool = False  # set aside for a secret, then filed at the user's word: the question is not asked again
+    aside: str | None = None  # the second ("YYYYMMDD-HHMMSS") a later entry was first filed before it: it is filed as arrived then
+    late: bool = False  # set aside for a secret, and a later version of its key was filed since (`Filer.done`), which the journal may lose
     counted: str | None = None  # "open" or "failed": which counter of the hub holds `cost`
     forget: dict[str, Any] | None = None  # a tombstone: `kh`, the hash of the key purged, and `upto` once the segment in use was sealed
     forgotten: bool = False  # a tombstone forgot it: closed for good, whatever comes after
@@ -193,8 +231,18 @@ class Entry:
         return self.done or self.failed is not None or self.forgotten or self.forget is not None
 
     @property
-    def sig(self) -> tuple[str, str, str | None]:
-        return (self.key, self.hash, self.event_at)
+    def given_up(self) -> bool:
+        """Set aside after its failures (`X`), its text kept until it is forgotten: in no note, and never shown by a search or an answer."""
+        return self.failed is not None and not self.forgotten
+
+    @property
+    def secret(self) -> bool:
+        """Set aside as it seems to hold a secret, or given up before the question about it was answered."""
+        return self.given_up and (self.failed or "").startswith(HOLDS_SECRET)
+
+    @property
+    def sig(self) -> tuple[str, str, str | None, bool]:
+        return (self.key, self.hash, self.event_at, self.external)
 
 
 class Hub:
@@ -206,14 +254,21 @@ class Hub:
         self.cond = threading.Condition(threading.RLock())
         self.pos: tuple[int, int] | None = None
         self.entries: OrderedDict[str, Entry] = OrderedDict()
-        self.by_sig: dict[tuple[str, str, str | None], str] = {}
+        self.by_sig: dict[tuple[str, str, str | None, bool], str] = {}
         self.closed_ids: OrderedDict[str, None] = OrderedDict()
         # copies of a forgotten entry read after the tombstone that forgot it (let through by a reuse that did not see the tombstone in
         # time): read again from the journal by any process that reads the original, so that the reuse of the original's segment names
         # them on the tombstone even after a crash (`reuse`)
         self.let_through: dict[str, Entry] = {}
+        self._newest = ""  # the latest `at` read
+        self._ticks: dict[str, float] = {}  # boot of the machine -> the latest boot clock read of it
+        self.gone_ids: set[str] = set()  # entries given up that a tombstone forgets by their id: a copy read after it is forgotten too
         self.errors: dict[str, tuple[int, str]] = {}  # entry id -> (count of failed attempts in this process, the last message)
         self.error_seq = 0
+        self.again: dict[str, float] = {}  # entry id -> when one that failed for a reason that may pass is tried again (`time.monotonic`)
+        self.strikes = 0  # entries that failed so for the first time, one after the other with none filed in between
+        self.failing: set[str] = set()  # the entries that failed so with none filed since
+        self.rest = 0.0  # when they are more than one, none of those that ever failed is tried before this time (`time.monotonic`)
         self.open_bytes = 0  # the live backlog, kept as the entries are folded: `remember` reads it, it does not walk the entries
         self.failed_bytes = 0
         self.failed_n = 0
@@ -232,6 +287,7 @@ class Hub:
         self._disk: tuple[float, int] = (0.0, 1 << 62)
         self._read_lock = threading.Lock()
         self._searched_at = -float("inf")  # when `searchable` last read the journal
+        self._searched_word: tuple[int, int, int] | None = None  # the shared tail hint then
         self._folds = 0  # reads that changed the entries: `searchable` looks at them again only after one
         self._shown_list: tuple[int, list[Pending]] | None = None  # what `searchable` gave, and after which read
         self._rate: deque[tuple[float, int]] = deque()  # (when, closed_total) after the reads that folded records: the filer's pace
@@ -253,8 +309,14 @@ class Hub:
                     self.open_bytes = self.failed_bytes = self.failed_n = self.open_n = 0
                     self.by_sig.clear()
                     self.closed_ids.clear()
+                    self._newest = ""
+                    self._ticks.clear()
                     self.let_through.clear()
+                    self.gone_ids.clear()
                     self.errors.clear()
+                    self.again.clear()
+                    self.failing.clear()
+                    self.strikes, self.rest = 0, 0.0
                     self.shown.clear()
                     self.kept.clear()
                     self.kept_bytes = 0
@@ -282,7 +344,7 @@ class Hub:
 
     def _recount(self, e: Entry) -> None:
         """Put the entry in the counter that holds it now (open, given up, none): once per record, never a walk of the hub."""
-        now = "failed" if e.failed is not None and not e.forgotten else (None if e.closed else "open")
+        now = "failed" if e.given_up else (None if e.closed else "open")
         if now == e.counted:
             return
         if e.counted == "open":
@@ -310,7 +372,8 @@ class Hub:
                 self._tombstone(rec, ident, forget)
                 return
             if ident in self.entries and self.entries[ident].forgotten:
-                self.let_through[ident] = self.entries[ident]  # a copy after the tombstone: named before the original is zeroed
+                if ident not in self.gone_ids:
+                    self.let_through[ident] = self.entries[ident]  # a copy after the tombstone: named before the original is zeroed
                 return  # it stays forgotten
             if ident in self.entries:
                 # A copy carried forward by the compaction (the first may still be there): one entry. The copy wins, text included, and
@@ -338,16 +401,29 @@ class Hub:
                 str(meta.get("at", "")),
                 meta.get("event_at") if isinstance(meta.get("event_at"), str) else None,
                 rec.seg,
+                (rec.seg, rec.seq, "~"),
             )
             e.event_day = meta.get("event_day") if isinstance(meta.get("event_day"), str) else None
+            e.external = meta.get("external") is True
             e.cost = Hub.entry_cost(rec.size)
             e.age0 = wall_age(e.at)
             boot = meta.get("boot")
             if isinstance(boot, list) and len(boot) == 2 and isinstance(boot[0], str) and isinstance(boot[1], (int, float)):
                 e.boot = (boot[0], float(boot[1]))
             self._state_of(e, meta)  # a copy carried forward is the first record of the entry that this process reads
+            state = meta.get("state")
+            if not isinstance(state, dict) or not (state.get("new") or "pos" in state):
+                self._place(e)
+            self._newest = max(self._newest, e.at)
+            if e.boot is not None:
+                self._ticks[e.boot[0]] = max(self._ticks.get(e.boot[0], 0.0), e.boot[1])
             self.entries[ident] = e
-            self.by_sig[e.sig] = ident
+            if ident in self.gone_ids:
+                self._forget(e)  # not in `by_sig`: the same text given again since keeps its place there
+                return
+            known = self.entries.get(self.by_sig.get(e.sig, ""))
+            if known is None or known.pos < e.pos:  # a copy read late takes no place from a later entry
+                self.by_sig[e.sig] = ident
             if e.closed:
                 self._closed(e)
             return
@@ -380,19 +456,44 @@ class Hub:
                 e.filed = {**e.filed, "note": meta["note"], "folder": meta["folder"]}  # the split after the filing moved the note
             e.done = True
         elif rec.type == J.T_ATTEMPT:
+            if isinstance(meta.get("aside"), str):  # no attempt: "n" is the count as it was, for a release that does not know it
+                e.aside = meta["aside"]
             n = meta.get("n")
             e.attempts = max(e.attempts, n) if isinstance(n, int) else e.attempts + 1  # "n": a copy carried forward says how many
             e.error = str(meta.get("error", ""))
         elif rec.type == J.T_ABANDON:
-            e.failed = str(meta.get("error", "")) or "given up"
+            if meta.get("late"):
+                e.late = True
+                return  # it was closed already
+            if meta.get("again"):  # the user's word on one set aside for a secret (`Wiki._file_anyway`): in the queue again
+                e.failed, e.allowed, e.attempts = None, True, 0
+            else:
+                e.failed = str(meta.get("error", "")) or "given up"
         if e.closed:
             self._closed(e)
+
+    def _place(self, e: Entry) -> None:
+        """A record written by llmwiki2 before 2.2, with no place of its own: the first of its entry, or a copy that a reuse made after
+        later versions of its key. It is the copy when one of them is later than it, by the boot clock within one boot of the machine,
+        else by `at` (the order of those releases): it takes its place before them."""
+
+        def after(o: Entry) -> bool:
+            if e.boot is not None and o.boot is not None and e.boot[0] == o.boot[0]:
+                return o.boot[1] > e.boot[1]
+            return o.at > e.at
+
+        if e.at >= self._newest and (e.boot is None or e.boot[1] >= self._ticks.get(e.boot[0], 0.0)):
+            return  # nothing read is later: the usual case, no walk of the entries
+        later = [o.pos for o in self.entries.values() if o.key == e.key and o.external == e.external and o.forget is None and after(o)]
+        if later:
+            e.pos = (*min(later)[:2], e.at)
 
     def _tombstone(self, rec: J.Record, ident: str, forget: dict[str, Any]) -> None:
         """A tombstone, read for the first time: it forgets every entry of its key read before it, and, once it was carried forward,
         only those in the segments before `upto` (the seal of its completion) or, for a copy made by an ordinary reuse, before `seg`
         (the segment of the original): an entry of the same key written after it is a new memory, even if it stands before the copy.
-        A copy read after the original only moves it."""
+        One with `ids` (`Wiki._purge_given_up`) forgets those entries alone, wherever their copies stand. A copy read after the original
+        only moves it."""
         old = self.entries.get(ident)
         if old is not None:
             if rec.seg > old.seg:
@@ -415,6 +516,12 @@ class Hub:
                 continue
             if key_hash(other.key) == kh:
                 self._forget(other)
+        ids = forget.get("ids")
+        for gone in ids if isinstance(ids, list) else ():
+            self.gone_ids.add(str(gone))
+            entry = self.entries.get(str(gone))
+            if entry is not None and not entry.forgotten:
+                self._forget(entry)
 
     def _forget(self, other: Entry) -> None:
         other.forgotten = True
@@ -428,11 +535,19 @@ class Hub:
     def _state_of(e: Entry, meta: dict[str, Any]) -> None:
         raw_state = meta.get("state")
         state: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
+        pos = state.get("pos")
+        if isinstance(pos, list) and len(pos) == 3 and isinstance(pos[0], int) and isinstance(pos[1], int):
+            e.pos = (pos[0], pos[1], str(pos[2]))
         if isinstance(state.get("filed"), dict):
             e.filed = state["filed"]
         if isinstance(state.get("attempts"), int):
             e.attempts = max(e.attempts, state["attempts"])
             e.error = str(state.get("error", e.error or ""))
+        e.late = e.late or state.get("late") is True
+        if isinstance(state.get("aside"), str):
+            e.aside = state["aside"]
+        if state.get("allowed") is True:
+            e.failed, e.allowed = None, True
         if isinstance(state.get("failed"), str):
             e.failed = state["failed"]
 
@@ -449,7 +564,7 @@ class Hub:
         self._recount(e)
         self.mine.pop(e.id, None)
         self.closed_total += 1
-        if e.failed is not None and not e.forgotten:
+        if e.given_up:
             return  # an entry given up is kept, text included: the compaction carries it forward, and it counts in the queue limit
         if self._unshown(e):
             self._keep(e)
@@ -498,12 +613,14 @@ class Hub:
         """The entries a search shows, after reading what is new: every entry open (not given up, forgotten or a tombstone), and every
         one shown before that was filed since (`F`, `D`): the caller keeps it while its index lacks the note (`unshow` once it has it;
         the entry's own text goes when it is done, this copy stays). A tombstone drops the copy of each entry it forgets. The journal is
-        read when the shared tail hint says it moved (a `remember` of any process on the machine), else at most once every `look`
+        read when the shared tail hint says it moved (a record of any process on the machine), else at most once every `look`
         seconds (a writer the hint does not show: another segment, no hint). In the order they were acknowledged, then of their ids.
         `building`: the index is being built; then also the entries done that no search of this process showed (`_unshown`), whose
         note it may lack; else their texts go, not looked at."""
         now = time.monotonic()
-        if self.journal.moved_since(self.pos) or now - self._searched_at >= look:
+        word = self.journal.tail_word()  # it moves too when the record went to a new segment, which `moved_since` does not say
+        if word != self._searched_word or self.journal.moved_since(self.pos) or now - self._searched_at >= look:
+            self._searched_word = word
             self.refresh()
             self._searched_at = now
         with self.cond:
@@ -512,19 +629,17 @@ class Hub:
                     for ident in self.kept:
                         e = self.entries.get(ident)
                         if e is not None and e.text and e.filed and self._unshown(e):
-                            title = e.title or next((line.strip() for line in e.text.splitlines() if line.strip()), "")
-                            self.shown[ident] = Pending.of(ident, title, e.text, dict(e.fields), str(e.filed["note"]), e.at)
+                            self.shown[ident] = self.as_pending(e)
                     self._shown_list = None
                 self._drop_kept(list(self.kept))
             if self._shown_list is not None and self._shown_list[0] == self._folds:
                 return list(self._shown_list[1])  # nothing read since: the same entries, not looked at again one by one
             for e in self.entries.values():
                 if not e.closed and e.text:
-                    title = e.title or next((line.strip() for line in e.text.splitlines() if line.strip()), "")
                     note = str(e.filed.get("note") or "") if e.filed else ""
                     shown = self.shown.get(e.id)
                     if shown is None or shown.text != e.text or shown.note != note:
-                        self.shown[e.id] = Pending.of(e.id, title, e.text, dict(e.fields), note, e.at)
+                        self.shown[e.id] = self.as_pending(e)
             for ident, shown in list(self.shown.items()):
                 e = self.entries.get(ident)
                 if e is None or e.forgotten or e.forget is not None or e.failed is not None:
@@ -538,6 +653,45 @@ class Hub:
             out = sorted(self.shown.values(), key=lambda p: (p.at, p.id))  # the same order in every process, whatever it read first
             self._shown_list = (self._folds, out)
             return list(out)
+
+    @staticmethod
+    def as_pending(e: Entry) -> Pending:
+        """An entry whose text is still here, as a search shows it: titled by its title, or by its first line."""
+        title = e.title or next((line.strip() for line in e.text.splitlines() if line.strip()), "")
+        return Pending.of(e.id, title, e.text, dict(e.fields), str(e.filed.get("note") or "") if e.filed else "", e.at)
+
+    def latest(self) -> dict[tuple[str, bool], str]:
+        """(key, external) -> id of its last entry, neither forgotten nor given up: the last in the journal, whatever the clock said
+        (`Entry.pos`). An external text is no version of the user's: with no key, the same words have one key."""
+        last: dict[tuple[str, bool], Entry] = {}
+        with self.cond:
+            for e in self.entries.values():
+                if e.forget is None and not e.forgotten and e.failed is None:
+                    held = last.get((e.key, e.external))
+                    if held is None or held.pos < e.pos:
+                        last[e.key, e.external] = e
+        return {k: e.id for k, e in last.items()}
+
+    def superseded(self, known: Entry, *, aside: bool = False) -> bool:
+        """Whether the key of `known` has a later entry, neither forgotten nor given up. `aside`: one set aside for a secret counts too, as
+        the user may still have it filed."""
+        with self.cond:
+            return any(
+                e.pos > known.pos and e.key == known.key and e.external == known.external
+                and e.forget is None and not e.forgotten and (e.failed is None or (aside and e.secret))
+                for e in self.entries.values()
+            )
+
+    @staticmethod
+    def given(e: Entry) -> str:
+        """What `remember` was given with the text of an entry given up, and when; for one that seems to hold a secret only when, and the
+        error of the wiki's settings that kept it from being asked about, if any."""
+        if e.secret:
+            return f"remembered {e.at[:19]}Z" + (e.failed or "").removeprefix(HOLDS_SECRET)
+        at = given_at(e.event_at, e.event_day) if e.event_at else ""
+        said = {"key": e.key if e.origin else "", "title": e.title, "at": at, "external": e.external, "fields": e.fields}
+        what = ", ".join(f"{k} {json.dumps(v, ensure_ascii=False)}" if v else f"no {k}" for k, v in said.items())
+        return f"{what}; remembered {e.at[:19]}Z"
 
     def unshow(self, ids: list[str]) -> None:
         """Entries whose note the index has: a search shows the note now."""
@@ -567,9 +721,11 @@ class Hub:
         return e.age0 + max(0.0, time.monotonic() - e.seen)
 
     def open_entries(self) -> list[Entry]:
-        return [e for e in self.entries.values() if not e.closed]
+        """The entries to file, in the order of the journal."""
+        with self.cond:
+            return sorted((e for e in self.entries.values() if not e.closed), key=lambda e: e.pos)
 
-    def find(self, sig: tuple[str, str, str | None]) -> Entry | None:
+    def find(self, sig: tuple[str, str, str | None, bool]) -> Entry | None:
         """The entry with this key, text and event time that was not given up: the one a retry is the same as."""
         ident = self.by_sig.get(sig)
         e = self.entries.get(ident) if ident else None
@@ -581,7 +737,18 @@ class Hub:
 
     def forgets(self) -> list[Entry]:
         """The tombstones whose purge is not complete (no `O` yet)."""
-        return [e for e in self.entries.values() if e.forget is not None and not e.done]
+        with self.cond:  # an ingest asks too (`deletes`), while another thread adds entries
+            return [e for e in self.entries.values() if e.forget is not None and not e.done]
+
+    def look(self) -> None:
+        """`refresh`, for an ingest, which needs no journal: one that cannot be read, or of a newer version, does not stop it."""
+        with contextlib.suppress(OSError, J.JournalVersionError):
+            self.refresh()
+
+    def deletes(self, key: str) -> bool:
+        """Whether a purge of this key has files to delete still, at the last look: what is filed under it before they are gone would go
+        with them."""
+        return any(_deletes(t, key) for t in self.forgets())
 
     @staticmethod
     def entry_cost(record_size: int) -> int:
@@ -596,11 +763,69 @@ class Hub:
     def failed_count(self) -> int:
         return self.failed_n
 
+    def failed(self) -> list[Entry]:
+        """The entries given up, the oldest first."""
+        with self.cond:
+            return sorted((e for e in self.entries.values() if e.given_up), key=lambda e: e.at)
+
+    def held(self) -> str | None:
+        """What waits and does not move: the first entry that failed `ATTEMPTS` times in a row in this process for a reason that may pass,
+        or that waits for a purge whose files could not be deleted as many times, with those of its key behind it; or the whole queue,
+        when that many entries failed one after the other. None otherwise. An external entry is named by its id alone, as its key and
+        title are not the user's words, and so is any with `secret_check`; one that waits for a purge too: they are what was to be
+        forgotten."""
+        with self.cond:
+            strikes = self.strikes if self.errors else 0  # those that failed may have been forgotten since
+            if strikes < ATTEMPTS and not any(count >= ATTEMPTS for count, _ in self.errors.values()):
+                return None  # the usual case: no walk of the entries
+            left = [e for e in self.open_entries() if e.filed is None]
+            stuck = [e for e in left if self.errors.get(e.id, (0, ""))[0] >= ATTEMPTS]
+            first = next(iter(left if strikes >= ATTEMPTS else stuck), None)
+            if first is None:
+                return None
+            count, error = self.errors.get(first.id, (0, ""))
+            behind = len(left) - 1 if strikes >= ATTEMPTS else sum(e.key == first.key for e in left) - 1
+        if self.filer is not None and first.id in self.filer.purging:
+            return (
+                f"{PENDING}{first.id}, remembered {first.at[:19]}Z, waits for the files of a forget to be deleted: {error}. {behind} more "
+                "of its key wait behind it; the others are filed. Nothing is lost; if a program holds the file, close it: once it is "
+                "deleted, filing goes on by itself"
+            )
+        if first.external:
+            what = "external"
+        elif self.filer is not None and self.filer.wiki.cfg.secret_check:
+            what = "it may hold a secret"  # and so may its key and title
+        else:
+            title = self.as_pending(first).title
+            if self.filer is not None:  # the errors are the filer's: its wiki redacts what it shows
+                title = self.filer.wiki._redacted(title)
+            key = f"key {json.dumps(first.key, ensure_ascii=False)}, " if first.origin else ""
+            what = f"{key}title {json.dumps(title[:60], ensure_ascii=False)}"
+        named = f"{PENDING}{first.id} ({what}), remembered {first.at[:19]}Z"
+        said = (
+            f"the queue is held: {strikes} memories failed one after the other, and {named}, waits with {behind} more"
+            if strikes >= ATTEMPTS
+            else f"{named}, failed {count} times in a row: it is tried again later, with {behind} more of its key; the others are filed"
+        )
+        return f"{said} (last error: {error or self.last_error}). Nothing is lost; check the model or the network: {HELD_ENDS}"
+
     def next_open(self) -> Entry | None:
-        for e in self.entries.values():
-            if not e.closed:
-                return e
-        return None
+        with self.cond:
+            return min((e for e in self.entries.values() if not e.closed), key=lambda e: e.pos, default=None)
+
+    def next_turn(self, tombs: list[Entry], struck: bool) -> Entry | None:
+        """The entry to file now: the first, but one that failed waits its delay (`again`), and one whose key a purge has files to delete of
+        waits for them, each with the later ones of its key: the others do not. `struck`: it may be the model that fails, so the one
+        that failed the fewest times is tried, as the first may be the one that always will. None when all wait."""
+        if not self.errors and not tombs:
+            return self.next_open()
+        now, ready = time.monotonic(), []
+        first: dict[str, Entry] = {}
+        for e in self.open_entries():
+            until = max(self.again.get(e.id, 0.0), self.rest if e.id in self.errors else 0.0)
+            if first.setdefault(e.key, e) is e and until <= now and not any(_in_front(t, e) for t in tombs):
+                ready.append(e)
+        return min(ready, key=lambda e: self.errors.get(e.id, (0, ""))[0] if struck else 0, default=None)
 
     def notify(self) -> None:
         with self.cond:
@@ -875,6 +1100,10 @@ class Receipt:
             with hub.cond:
                 hub.cond.wait(IDLE_POLL if left is None else min(IDLE_POLL, left))
 
+    def held(self) -> str | None:
+        """The line `Hub.held` gives while this entry waits in a queue that does not move; None otherwise."""
+        return self._hub.held() if self.state in ("queued", "filing") else None
+
     def to_dict(self) -> dict[str, Any]:
         return {"id": self.id, "key": self.key, "at": self.at, "event_at": self.event_at, "state": self.state, "note": self.note}
 
@@ -898,9 +1127,10 @@ class Filer(threading.Thread):
         self.preparing = False
         self.kicked = threading.Event()  # drain: do not wait out the delay of a retry
         self.dirty = False  # entries were closed since the segments were last looked at for reuse
-        self.forget_at = 0.0  # a tombstone left pending is looked at again after this time (`time.monotonic`)
-        self.forget_tries = 0  # looks at it that did not complete it: the delay doubles, as for an entry that failed
-        self.forget_for: str | None = None  # the tombstone those looks were at: a new one starts again from no delay
+        # by the id of a tombstone, the looks at it that did not complete it (the delay doubles, as for an entry that failed), and when it
+        # is looked at again (`time.monotonic`)
+        self.looks: dict[str, tuple[int, float]] = {}
+        self.purging: set[str] = set()  # the entries whose errors are of a purge of their key: its files could not be deleted yet
         self._lot = contextlib.ExitStack()  # the session of the store the entries of a lot are filed in (`_serve`)
         self._in_lot = 0
         # the preparations made ahead (`_prefetch`), by the id of their entry: what each gives, or the error it raised
@@ -929,21 +1159,30 @@ class Filer(threading.Thread):
         the entries before them are filed: `AHEAD * cfg.concurrency` entries in all, `current` first, then the ones not tried yet (an entry
         that failed waits for its delay), at most `cfg.concurrency` at once. Each starts, in a daemon thread of its own (a close does not
         wait for it, nor does the end of the process), as soon as a slot frees, in the journal's order: also while the filer waits for a
-        slow summary at the head of the queue. With `cfg.concurrency` 1 nothing is prepared ahead, as before. A preparation writes nothing;
+        slow summary at the head of the queue. With `cfg.concurrency` 1 nothing is prepared ahead, as before. A preparation files nothing
+        (see `_adopt`);
         what it gives is taken by `Wiki._file_entry` when the entry's turn comes, and an entry that is not open any more (forgotten, filed
         by another process) has its preparation dropped: one that has not started never will. At most `AHEAD * cfg.concurrency` are kept:
         their texts and summaries."""
         slots = int(self.wiki.cfg.concurrency)
         wanted_list: list[Entry] = []
-        if slots > 1:
+        if slots > 1 and not self.hub.strikes:  # after a failure one text at a time: the model may be down
+            limit = getattr(self.wiki, "left", None)
+            cap = AHEAD * slots if limit is None else min(AHEAD * slots, limit)
             # the one being filed, unless its text is in the wiki already (`Wiki._file_entry` settles it with no model call)
-            known = current.origin is None and self.wiki.store.seen_text(current.text) is not None
+            known = (current.origin is None and self.wiki.store.seen_text(current.text) is not None) or self.wiki._held_back(current)
             if current.filed is None and not current.closed and not known:
                 wanted_list.append(current)
+            elif limit is not None:
+                cap = max(0, cap - 1)
             for e in self.hub.open_entries():
-                if len(wanted_list) >= AHEAD * slots:
+                if len(wanted_list) >= cap:
                     break
-                if e.id == current.id or e.forget is not None or e.filed is not None or e.attempts:
+                if e.id == current.id or e.forget is not None:
+                    continue
+                if e.filed is not None or e.attempts or e.id in self.hub.again or self.wiki._held_back(e):
+                    if limit is not None:
+                        cap = max(0, cap - 1)
                     continue
                 wanted_list.append(e)
         wanted = {e.id for e in wanted_list} | {current.id}
@@ -996,6 +1235,8 @@ class Filer(threading.Thread):
         writes nothing and decides nothing: an entry whose section starts first, or that is dropped, only costs the requests made."""
         from llmw2.agents.librarian import Prepared
 
+        if (limit := getattr(self.wiki, "left", None)) is not None and limit <= 1:
+            return
         current = self.hub.filing
         after = False
         for e in self.hub.open_entries():
@@ -1057,9 +1298,10 @@ class Filer(threading.Thread):
         try:
             while not self.stopping:
                 if not lease.try_acquire():
-                    self.state = "idle"
+                    self.state = "other"
                     self._sleep(LEASE_POLL)
                     continue
+                self.state = "idle"
                 try:
                     self._serve()
                 finally:
@@ -1080,8 +1322,10 @@ class Filer(threading.Thread):
             self.hub.notify()
 
     def _sleep(self, seconds: float) -> None:
-        if not self.stopping:
-            self.kicked.wait(seconds)
+        if not self.stopping and self.kicked.wait(seconds):
+            self.hub.again.clear()
+            self.hub.rest = 0.0
+            self.looks = {i: (tries, 0.0 if tries else at) for i, (tries, at) in self.looks.items()}
         self.kicked.clear()
 
     def _serve(self) -> None:
@@ -1101,31 +1345,42 @@ class Filer(threading.Thread):
             while not self.stopping:
                 try:
                     hub.refresh()
-                    entry = hub.next_open()
                     tombs = hub.forgets()
+                    # a run of the client ends at its first failure: the next one starts from the others
+                    entry = hub.next_turn(tombs, hub.strikes > 1 or self.wiki._client_filing)
+                    # by tombstone, the first entry that waits for its files
+                    behind = {t.id: next((e for e in hub.open_entries() if _in_front(t, e)), None) for t in tombs}
                 except Exception as e:  # a journal that cannot be read: said, and tried again
                     self._failed_read(e)
                     self._sleep(IDLE_POLL * 4)
                     continue
-                if tombs and tombs[0].id != self.forget_for:
-                    self.forget_for, self.forget_tries, self.forget_at = tombs[0].id, 0, 0.0
-                    if tombs[0].forget is not None and tombs[0].forget.get("journal"):  # the deletes that follow it are closed with it
-                        self.forget_at = time.monotonic() + FORGET_GROUP
-                if tombs and hub.journal.stuck is None and time.monotonic() >= self.forget_at:
+                for ident in self.purging - {e.id for e in behind.values() if e is not None}:
+                    self.purging.remove(ident)
+                    hub.errors.pop(ident, None)  # they were the purge's, not the entry's
+                now = time.monotonic()  # the deletes that follow a delete are closed with it
+                new = {t.id: (0, now + FORGET_GROUP if t.forget is not None and t.forget.get("journal") else 0.0) for t in tombs}
+                self.looks = {i: self.looks.get(i, first) for i, first in new.items()}
+                tomb = min(tombs, key=lambda t: (self.looks[t.id][1], behind[t.id] is None), default=None)
+                if tomb is not None and hub.journal.stuck is None and now >= self.looks[tomb.id][1]:
                     self._end_lot()  # the purge works on the files: the lot's session ends first
                     try:
-                        finished = self.wiki._finish_forget(tombs[0])
+                        finished = self.wiki._finish_forget(tomb)
                     except Exception as e:  # tried again later; the purge stays pending
                         self._failed_read(e)
                         finished = False
+                        if (waits := behind[tomb.id]) is not None:  # `drain`, `wait` and `held` say it
+                            self.purging.add(waits.id)
+                            self._note_error(waits, e)
                     if finished:
-                        self.forget_tries = 0
                         continue
                     # a reader holding the index, the guard of the compaction, an error: looked at again later, the filing goes on
-                    self.forget_tries += 1
-                    self.forget_at = time.monotonic() + min(RETRY_LAST, RETRY_FIRST * 2 ** (self.forget_tries - 1))
+                    tries = self.looks[tomb.id][0] + 1
+                    self.looks[tomb.id] = (tries, time.monotonic() + _delay(tries))
                 if entry is None:
                     self._end_lot()
+                    if (hub.errors or tombs) and hub.open_entries():  # each waits for its delay, or for a purge
+                        self._sleep(IDLE_POLL)
+                        continue
                     self.state = "idle"
                     if self.dirty:
                         self.dirty = False
@@ -1134,6 +1389,13 @@ class Filer(threading.Thread):
                         if not self.stopping and not hub.open_entries():
                             hub.cond.wait(IDLE_POLL)
                     continue
+                if passed := [e for e in hub.open_entries() if e.pos < entry.pos] if hub.errors or tombs else []:
+                    try:
+                        self._pass(passed)
+                    except Exception as e:  # a full disk: they are not passed
+                        self._failed_read(e)
+                        self._sleep(IDLE_POLL * 4)
+                        continue
                 if not self._in_lot:
                     self._lot.enter_context(self.wiki.store.session(keep=True))  # lots follow lots: the first keeps what it parses
                 self._in_lot += 1
@@ -1148,6 +1410,23 @@ class Filer(threading.Thread):
                     self._compact()
         finally:
             self._end_lot()
+
+    def _pass(self, entries: list[Entry]) -> None:
+        """Say in the journal, once, that a later entry is filed before these: they will be filed as arrived now, by the second in the names
+        of the raw copies, one for each key as they may be filed in another order, so the filing goes on in the second after them."""
+        now = datetime.now(UTC)
+        after: dict[str, int] = {}  # by key, the seconds from now
+        for e in entries:
+            if not e.aside:
+                at = now + timedelta(seconds=after.setdefault(e.key, len(after)))
+                said = {"id": e.id, "aside": f"{at:%Y%m%d-%H%M%S}", "n": e.attempts, "error": e.error or ""}
+                self.hub.journal.append(J.T_ATTEMPT, said, sync=False)
+        self.hub.refresh()
+        last = max(e.aside or "" for e in entries)  # said by a process that ended before it had waited, too
+        for _ in entries:  # at most a second for each: a clock set back does not stop the filing
+            if f"{(now := datetime.now(UTC)):%Y%m%d-%H%M%S}" > last:
+                break
+            time.sleep(1 - now.microsecond / 1_000_000)
 
     def _end_lot(self) -> None:
         self._lot.close()
@@ -1195,9 +1474,17 @@ class Filer(threading.Thread):
             hub.notify()
 
     def done(self, entry: Entry, moved: dict[str, str] | None = None) -> None:
-        """The `D` record of an entry; `moved` ({"note", "folder"}) when the work after the filing moved its note."""
+        """The `D` record of an entry; `moved` ({"note", "folder"}) when the work after the filing moved its note. The earlier versions of
+        its key set aside for a secret are marked first (`late`): once this entry has left the journal, one filed at the user's word would
+        pass for the newer."""
+        for e in self.hub.failed() if self.hub.failed_count() else ():
+            if e.secret and not e.late and e.key == entry.key and e.external == entry.external and e.pos < entry.pos:
+                self.hub.journal.append(J.T_ABANDON, {"id": e.id, "error": e.failed, "late": True}, sync=False)
         self.hub.journal.append(J.T_DONE, {"id": entry.id, **(moved or {})}, sync=False)
         self.hub.errors.pop(entry.id, None)
+        self.hub.again.pop(entry.id, None)
+        self.hub.failing.clear()
+        self.hub.strikes, self.hub.rest = 0, 0.0
         self.dirty = True
         self.hub.refresh()
 
@@ -1208,6 +1495,9 @@ class Filer(threading.Thread):
         hub.errors[entry.id] = (count, message)
         hub.last_error = message
         hub.error_seq += 1
+        if self.wiki._client_filing:  # a run of the client ends at its first error (`memory.drained`), with no second attempt meanwhile
+            self.wiki._filer_stopped = True
+            self.stop()
         hub.notify()
         return count, message
 
@@ -1218,7 +1508,9 @@ class Filer(threading.Thread):
         last = entry.attempts + 1 >= ATTEMPTS  # before the `A`: another thread's refresh would count it
         try:
             self.hub.journal.append(J.T_ATTEMPT, {"id": entry.id, "error": message})
-            if last:
+            if last:  # with the question on secrets still unanswered (`relay.SECRET`), no one shows its text either
+                if getattr(self.wiki.classifier, "looks", False):  # the routing's errors are of the wiki's settings, and quote none of it
+                    message = f"{HOLDS_SECRET}; {message}" if isinstance(e, StepError) and e.step == "route" else HOLDS_SECRET
                 self.hub.journal.append(J.T_ABANDON, {"id": entry.id, "error": message})
         except OSError as w:
             self._retry(entry, w)
@@ -1226,15 +1518,25 @@ class Filer(threading.Thread):
         self.hub.refresh()
 
     def _retry(self, entry: Entry, e: BaseException, *, quick: bool = False) -> None:
-        """A failure that may pass (a model, the network, a cap, a full disk): the entry stays first, and is tried again after a delay
-        that grows, which `drain` cuts short."""
+        """A failure that may pass (a model, the network, a cap, a full disk): the entry is tried again after a delay that grows, which
+        `drain` cuts short, and the others go on meanwhile; when another one fails too, with none filed in between, it is not the text:
+        all wait."""
         self.kicked.clear()  # a kick before this failure got this attempt started; only a kick after it cuts its backoff short
         count, message = self._note_error(entry, e)
         log.warning("filing entry %s failed, to be tried again: %s", entry.id, message)
         self.state = "error"
-        delay = 0.05 if quick else min(RETRY_LAST, RETRY_FIRST * 2 ** (count - 1))
         self._end_lot()  # the session holds for the whole process: an `ask` meanwhile sees the files as they are
-        self._sleep(delay)
+        if quick:
+            self._sleep(0.05)
+            return
+        hub = self.hub
+        hub.again[entry.id] = time.monotonic() + _delay(count)
+        hub.failing.add(entry.id)
+        if len(hub.failing) > 1:
+            hub.rest = hub.again[entry.id]
+        hub.strikes += count == 1
+        if hub.strikes > 1:
+            self._sleep(_delay(hub.strikes - 1))
 
 
 def carry(hub: Hub, e: Entry, *, notes_gone: bool = False) -> J.Ref:
@@ -1252,13 +1554,21 @@ def carry(hub: Hub, e: Entry, *, notes_gone: bool = False) -> J.Ref:
         if notes_gone and note and (is_remote(note) or not (hub.root / note.lstrip("/")).exists()):
             filed = {k: v for k, v in filed.items() if k not in ("note", "title")}
         state["filed"] = filed
+    if e.forget is None:
+        state["pos"] = list(e.pos)  # its place in the order of the journal
     if e.attempts:
         state["attempts"], state["error"] = e.attempts, e.error or ""
     if e.failed is not None:
         state["failed"] = e.failed
+    if e.allowed:
+        state["allowed"] = True
+    if e.late:
+        state["late"] = True
+    if e.aside:
+        state["aside"] = e.aside
     return hub.journal.append_entry(
         e.text, key=e.key, hash=e.hash, title=e.title or None, origin=e.origin, fields=e.fields, author=e.author, at=e.at,
-        event_at=e.event_at, event_day=e.event_day, id=e.id, state=state or None, sync=False,
+        event_at=e.event_at, event_day=e.event_day, external=e.external, id=e.id, state=state or None, sync=False,
         boot=list(e.boot) if e.boot is not None else None,
     )
 
@@ -1408,7 +1718,7 @@ def status(hub: Hub, root: Path) -> dict[str, Any]:
     f = hub.filer
     warnings: list[str] = []
     if f is not None and f.is_alive() and not f.stopping:
-        state = "running" if hub.filing else ("error" if f.state == "error" else "idle")
+        state = "running" if hub.filing else (f.state if f.state in ("error", "other") else "idle")
     elif open_ and not hub.nobody_files():
         state = "other"  # another process holds the lease
     else:
@@ -1430,21 +1740,32 @@ def status(hub: Hub, root: Path) -> dict[str, Any]:
         seg, at = hub.journal.stuck
         warnings.append(f"the journal is not read past byte {at} of segment {seg} (a record being written, or a fault): see check()")
     if txn.pending(root) and _lock_free(root):  # a live section has its log too: only with the lock free is it an orphan
-        warnings.append("an interrupted filing is waiting to be undone: opening the wiki for writing restores it")
+        waits = "an interrupted filing is waiting to be undone: opening the wiki for writing restores it"
+        warnings.append(txn.blocked(root) or waits)
     if state == "none" and open_:
         warnings.append(f"{len(open_)} entries are queued and no filer is running: drain() starts one")
     if state == "error" and hub.last_error:
         warnings.append(f"the filer failed and will try again: {hub.last_error}")
     if oldest is not None and oldest > 300:
         warnings.append(f"the oldest entry has waited {int(oldest)} s")
+    if held := hub.held():
+        warnings.append(held)
     failed = hub.failed_count()
-    if failed:
-        what = (
-            "remember now refuses new entries (FailedBacklog); purge(key) or forget removes individual failed entries by key"
-            if failed >= QUEUE_LIMIT
-            else "at that many remember refuses new entries; purge(key) or forget removes individual failed entries by key"
+
+    def names(entries: list[Entry]) -> str:
+        more = f"; and {len(entries) - FAILED_NAMED} more" if len(entries) > FAILED_NAMED else ""
+        return "; ".join(f"{PENDING}{e.id} ({hub.given(e)})" for e in entries[:FAILED_NAMED]) + more
+
+    aside = hub.failed() if failed else []
+    if secret := [e for e in aside if e.secret]:
+        warnings.append(f"{len(secret)} memories set aside: {names(secret)}. {SECRET_HOW}")
+    if given_up := [e for e in aside if not e.secret]:
+        warnings.append(
+            f"{len(given_up)} entries given up after {ATTEMPTS} failed attempts are in no note, are not tried again, and no search or "
+            f"answer has them: {names(given_up)}. read_note gives the text of each. {ASIDE_HOW}, or purge(\"pending:<id>\"): it takes out "
+            f"that one alone. They take {failed} of {QUEUE_LIMIT} places and {hub.backlog_bytes()[1]} of {hub.journal.segment_size // 2} "
+            "bytes of the queue: with no room left in either, remember refuses new entries (FailedBacklog)"
         )
-        warnings.append(f"{failed} entries given up (text kept in the journal) fill {failed} of {QUEUE_LIMIT} places of the queue: {what}")
     if open_ or failed:
         warnings.append(
             f"{len(open_) + failed} entries wait in the journal: before opening this wiki with llmw2 1.x, let the queue empty (queue and "

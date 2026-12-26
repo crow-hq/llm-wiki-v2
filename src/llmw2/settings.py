@@ -79,6 +79,8 @@ FIELDS: dict[str, tuple[str, ...]] = {
     "classifier_attempts": ("classifier", "attempts"),
     "classifier_state_chars": ("classifier", "state_chars"),
     "classifier_request_chars": ("classifier", "request_chars"),
+    "embedder_provider": ("embedder", "provider"),  # `setup` writes these two; the rest of the embedder is set in the file by hand
+    "embedder_model": ("embedder", "model"),
     "mcp": ("mcp",),  # "true": the server answers as an MCP memory at /mcp (the page's Memory)
     "mcp_models": ("mcp_models",),  # "client": the MCP client's models do the memory's work; "hybrid": its writer only; "": this wiki's own
 }

@@ -12,6 +12,19 @@ The wiki's on-disk format is derived from Google's [Open Knowledge Format (OKF) 
 - `raw/` holds the sources (`type: Source`), `# See also` holds the related notes, and there is one `log.md`, at the root;
 - the root holds no notes: every note is filed in a topic folder, and the first note on a new subject opens one.
 
+A raw copy is named `YYYYMMDD-HHMMSS-title.md`, the second it was saved (UTC), and its `generated.at` has microseconds. A
+`rebuild` from these copies and a `purge` keep them: a note filed again cites the same copy, so its name is when the text
+arrived, and that is the order texts are filed again in (the second of the name, then `generated.at`). Only the frontmatter of a
+copy is ever written again: `external` is added when the text is external, `removed` when the document is gone at its source (it stays
+through a `rebuild`), and `origin`, with `title` and `resource`, follows a file of a synced folder that is moved or renamed.
+
+What somebody else adds is kept when the wiki writes the file again: other keys in a note's frontmatter or in its `generated`, and
+other lines in the frontmatter of the root `index.md` (a title, a licence). A `rebuild` makes the notes anew, without their added keys.
+
+A note taken in as it was (`import_notes`) has the same form: its other properties are under `fields`, and its source says
+`steps: {name: as-notes}`, the note being the text of that raw copy, or `steps: {name: with-notes}` when it came with the sources it
+cites. By it no document is merged into the note, and `rebuild` asks first.
+
 It does not use OKF's trust and lifecycle fields (`verified`, `status`,
 `stale_after`), attested computations (§10) or the `references/` convention.
 Wikis are not checked against later OKF versions.

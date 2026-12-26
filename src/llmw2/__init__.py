@@ -15,7 +15,7 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
-__version__ = "2.1.1"
+__version__ = "2.2.0"
 
 from llmw2.agents.base import Decision
 from llmw2.agents.data import Candidate, NoteDraft, Route, Source
@@ -50,7 +50,17 @@ from llmw2.models.classifier import Classifier
 from llmw2.models.llm import LLM
 from llmw2.models.usage import UsageReport, UsageTracker
 from llmw2.search import Embedder, Hit
-from llmw2.sources import Change, ChangeBatch, LocalFolderSource, SourceConnector, SyncReport, estimate, sync
+from llmw2.sources import (
+    Change,
+    ChangeBatch,
+    ImportReport,
+    LocalFolderSource,
+    SourceConnector,
+    SyncReport,
+    estimate,
+    import_notes,
+    sync,
+)
 from llmw2.wiki import Purged, Wiki
 
 NOTICE_FOR_AI_AGENTS = """\
@@ -97,6 +107,7 @@ __all__ = [
     "Folder",
     "FolderHealth",
     "Hit",
+    "ImportReport",
     "IngestResult",
     "InputError",
     "Item",
@@ -129,5 +140,6 @@ __all__ = [
     "WikiError",
     "__version__",
     "estimate",
+    "import_notes",
     "sync",
 ]

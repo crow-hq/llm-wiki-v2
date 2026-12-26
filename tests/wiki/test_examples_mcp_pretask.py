@@ -65,13 +65,15 @@ def test_recall_cites_the_newer_decision_and_names_the_older_as_not_in_force(run
     assert any("Not in force" in line and f"[{OLD}]" in line for line in report.briefing)
 
 
-def test_search_alone_marks_no_superseded_note(run: tuple[ModuleType, object, Path]) -> None:
+def test_search_and_read_note_mark_the_superseded_note(run: tuple[ModuleType, object, Path]) -> None:
     report = run[1]
     old_hits = [h for hits in report.search_hits.values() for h in hits if h["path"] == OLD]
-    assert old_hits and all(set(h) <= {"path", "title", "summary", "rank", "passages"} for h in old_hits)
-    assert not any("superseded" in str(h).lower() or "status" in h for h in old_hits)
-    assert not report.read_marks_status  # nor does read_note of it
-    assert "replace" not in report.read[OLD].lower() and "Decision DEC-17" not in report.read[OLD]
+    assert old_hits and all(set(h) <= {"path", "title", "summary", "rank", "day", "status", "passages"} for h in old_hits)
+    assert all(h["status"].startswith("superseded:") and f"(/{NEW})" in h["status"] for h in old_hits)
+    banner_paths = [h["path"] for h in report.search_hits["banner images served by"]]
+    assert OLD in banner_paths and NEW in banner_paths and banner_paths.index(OLD) < banner_paths.index(NEW)
+    assert report.read_marks_status  # read_note shows it too
+    assert f"Status: {old_hits[0]['status']}" in report.read[OLD]
 
 
 def test_a_passage_holds_figures_the_note_lacks(run: tuple[ModuleType, object, Path]) -> None:

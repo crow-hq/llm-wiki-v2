@@ -53,7 +53,11 @@ class HttpEmbedder(HttpModel):
     kind = "embedder"
 
     def __init__(self, cfg: EmbedderConfig, usage: UsageTracker, *, client: httpx.Client | None = None) -> None:
-        super().__init__(cfg.base_url, cfg.model, usage, api_key=cfg.api_key, timeout=cfg.timeout, client=client)
+        # Ollama is up or it is not: a second to connect, once, and a search goes on by words meanwhile
+        ollama = cfg.provider == "ollama"
+        timeout = httpx.Timeout(cfg.timeout, connect=min(1.0, cfg.timeout)) if ollama else cfg.timeout
+        super().__init__(cfg.base_url, cfg.model, usage, api_key=cfg.api_key, timeout=timeout, client=client)
+        self.retry_transport = not ollama
         self.provider = cfg.provider
         self._size = BATCH  # texts per request, lowered when a call got through only with smaller requests
 

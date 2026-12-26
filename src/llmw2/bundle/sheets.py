@@ -19,6 +19,7 @@ __copyright__ = (
 import csv
 import io
 import re
+from itertools import zip_longest
 
 BRIEF_ROWS = 20  # data rows the librarian reads to write a sheet's note
 SHEET_CHARS = 20_000  # characters of CSV the researcher gives for one sheet (most sheets fit whole)
@@ -62,12 +63,13 @@ def brief(text: str) -> str:
     return f"{head}\n\nThe first {BRIEF_ROWS} rows, under the header:\n\n{fence}csv\n{shown}{fence}\n\n[… {more} more rows]\n"
 
 
-def rows_for(question: str, text: str, budget: int = SHEET_CHARS) -> str:
+def rows_for(question: str, text: str, budget: int = SHEET_CHARS, translation: str = "") -> str:
     """The rows of a sheet source a question needs, as a block for the researcher; "" for any other text.
 
     The whole sheet when it fits in `budget`. Otherwise the header, then the rows sharing the most words or
     numbers with the question (in sheet order), a line saying how many are shown, and per numeric column its
-    count, sum, minimum and maximum, so that totals are not guessed from part of the rows.
+    count, sum, minimum and maximum, so that totals are not guessed from part of the rows. With a `translation` of the question, the rows
+    closest to each are taken in turn: on the words of both together, a row with common words of one goes before the row the other names.
     """
     sheet = parse(text)
     if sheet is None:
@@ -81,11 +83,14 @@ def rows_for(question: str, text: str, budget: int = SHEET_CHARS) -> str:
         return f'Rows of the sheet "{name}" (all {len(rows) - 1}):\n\n{fence}csv\n{whole}{fence}'
     header, body = rows[0], rows[1:]
     stats = _stats(header, body)
-    wanted = _terms(question)
-    ranked = sorted(range(len(body)), key=lambda i: -len(_terms(" ".join(body[i])) & wanted))
+    held = [_terms(" ".join(row)) for row in body]
+    ranks = []
+    for wanted in map(_terms, [question, translation] if translation else [question]):
+        ranks.append(sorted((i for i, has in enumerate(held) if has & wanted), key=lambda i: -len(held[i] & wanted)))
+    turns = [i for turn in zip_longest(*ranks) for i in turn if i is not None]
     room = budget - len(_csv([header])) - len(stats) - 200
     keep: list[int] = []
-    for i in ranked:
+    for i in dict.fromkeys([*turns, *range(len(body))]):  # the rows with no word in common come last
         size = len(_csv([body[i]]))
         if size > room:
             break

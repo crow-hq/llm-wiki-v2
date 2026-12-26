@@ -12,10 +12,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from llmw2 import Wiki, WikiConfig, cli
+from llmw2.cli import ollama_models  # the real one: `no_ollama_window` takes it out of the module
 from llmw2.errors import ModelError
+from llmw2.settings import Settings
 from tests.wiki.fakes import FakeClassifier, FakeLLM
 from tests.wiki.problems import errors
 from tests.wiki.test_files import make_pdf
@@ -621,6 +624,37 @@ def test_ingest_when_a_file_has_a_title_then_the_title_names_the_source(
     assert f"resource: {source}" in raw.read_text(encoding="utf-8")
 
 
+def test_ingest_external_marks_the_source_on_all_three_paths(
+    made: list[dict[str, Any]], bundle: Path, llm: FakeLLM, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "memo.txt"
+    source.write_text("Revenue is booked on delivery.", encoding="utf-8")
+    cases = [
+        ("stdin", ["-"]),
+        ("file-title", [str(source), "--title", "Q3 memo"]),
+        ("file", [str(source)]),
+    ]
+
+    for name, argv in cases:
+        for external in (False, True):
+            target = bundle / f"{name}-{'ext' if external else 'own'}"
+            if argv[0] == "-":
+                monkeypatch.setattr(sys, "stdin", io.StringIO("Revenue is booked on delivery."))
+            script_ingest(llm)
+            flags = ["--external"] if external else []
+
+            assert run(target, "ingest", *argv, *flags) == 0
+
+            wiki = Wiki(WikiConfig(bundle=target, mode="classic"), llm=llm)
+            note = wiki.read_note(NOTE)
+            src = note.frontmatter["sources"][0]
+            raw = wiki.read_note(src["resource"]).frontmatter
+            if external:
+                assert note.external is True and src["external"] is True and raw["external"] is True
+            else:
+                assert not note.external and "external" not in src and "external" not in raw
+
+
 # -- setup as the memory of an agentic CLI, and `llmwiki2 mcp` ---------------------------------------------------
 
 
@@ -726,8 +760,8 @@ def test_mcp_serves_the_memory_over_stdio_with_the_files_of_this_computer(
     served: list[tuple[bool, str]] = []
 
     class Spy(memory.Memory):
-        def __init__(self, wiki: Any, *, local_files: bool = False) -> None:
-            super().__init__(wiki, local_files=local_files)
+        def __init__(self, wiki: Any, *, local_files: bool = False, tools: str = "") -> None:
+            super().__init__(wiki, local_files=local_files, tools=tools)
             self.server.run = lambda transport: served.append((wiki().cfg.mcp, transport))  # type: ignore[method-assign]
             served.append((local_files, "made"))
 
@@ -1060,6 +1094,59 @@ def test_setup_leaves_the_instructions_of_a_cli_alone_when_the_user_says_no(
     assert not (home / ".claude" / "CLAUDE.md").exists() and "Written in" not in capsys.readouterr().out
 
 
+def test_setup_offers_the_search_by_meaning_when_ollama_has_the_model_and_enter_leaves_it_off(
+    monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    monkeypatch.setattr(cli, "ollama_models", lambda: ["gemma4", "bge-m3"])
+    asked = answers(monkeypatch, "2", "1")  # a script's answers: not asked
+    assert cli.main(["setup"]) == 0 and len(asked) == 2 and "bge-m3" not in capsys.readouterr().out
+
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    asked = answers(monkeypatch, "2", "1", "")
+
+    assert cli.main(["setup"]) == 0
+    assert asked[-1] == "Search by meaning too? [y/N]: " and saved_settings(home) == {"mcp": "true", "mcp_models": "client"}
+    assert cli.INDEX_ONCE not in capsys.readouterr().out
+
+    answers(monkeypatch, "2", "1", "y")
+    assert cli.main(["setup"]) == 0
+    assert saved_settings(home)["embedder"] == {"provider": "ollama", "model": "bge-m3"} and Settings().config().embedder.enabled
+    assert cli.INDEX_ONCE in capsys.readouterr().out
+
+    asked = answers(monkeypatch, "2", "1")  # already on: not asked again
+    assert cli.main(["setup"]) == 0
+    assert len(asked) == 2 and saved_settings(home)["embedder"] == {"provider": "ollama", "model": "bge-m3"}
+
+
+@pytest.mark.parametrize("models", [[], ["gemma4", "embeddinggemma"]])
+def test_setup_says_nothing_of_the_search_by_meaning_without_ollama_or_without_its_model(
+    models: list[str], monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    monkeypatch.setattr(cli, "ollama_models", lambda: models)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    asked = answers(monkeypatch, "2", "1")
+
+    assert cli.main(["setup"]) == 0
+    assert len(asked) == 2 and "bge-m3" not in capsys.readouterr().out and "embedder" not in saved_settings(home)
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [({"models": [{"name": "bge-m3:latest"}, {"name": "gemma4:e4b"}]}, ["bge-m3", "gemma4"]), ({"error": "no"}, []), (None, [])],
+)
+def test_the_models_of_ollama_are_none_when_it_does_not_answer(reply: Any, expected: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    def get(url: str, timeout: float) -> httpx.Response:
+        if reply is None:
+            raise httpx.ConnectError("refused")
+        return httpx.Response(200, json=reply)
+
+    monkeypatch.setattr(cli.httpx, "get", get)
+
+    assert ollama_models() == expected
+
+
 def test_the_memory_over_stdio_says_what_to_install_when_the_mcp_extra_is_not_there(
     made: list[dict[str, Any]], bundle: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1161,6 +1248,24 @@ def test_purge_exits_3_while_some_of_the_text_is_still_in_a_file_that_a_later_lo
     assert "purge not complete yet, some of the text is still in: index, undo" in capsys.readouterr().err
 
 
+def test_a_purge_that_cannot_write_yet_exits_3_and_says_what_to_do(
+    made: list[dict[str, Any]], bundle: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2.bundle import txn
+    from llmw2.models.usage import UsageTracker
+
+    with Wiki(WikiConfig(bundle=bundle, mode="classic"), llm=FakeLLM(UsageTracker())) as wiki:
+        wiki._stop_filer()
+        wiki.remember("Revenue is booked on delivery.", key="k:revenue")
+    (bundle / txn.UNDO_FILE).write_bytes(txn._encode({"t": "swap", "p": "red"}))  # an undo log that this version cannot undo
+
+    assert run(bundle, "purge", "k:revenue", "--yes") == 3
+
+    out = capsys.readouterr()
+    assert "1 entry(ies) of the journal forgotten" in out.out
+    assert "still in: files, undo" in out.err and "It waits for this: /.llmw2/journal/undo was written by a newer version" in out.err
+
+
 def test_a_purge_of_a_key_no_raw_copy_has_exits_1(made: list[dict[str, Any]], bundle: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert run(bundle, "purge", "src:acct:none") == 1
 
@@ -1189,3 +1294,77 @@ def test_sync_estimate_with_no_history_advises_a_cap_and_with_one_gives_a_cost(
 
     assert run(bundle, "sync", str(folder), "--estimate") == 0
     assert "1 document(s) to file, about $0.02 (1 past sync(s): 4 documents" in capsys.readouterr().out
+
+
+def test_search_subprocess_prints_emoji_when_io_encoding_is_cp1252(bundle: Path, llm: FakeLLM) -> None:
+    import subprocess
+
+    llm.add("librarian/summarize", {"title": "Launch 🚀 plan", "summary": "Rocket 🔥 ready.", "body": "Ship 🚀 today."})
+    llm.add("librarian/route", {"action": "new"}).add("librarian/name_folder", FOLDER)
+    Wiki(WikiConfig(bundle=bundle, mode="classic"), llm=llm).ingest("Launch plan ready to ship.")
+
+    src = str(Path(__file__).resolve().parents[2] / "src")
+    path = os.pathsep.join(p for p in (src, os.environ.get("PYTHONPATH")) if p)
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0", "PYTHONPATH": path}
+
+    plain = subprocess.run(
+        [sys.executable, "-m", "llmwiki2", "--bundle", str(bundle), "search", "launch"],
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert plain.returncode == 0, plain.stderr.decode("utf-8", errors="replace")
+    assert "Launch 🚀 plan" in plain.stdout.decode("utf-8") and "Rocket 🔥 ready." in plain.stdout.decode("utf-8")
+
+    as_json = subprocess.run(
+        [sys.executable, "-m", "llmwiki2", "--bundle", str(bundle), "search", "launch", "--json"],
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert as_json.returncode == 0, as_json.stderr.decode("utf-8", errors="replace")
+    hits = json.loads(as_json.stdout.decode("utf-8"))
+    assert hits[0]["title"] == "Launch 🚀 plan"
+
+
+def test_configure_streams_switches_cp1252_pipes_to_utf8_and_replaces_on_ttys() -> None:
+    class TtyWrapper(io.TextIOWrapper):
+        def isatty(self) -> bool:
+            return True
+
+    pipe_buf, tty_buf, utf8_buf = io.BytesIO(), io.BytesIO(), io.BytesIO()
+    pipe = io.TextIOWrapper(pipe_buf, encoding="cp1252", newline="\n")
+    tty = TtyWrapper(tty_buf, encoding="cp1252", newline="\n")
+    utf8 = io.TextIOWrapper(utf8_buf, encoding="utf-8", errors="strict", newline="\n")
+
+    cli._configure_streams(pipe, tty, utf8, io.StringIO(), None)
+
+    assert pipe.encoding.lower() == "utf-8"
+    pipe.write("Launch 🚀\n")
+    pipe.flush()
+    assert pipe_buf.getvalue().decode("utf-8") == "Launch 🚀\n"
+
+    assert tty.encoding.lower() == "cp1252" and tty.errors == "replace"
+    tty.write(json.dumps({"title": "Launch 🚀"}, ensure_ascii=False))
+    tty.flush()
+    assert json.loads(tty_buf.getvalue().decode("cp1252")) == {"title": "Launch ?"}
+
+    assert utf8.encoding.lower() == "utf-8" and utf8.errors == "strict"
+
+
+def test_mcp_command_leaves_cp1252_stdout_untouched(
+    made: list[dict[str, Any]], bundle: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buf = io.BytesIO()
+    wrapper = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+    seen: list[tuple[str, str | None]] = []
+
+    def fake_mcp(wiki: Wiki, settings: Any = None) -> int:
+        seen.append((wrapper.encoding.lower(), wrapper.errors))
+        return 0
+
+    monkeypatch.setattr(sys, "stdout", wrapper)
+    monkeypatch.setattr(cli, "memory_stdio", fake_mcp)
+
+    assert run(bundle, "mcp") == 0
+    assert seen == [("cp1252", "strict")]

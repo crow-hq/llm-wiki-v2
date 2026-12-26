@@ -345,7 +345,49 @@ def test_writes_without_what_their_step_needs_cost_a_retry_never_the_memory(memo
     assert done.structured_content["queue"] == 0 and len(notes(bundle)) == 1 and memory._invalid == Counter()
 
 
-def test_the_invalid_replies_of_a_memory_no_longer_queued_are_not_kept(memory: Memory, bundle: Path) -> None:
+def test_a_memory_the_client_never_writes_does_not_hold_the_others(memory: Memory, wiki: Wiki, bundle: Path) -> None:
+    # ARRANGE: a client that does not write one of the three memories, the first
+    def refusing(request: dict[str, Any]) -> str:
+        return "I cannot write that." if request["kind"] != "decide" and "quillfeather" in json.dumps(request) else respond(request)
+
+    session(memory, *(("remember", {"text": given}) for given in (FIRST, SECOND, "The warehouse marigold closes at noon on Fridays.")))
+
+    # ACT: a run ends at its first failure, the next one starts from the others
+    runs = [file(memory, refusing)[0] for _ in range(2)]
+    after = wiki.status()
+    done, _ = file(memory)
+
+    # ASSERT
+    assert all(r.is_error for r in runs) and (after["queue"], after["failed"]) == (1, 0)
+    assert done.structured_content["queue"] == 0 and sum(done_ids(bundle).values()) == 3
+
+
+@pytest.fixture(params=["at once", "late"])
+def looks(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """"late": a loaded machine stops a run between its look at the status and its next wait, and the filing fails meanwhile."""
+    if request.param == "at once":
+        return
+    real = memory_module.ClientFiling.status
+
+    def status(self: Any) -> dict[str, Any]:
+        st, hub = real(self), self._journal()
+        seen, end = hub.error_seq, time.monotonic() + 10
+        while hub.error_seq == seen and time.monotonic() < end:
+            now = real(self)
+            if not now["queue"] or now["filer"] in ("error", "none", "other"):
+                break
+            time.sleep(0.01)
+        time.sleep(0.3)  # a second attempt, if one follows, is made
+        return st
+
+    monkeypatch.setattr(memory_module, "LEASE_WAIT", 0.05)
+    monkeypatch.setattr(memory_module.ClientFiling, "status", status)
+
+
+def test_the_invalid_replies_of_a_memory_no_longer_queued_are_not_kept(
+    memory: Memory, bundle: Path, monkeypatch: pytest.MonkeyPatch, looks: None
+) -> None:
+    monkeypatch.setattr(F, "RETRY_FIRST", 60.0)  # no second attempt before the run sees the first failure, also on a loaded machine
     # ARRANGE: a memory whose writes were not what was asked, then forgotten
     (kept,) = session(memory, ("remember", {"text": FIRST}))
     file(memory, bad)
@@ -367,7 +409,7 @@ def test_the_invalid_replies_of_a_memory_no_longer_queued_are_not_kept(memory: M
 
 
 def test_a_step_error_of_the_wikis_side_in_hybrid_counts_as_the_memorys_attempt(
-    bundle: Path, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch
+    bundle: Path, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch, looks: None
 ) -> None:
     # ARRANGE: hybrid with the wiki's classifier, and a routing that fails on the wiki's side
     def broken(*_: Any) -> Any:
@@ -629,3 +671,97 @@ def test_a_memory_filed_by_a_process_with_the_wikis_own_models_ends_the_job_with
     # ASSERT
     assert done.structured_content["status"] == "done" and asked == []
     assert open_entries(bundle) == [] and len(notes(bundle)) == 1
+
+
+# -- a note the client says is not changed ---------------------------------------------------------------------------------
+
+
+def test_the_note_a_memory_changes_gets_its_arc_when_the_client_puts_the_others_options_all_at_zero(memory: Memory, bundle: Path) -> None:
+    # ARRANGE: two notes share a code with the new memory, which changes the first; asked how it changes the second, a model puts
+    # every option at 0. That made the whole reply unusable: the arc was lost, and the match and the links were asked again
+    asked: list[str] = []
+
+    def answer(request: dict[str, Any]) -> str:
+        if request["kind"] != "decide":
+            if request["step"] == "librarian/name_folder":
+                return client(request)
+            title, body = next((t, b) for t, b in texts.items() if b in request["prompt"])
+            return json.dumps({"title": title, "summary": f"{title}, in short.", "tags": [], "body": body})
+        asked.append(request["step"])
+        questions = json.loads(request["prompt"].split("<questions>\n", 1)[1].split("\n</questions>", 1)[0])
+        given = json.loads(client(request))["answers"]
+        changed = {k[1:] for k, q in questions.items() if k[0] == "u" and "Retry limit" in q["instructions"]}
+        for key, q in questions.items():
+            if q["type"] == "noul":
+                given[key] = float(key[0] == "u" and key[1:] in changed)
+            elif key[0] == "v":
+                given[key] = {o: float(key[1:] in changed and i == 0) for i, o in enumerate(q["criteria"])}
+        return json.dumps({"answers": given})
+
+    texts = {
+        "New limit": "The retry limit of the gateway ZK-4471 is now 5.",
+        "Retry limit": "The retry limit of the gateway ZK-4471 is 3.",
+        "Audit log": "The audit log of the gateway ZK-4471 is kept 30 days.",
+        "Terms": FIRST,
+        "Courier": SECOND,
+    }
+    session(memory, *(("remember", {"text": t}) for t in list(texts.values())[1:]))
+    file(memory, answer)
+    session(memory, ("remember", {"text": texts["New limit"]}))
+    asked.clear()
+
+    # ACT
+    done, requests = file(memory, answer)
+
+    # ASSERT: one arc, on the note it changes, from the answers of the one match request
+    arcs = {n.stem: "changed_by:" in n.read_text(encoding="utf-8") for n in notes(bundle)}
+    assert done.structured_content["queue"] == 0
+    assert arcs == {"retry-limit": True, "audit-log": False, "terms": False, "courier": False, "new-limit": False}
+    assert asked.count("match+relate") == 1 and "relate" not in asked
+    assert "librarian/find_match" not in [r["step"] for r in requests]
+
+
+def test_a_forget_while_an_interrupted_write_cannot_be_undone_is_kept_and_says_so(memory: Memory, wiki: Wiki, bundle: Path) -> None:
+    from llmw2.bundle import txn
+
+    kept = session(memory, ("remember", {"text": FIRST, "key": "supplier"}), ("remember", {"text": SECOND, "key": "courier"}))
+    (bundle / txn.UNDO_FILE).write_bytes(txn._encode({"t": "swap", "p": "red"}))  # an undo log that this version cannot undo
+    by_key, by_id, found = session(
+        memory,
+        ("forget", {"key": "supplier", "confirm": True}),
+        ("forget", {"id": kept[1].structured_content["id"], "confirm": True}),
+        ("search", {"query": "quillfeather larkspur"}),
+    )
+    for result in (by_key, by_id):
+        done = result.structured_content.get("result", result.structured_content)
+        assert not result.is_error and "files" in done["pending"] and "newer version" in done["held"]
+    assert "pending:" not in text(found)
+
+
+def test_the_writer_of_a_server_ends_without_asking_its_models(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    """A purge cut before its files, of a note that holds another memory: nobody answers the writer's models, so it is left to the filer."""
+    seeded, _ = make(bundle)
+    seeded.remember("topic: birds-1\nthe purple falcon lands.", key="k:falcon")
+    seeded.remember("topic: birds-1\nthe amber heron leaves.", key="k:heron")
+    seeded.drain(30)
+    assert len(notes(bundle)) == 1
+    seeded._stop_filer()
+    seeded._journal().journal.append_entry("", state={"forget": {"kh": F.key_hash("k:falcon")}})
+    wiki = client_wiki(bundle, llm, classifier)
+    memory = Memory(lambda: wiki)
+    memory.writer(wiki).receipt("none")  # it reads the journal
+    asked = time.monotonic()
+
+    memory.close()
+
+    assert time.monotonic() - asked < 30  # not `PATIENCE`
+    assert "amber heron" in notes(bundle)[0].read_text(encoding="utf-8")
+    seeded._filer_stopped = False
+    seeded._start_filer()
+    while seeded._journal().forgets() and time.monotonic() - asked < 60:
+        time.sleep(0.02)
+        seeded._journal().refresh()
+    left = "".join(p.read_text(encoding="utf-8") for p in notes(bundle))
+    assert "amber heron" in left and "purple falcon" not in left
+    wiki.close()
+    seeded.close()

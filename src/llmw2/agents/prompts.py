@@ -22,6 +22,7 @@ from importlib import resources
 from pathlib import Path
 
 _PLACEHOLDER = re.compile(r"\{\{\s*([\w/]+)\s*\}\}")
+_CLOSING = re.compile(r"</([a-z]+)>")
 _HEADER = re.compile(r"\A<!--.*?-->\r?\n", re.DOTALL)
 _PACKAGE = resources.files("llmw2.agents") / "prompts"
 # the templates only some configurations read: not in `fingerprint`, so the hash of the others stays what it was; `decision_hash` takes
@@ -29,6 +30,14 @@ _PACKAGE = resources.files("llmw2.agents") / "prompts"
 ANSWER_REASON = "researcher/answer_reason"  # `answer_reasoning`: put after the answer's template
 UPDATE = "classifier/update"  # CROW: what the match asks about the notes a new document may change (`agents.arcs`)
 OPTIONAL = frozenset({ANSWER_REASON, UPDATE})
+
+
+def free_tag(tag: str, text: str) -> str:
+    """`tag`, or `tag-2`, `tag-3`… when `text` closes it: the first one `text` does not close."""
+    n, free = 1, tag
+    while re.search(rf"<\s*/\s*{free}\s*>", text, re.IGNORECASE):
+        n, free = n + 1, f"{tag}-{n + 1}"
+    return free
 
 
 class Prompts:
@@ -53,7 +62,17 @@ class Prompts:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
 
     def render(self, name: str, /, **values: object) -> str:
-        """Fill `{{var}}` from `values` and `{{shared/x}}` from shared fragments; a missing value raises."""
+        """Fill `{{var}}` from `values` and `{{shared/x}}` from shared fragments; a missing value raises.
+
+        A value that closes a tag of the prompt (a text with "</source>" in it) would end it early, and what follows would read as the
+        prompt's own: the prompt's tag takes another name then (`free_tag`), and the value stays as it is.
+        """
+        template = self.load(name)
+        if tags := set(_CLOSING.findall(template)):
+            used = "\n".join(str(values[key]) for key in self.placeholders(name) & values.keys())
+            for tag in tags:
+                if (free := free_tag(tag, used)) != tag:
+                    template = re.sub(rf"<(/?){tag}>", rf"<\g<1>{free}>", template)
 
         def fill(match: re.Match[str]) -> str:
             key = match.group(1)
@@ -63,7 +82,7 @@ class Prompts:
                 raise KeyError(f"prompt {name!r} needs {{{{{key}}}}}")
             return str(values[key])
 
-        return _PLACEHOLDER.sub(fill, self.load(name)).strip()
+        return _PLACEHOLDER.sub(fill, template).strip()
 
     def render_sections(self, name: str, /, **values: object) -> dict[str, str]:
         """Split a rendered prompt on `## <key>` headings: {"instructions": …, "Here": …}.

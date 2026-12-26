@@ -23,6 +23,7 @@ __copyright__ = (
 
 import codecs
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -64,6 +65,12 @@ if hasattr(yaml, "CSafeLoader"):  # libyaml's parser: the same events, many time
     _FRONTMATTER_LOADER: type = _FastLoader
 else:
     _FRONTMATTER_LOADER = _Loader
+
+_AS_WRITTEN: type = getattr(yaml, "CBaseLoader", yaml.BaseLoader)  # every value as the text written: `12:30` and `yes` stay so
+# A few thousand values one in another overflow the stack of libyaml, which ends the process; the pure-Python parser raises instead.
+# A block that may hold as many goes to that one: "[" and "{" past _MANY, "- - - …" on one line, a line that far to the right.
+_MANY = 1_000
+_NESTED = re.compile(rf"(?:[-?][ \t]+){{50}}|^[ \t]{{{_MANY}}}", re.MULTILINE)
 
 
 if sys.platform == "win32":
@@ -156,7 +163,8 @@ class OKFDocument:
         return cls.parse(text.replace("\r\n", "\n").replace("\r", "\n"))  # the line ends `read_text` turned into "\n"
 
     @classmethod
-    def parse(cls, text: str) -> OKFDocument:
+    def parse(cls, text: str, *, as_written: bool = False) -> OKFDocument:
+        """The document of a text. `as_written`: each value of the frontmatter is the text written there, no number and no yes or no."""
         text = text.removeprefix("\ufeff")  # an editor's byte order mark would hide the frontmatter
         lines = text.split("\n")  # not splitlines(): a form feed or U+2028 in the body is text, not a line break
         if lines[0].strip() != DELIMITER:
@@ -165,9 +173,13 @@ class OKFDocument:
         end = next((i for i in range(1, len(lines)) if lines[i].rstrip() == DELIMITER), None)
         if end is None:
             raise OKFDocumentError("Unterminated YAML frontmatter block")
+        block = "\n".join(lines[1:end])
+        loader = _AS_WRITTEN if as_written else _FRONTMATTER_LOADER
+        if block.count("[") + block.count("{") > _MANY or _NESTED.search(block):
+            loader = yaml.BaseLoader if as_written else _Loader
         try:
-            frontmatter = yaml.load("\n".join(lines[1:end]), Loader=_FRONTMATTER_LOADER) or {}
-        except yaml.YAMLError as e:
+            frontmatter = yaml.load(block, Loader=loader) or {}
+        except (yaml.YAMLError, ValueError, RecursionError) as e:  # ValueError: a number of thousands of digits
             raise OKFDocumentError(f"Invalid YAML in frontmatter: {e}") from e
         if not isinstance(frontmatter, dict):
             raise OKFDocumentError("Frontmatter must be a YAML mapping")

@@ -388,6 +388,24 @@ def restored(body: str, source_text: str) -> str:
     return body
 
 
+def plain(text: str) -> str:
+    """The words of a text as `values` and `has` compare them: no marks of Markdown, one space, no capitals."""
+    return re.sub(r"\s+", " ", re.sub(r"[*`_>#]", "", text)).casefold()
+
+
+def values(answer: str) -> set[str]:
+    """What an answer gives as a value: its words with a digit and its addresses, else the whole of it when it is six words at most."""
+    answer = re.sub(r"\[[^\]\s]*\.md\]", " ", answer)
+    words = (w.strip(".,;:!?()[]\"'`*").casefold() for w in answer.split())
+    whole = plain(answer).strip(" .")
+    return {w for w in words if re.search(r"\d", w) or "://" in w} or ({whole} if whole and len(whole.split()) <= 6 else set())
+
+
+def has(text: str, value: str) -> bool:
+    """Whether a `plain` text has the value, as whole words and written the same way."""
+    return re.search(rf"(?<!\w){re.escape(value)}(?!\w)", text) is not None
+
+
 _SECTION = re.compile(r"^(?=#{1,6}\s)", re.MULTILINE)
 
 

@@ -29,6 +29,11 @@ class Source:
     file_name: str | None = None  # the file it was read from, when `title` is only made from that name
     event_at: str | None = None  # when the thing it tells of happened (see `llmw2.bundle.origin.format_at`); kept in the raw copy
     event_day: str | None = None  # its day where it happened (`llmw2.bundle.origin.format_day`); kept in the raw copy too
+    external: bool = False  # declared by whoever gave it: words the user neither said nor wrote (`Wiki.remember`)
+    author: str | None = None  # who gave it, when it is filed again from its raw copy; None: the author in force
+    copy: str | None = None  # the raw copy of this wiki it is filed again from ("/raw/…"): its note cites that one
+    arrived: str | None = None  # "YYYYMMDD-HHMMSS", for one that later texts were filed before (`Filer._pass`): the time it counts as given
+    before: str | None = None  # what an earlier version read of the same file: filed as that, it is unchanged
 
     @property
     def label(self) -> str:

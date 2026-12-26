@@ -35,7 +35,7 @@ from llmw2.agents.steps_classic import (
 )
 from llmw2.bundle.document import OKFDocument
 from llmw2.bundle.store import ARCHIVE_DIR, body_hash
-from llmw2.bundle.tree import Note, is_raw
+from llmw2.bundle.tree import Note, earlier, is_raw, note_sources
 from llmw2.errors import ModelError
 
 if TYPE_CHECKING:
@@ -315,8 +315,9 @@ def kept_sentences(ctx: StepContext, old_body: str, source_text: str, new_body: 
                 return False
 
         with ThreadPoolExecutor(max_workers=KEPT_WORKERS) as pool:  # each in a copy of the context: the usage spans and the cap follow
-            kept_flags = pool.map(lambda s: contextvars.copy_context().run(still, s), candidates)
-            candidates = [s for s, keep in zip(candidates, kept_flags, strict=True) if keep]
+            asked = [pool.submit(contextvars.copy_context().run, still, s) for s in candidates]
+        # read once every one has been made: `map` would cancel the others at the first `ahead.Unanswered`
+        candidates = [s for s, keep in zip(candidates, asked, strict=True) if keep.result()]
     kept: list[str] = []
     used = 0
     for sentence in candidates:
@@ -325,6 +326,16 @@ def kept_sentences(ctx: StepContext, old_body: str, source_text: str, new_body: 
         kept.append(sentence)
         used += len(sentence)
     return kept
+
+
+def late(note: Note, source: Source) -> bool:
+    """Whether the note holds a source of a later day than `source`."""
+    mine = {"event_day": source.event_day, "event_at": source.event_at}
+    return any(earlier(mine, s) for s in note_sources(note.frontmatter))
+
+
+def unchanged(note: Note) -> NoteDraft:
+    return NoteDraft(title=note.title, summary=note.summary, tags=note.tags, body=note.main_body())
 
 
 def revise(ctx: StepContext, note: Note, source: Source, *, section: bool = False) -> NoteDraft | None:
@@ -339,6 +350,9 @@ def revise(ctx: StepContext, note: Note, source: Source, *, section: bool = Fals
     found = same_document(ctx, note, source, section=section)
     if found is None:
         return None
+    if late(note, source):  # the note holds a later version of this document already: the text is kept and cited, and nothing is rewritten
+        ctx.decide("revise", "code", "kept: the source is of an earlier day than the note")
+        return unchanged(note)
     _, old = found
     body = cand.body.rstrip()
     if changes := changes_section(old, source.text):
