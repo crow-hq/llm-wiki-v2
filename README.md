@@ -23,7 +23,7 @@
 | I want… | Start with | Go to |
 |---|---|---|
 | A company or professional brain over my documents | `uvx llmwiki2 demo` | [Company and professional brain](#company-and-professional-brain) |
-| One memory for Claude Code, Codex or my own agents | `uv tool install "llmwiki2[mcp]"` then `llmwiki2 setup` | [Agentic memory](#agentic-memory) |
+| One memory for all my projects, shared by Claude Code, Codex or my own agents | `uv tool install "llmwiki2[mcp]"` then `llmwiki2 setup` | [Agentic memory](#agentic-memory) |
 | A robot's memory that outlives its process | `llmwiki2 mcp` | [Robotic brain](#robotic-brain) <sub>preview</sub> |
 | To build and calibrate my own brain in Python | `pip install llmwiki2`, then `import llmw2` | [Build on it](#build-on-it) |
 | A personal brain, with no code | | [Crow, the desktop app](https://crowllmwiki.com/) |
@@ -225,6 +225,9 @@ hybrid choice, with a small classifier, is quicker). Then talk to it in any lang
 
 - **One brain for all of them.** Agents and sessions share one folder on a machine, or one server over HTTP; every agent finds
   what the others remembered, also before it is filed.
+- **All your projects in it.** Label what you save with its project and ask within that project: notes of two projects are never merged, and
+  one customer's contract does not come up for another. Leave the label out to look everywhere.
+  [How to set it up](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/memory.md#one-memory-for-several-projects).
 - **Forget means gone.** `forget` takes a memory out for good, with the notes written from it: in our runs, once the background filer had finished, 0 bytes of the
   forgotten text were left in any file of the folder.
 - **Readable, so fixable.** A memory is merged into the note on its subject, in a folder that says what it holds, and every
