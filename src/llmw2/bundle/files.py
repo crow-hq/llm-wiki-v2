@@ -17,6 +17,7 @@ from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
 from llmw2.bundle import formats
+from llmw2.bundle.keys import masked
 from llmw2.bundle.sheets import sheet_text
 from llmw2.errors import InputError
 
@@ -56,8 +57,13 @@ def html_as_it_was(data: bytes, filename: str) -> str | None:
 
 def _printable(text: str) -> str:
     """`text` with each lone surrogate (a reader can pass one on from a broken file) replaced, so that it can be written as UTF-8, and
-    without what nobody sees (`visible`)."""
-    return visible(_SURROGATES.sub("\ufffd", text))
+    without what nobody sees or no one should (`clean`)."""
+    return clean(_SURROGATES.sub("\ufffd", text))
+
+
+def clean(text: str) -> str:
+    """`text` as the wiki takes it in and as the memory's tools give it: what no screen shows left out, and the keys in it masked."""
+    return masked(visible(text))
 
 
 def visible(text: str) -> str:

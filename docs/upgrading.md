@@ -101,6 +101,9 @@ goes: a document filed before is still followed. If `.gitignore` hides notes you
 over the new [size limits](configuration.md) and HTML pages with no text, which are errors now; the sync may also say which types of file
 it does not read.
 
+Keys with a known form are [masked](wiki/memory.md#secrets) in what comes in and in what the memory's tools give: there is nothing to turn on.
+A document that holds one, filed by 2.1, is filed again without it the next time its file changes. The copies on the disk from before still have it.
+
 `OKF_SECRET_CHECK` is new and off: nothing changes unless you turn it on. Memories saved by 2.1 and still queued are asked about too. If
 you go back to 2.1, first `forget` what was [set aside for a secret](wiki/memory.md#secrets) or have it filed.
 

@@ -241,6 +241,14 @@ the wiki's own models. Between two processes on one wiki, the one that holds the
 The memory asks the client's model never to store keys, passwords or tokens. That is a request, not a barrier: keep secrets in a
 password manager and out of the conversation.
 
+The code does one thing by itself, always, with no model: a key whose form says what it is becomes `[masked]` before the text is saved
+or read by one of the wiki's models, and in all that the memory's tools give, also from the notes you have. It knows the keys that start as those
+of some thirty services do (`sk-…`, `ghp_…`, `AKIA…`), private keys, signed tokens, the password in an address
+(`postgres://anna:[masked]@host`), in a `curl -u` and in a link's `?api_key=`. The start of the key stays, so you know whose it was. This
+holds for memories, documents, synced folders and imported notes; the files you give are not changed. It does not see a password written
+in plain words ("the login is sunflower"), a PIN, or a key of a form it does not know, and what an earlier version saved stays on the disk as it is.
+The model that wrote the memory has seen the key all the same: change it.
+
 With `OKF_SECRET_CHECK=true` and the client's models (`client`), there is a second look when a memory is filed. The request that asks
 for its folder also asks whether the text holds the value of a password, a PIN, a code or a key: about 200 characters more, and no
 request more. A yes sets the memory aside: it is in no note and no longer in `search`. The reply of the filing job, `status` and

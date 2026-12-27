@@ -69,6 +69,11 @@ and with no model call: a few seconds on a large wiki. See [Upgrading](docs/upgr
   among the notes a search found, with the day, and the arcs inside one note; `GET /tree` and `GET /note` give it as `state`.
 - `at` (an ISO 8601 datetime with offset, or `YYYY-MM-DD` for 12:00 UTC) on the MCP tools `remember` and `remember_file`, `POST /ingest`,
   `POST /upload` and `llmwiki2 ingest --at` says when the fact happened. It is kept as `event_at` and `event_day`.
+- Keys are masked. A key whose form says what it is (the start that some thirty services give theirs, a private key, a signed token, the
+  password in an address, in a `curl -u` or in a link) becomes `[masked]` before a text is saved or read by one of the wiki's models: memories,
+  documents, synced folders, imported notes. The code does it, always, with no option and no model call. So does what the memory's tools
+  give, also from the notes you have. A password in plain words, a PIN or a key of another form is not seen:
+  [Secrets](docs/wiki/memory.md#secrets).
 - `OKF_SECRET_CHECK=true`, off by default, with the client's models: the request for the folder of a memory also asks whether its text
   holds a password, a code or a key. One that seems to is set aside instead of filed, and what says so gives its id and never its text;
   one reply files a false alarm. It reduces the secrets left in the notes and does not protect from them:

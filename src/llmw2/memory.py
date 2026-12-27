@@ -88,7 +88,7 @@ from llmw2.agents.researcher import Answer
 from llmw2.batch import BatchReport, deviations
 from llmw2.bundle import journal as J
 from llmw2.bundle import txn
-from llmw2.bundle.files import extract_text, visible
+from llmw2.bundle.files import clean, extract_text
 from llmw2.bundle.origin import parse_at
 from llmw2.errors import (
     ConfigError,
@@ -212,13 +212,13 @@ NO_LIFESPAN = "the memory needs the server's lifespan: run the wiki's app itself
 
 
 def seen(value: Any) -> Any:
-    """The result of a tool, its texts without the characters that no person would see (`files.visible`): also those of a note filed
+    """The result of a tool, its texts without keys and the characters that no person would see (`files.clean`): also those of a note filed
     before they were taken out, or written by hand."""
     if isinstance(value, dict):
         return {k: seen(v) for k, v in value.items()}
     if isinstance(value, list):
         return [seen(v) for v in value]
-    return visible(value) if isinstance(value, str) else value
+    return clean(value) if isinstance(value, str) else value
 
 
 class Server(MCPServer):
@@ -253,7 +253,7 @@ class Server(MCPServer):
             return out
         for part in out.content:
             if isinstance(part, TextContent):
-                part.text = visible(part.text)
+                part.text = clean(part.text)
         if out.structured_content is not None:
             out.structured_content = seen(out.structured_content)
         tool = self._tool_manager.get_tool(name)

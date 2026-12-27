@@ -244,7 +244,8 @@ itself; whoever calls it can. A sync that finds a document unchanged does not fi
 
 One limit: if an agent saves back, as its own text, an answer that cites an external note, the mark is lost.
 
-Two more things are done for every text, declared or not. The characters that no screen shows and a model reads are left out of what comes
+Three more things are done for every text, declared or not. A key whose form says what it is becomes `[masked]`
+([Secrets](../wiki/memory.md#secrets)). The characters that no screen shows and a model reads are left out of what comes
 in, and of what the MCP tools give: the letters of the Unicode tags (but in a flag), three or more characters of no width in a row, the
 marks that show a text in reverse. And the text that a web page or a Word document hides is marked `[hidden on the page]`
 ([HTML pages](steps.md#html-pages)), so that the model that writes the note can say so: in our trial the notes that gave a hidden false

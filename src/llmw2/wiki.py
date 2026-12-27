@@ -82,7 +82,7 @@ from llmw2.bundle import journal as J
 from llmw2.bundle import txn
 from llmw2.bundle.check import Problem, check
 from llmw2.bundle.filelock import FileLock, WaitBudget
-from llmw2.bundle.files import html_as_it_was, is_spreadsheet, sheet_sources, title_of, visible
+from llmw2.bundle.files import clean, html_as_it_was, is_spreadsheet, sheet_sources, title_of
 from llmw2.bundle.origin import Origin, OriginRecord, content_hash, format_at, format_day
 from llmw2.bundle.proposals import CONFIRMED, DISMISSED, OPEN, Proposal, notes_count, read_proposals, write_proposals
 from llmw2.bundle.store import CACHE_FILE, Deleted, LockBusy, WikiStore, authored, current_author, raw_sources
@@ -623,7 +623,7 @@ class Wiki:
             raise WikiError("this wiki is closed")
         if not isinstance(text, str) or not text.strip():
             raise InputError("nothing to remember: the text is empty")
-        text = visible(text)
+        text = clean(text)
         fields = dict(fields or {})
         try:
             said = json.loads(json.dumps(fields))
@@ -989,7 +989,7 @@ class Wiki:
         In CROW mode, a document that makes a folder hold `SPLIT_AT` direct notes or more (and a new multiple of it
         since the last attempt) is followed by one attempt to split that folder (see `_split`).
         """
-        given = Source(visible(text), title, resource, origin, dict(fields or {}), external=external)
+        given = Source(clean(text), title, resource, origin, dict(fields or {}), external=external)
         return self._ingest(_when(at)(lambda ctx: self._not_purged(given)))
 
     @by_author
@@ -1400,7 +1400,7 @@ class Wiki:
         def source(ctx: StepContext) -> Source:
             before = None
             if item.text is not None:
-                text = item.text
+                text = item.text if isinstance(item, _Copy) else clean(item.text)  # a copy is filed again as it is
             else:
                 data = item.data
                 if data is None:
