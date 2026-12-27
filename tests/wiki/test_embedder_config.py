@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from llmw2 import Wiki, WikiConfig
 from llmw2.config import EmbedderConfig
 from llmw2.errors import ModelError
-from llmw2.models.embedder import BATCH, BATCH_CHARS, HttpEmbedder
+from llmw2.models.embedder import BATCH, BATCH_CHARS, OLLAMA_WINDOW, HttpEmbedder
 from llmw2.models.usage import UsageTracker
 from tests.wiki.fakes import FakeLLM
 
@@ -180,6 +180,31 @@ def test_a_refusal_that_is_not_about_size_is_not_halved(provider: str, status: i
         HttpEmbedder(cfg, UsageTracker(), client=client)(["a", "b", "c", "d"])
 
     assert len(seen) == 1 and "single text" not in str(caught.value)
+
+
+def test_a_text_that_ollama_refuses_for_its_length_goes_again_with_a_wider_batch_and_so_do_the_next_ones() -> None:
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent = json.loads(request.content)
+        if "options" not in sent and any(len(t) > 5 for t in sent["input"]):
+            return httpx.Response(413, json={"error": "the input length exceeds the context length"})
+        return ollama_reply(request)
+
+    client, seen = serve(reply)
+    embed = HttpEmbedder(EmbedderConfig(provider="ollama", model="m", base_url="http://emb.test"), UsageTracker(), client=client)
+
+    assert embed(["ab"]) == [[2.0, 1.0]] and embed(["ab", "a long one"]) == [[2.0, 1.0], [10.0, 1.0]] and embed(["c"]) == [[1.0, 1.0]]
+
+    options = [json.loads(r.content).get("options") for r in seen]
+    assert options == [None, None, OLLAMA_WINDOW, OLLAMA_WINDOW]
+
+
+def test_ollama_that_refuses_a_text_with_the_wider_batch_too_is_asked_no_more() -> None:
+    client, seen = serve(lambda r: httpx.Response(413, json={"error": "the input length exceeds the context length"}))
+    embed = HttpEmbedder(EmbedderConfig(provider="ollama", model="m", base_url="http://emb.test"), UsageTracker(), client=client)
+
+    with pytest.raises(ModelError, match="context length"):
+        embed(["a long one"])
+    assert len(seen) == 2
 
 
 def test_ollama_has_no_character_budget() -> None:

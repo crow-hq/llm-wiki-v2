@@ -51,9 +51,10 @@ from llmw2.errors import ConfigError, InputError, ModelError
 from llmw2.logo import show_logo
 from llmw2.models.classifier import Classifier, probe_config
 from llmw2.models.classifier import probe as probe_classifier
-from llmw2.models.embedder import HttpEmbedder
+from llmw2.models.embedder import OLLAMA_WINDOW, HttpEmbedder
 from llmw2.models.llm import probe
 from llmw2.models.usage import UsageTracker
+from llmw2.search import EMBED_BODY_CHARS
 from llmw2.settings import Settings, default_bundle, mask, ready, tilde
 from llmw2.sources import LocalFolderSource, SyncReport, documents, estimate, import_notes, sync
 from llmw2.sources.ignore import TAKE_BACK
@@ -388,7 +389,6 @@ EMBEDDER_PREFIXES = {
     "qwen3-embedding": ("Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:", ""),
     "nomic-embed-text": ("search_query: ", "search_document: "),
 }
-EMBEDDER_TOKENS = 8192  # what Ollama reads of a text with a .gguf file given to setup, or less if the model reads less
 WORDS_ONLY = "The search stays by words: run setup again to turn this on later."
 INDEX_ONCE = "Search by meaning is on. Run once, so that no search waits for the notes to be read: llmwiki2 index"
 # The lines an agentic CLI reads at every session, so it calls the memory when the user speaks in plain words.
@@ -482,7 +482,7 @@ def _embedder_at(said: str, models: list[str]) -> dict[str, str] | None:
     name = f"llmwiki2-{slugify(path.stem)}"
     with tempfile.TemporaryDirectory() as folder:
         recipe = Path(folder) / "Modelfile"
-        recipe.write_text(f"FROM {path}\nPARAMETER num_ctx {EMBEDDER_TOKENS}\n", encoding="utf-8")
+        recipe.write_text(f"FROM {path}\n" + "".join(f"PARAMETER {k} {v}\n" for k, v in OLLAMA_WINDOW.items()), encoding="utf-8")
         made = _ollama("create", name, "-f", str(recipe))
     return _with_prefixes({"embedder_provider": "ollama", "embedder_model": name}) if made else None
 
@@ -504,12 +504,12 @@ def _ollama(*args: str) -> bool:
 
 
 def _embedder_answers(settings: Settings, changes: dict[str, str]) -> bool:
-    """Test the embedder with a short text and one longer than most models read, as a note may be."""
+    """Test the embedder with texts from a few words to the longest that a note gives it."""
     _, cfg = settings.apply(changes)
     print(f"Testing {cfg.embedder.model} … ", end="", flush=True)
     ask = build_embedder(cfg)
     try:
-        ask(["A short note.", "A long note. " * 3000])
+        ask([("A long note. " * 2000)[:n] for n in (13, EMBED_BODY_CHARS // 2, EMBED_BODY_CHARS)])
         print("OK")
         return True
     except ModelError as e:

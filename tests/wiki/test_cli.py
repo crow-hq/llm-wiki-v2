@@ -1175,7 +1175,7 @@ def test_setup_takes_a_gguf_file_of_the_user(monkeypatch: pytest.MonkeyPatch, ho
 
     kept = saved_settings(home)["embedder"]
     assert ollama.ran[0][:3] == ["ollama", "create", kept["model"]] and kept["model"].startswith("llmwiki2-qwen3-embedding-0")
-    assert ollama.recipe == f"FROM {file.resolve()}\nPARAMETER num_ctx {cli.EMBEDDER_TOKENS}\n"
+    assert ollama.recipe == f"FROM {file.resolve()}\nPARAMETER num_ctx 8192\nPARAMETER num_batch 8192\n"
     assert kept["query_prefix"].endswith("\nQuery:") and "document_prefix" not in kept
 
 

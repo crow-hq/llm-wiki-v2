@@ -181,6 +181,8 @@ and with no model call: a few seconds on a large wiki. See [Upgrading](docs/upgr
 
 ### Fixed
 
+- With some embedders, Ollama refused a note dense in tokens (a table, code, some alphabets) instead of cutting it, and that one note left the
+  whole wiki searched by words. The request now goes again with a wider batch.
 - Filing a memory in a wiki of thousands of notes did two things again for every note each time: it made the path of its file and, past
   4096 notes, read the titles of its sources. Both are now done once.
 - Searches that arrive while the passages' index is behind the raw folder no longer split the same copies and list the same folder each on
