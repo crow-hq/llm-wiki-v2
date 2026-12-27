@@ -195,6 +195,10 @@ a block with one begins with `[hidden on the page]` when its own tag hides it: t
 is not marked, and a page written on purpose can end the mark early: it is a help, not a barrier. In a Word document the mark is on what is formatted as hidden text. For pages that others wrote use `external=True`, which
 keeps them apart from the user's own notes.
 
+On the 181 web pages of the [article extraction benchmark](https://github.com/scrapinghub/article-extraction-benchmark) the text has 1.80
+million characters and the source 31.3 million, 17.4 times as many; the median page shrinks 13.4 times. Of the 136,505 words of the articles 2 are
+lost. About half of the words that are read are not the article's: menus, footers, other titles of the page.
+
 Menus and footers stay as well: in doubt no text is lost. To have the article alone, give the job to a package made for it.
 With [trafilatura](https://trafilatura.readthedocs.io) (it is not a dependency: install it yourself):
 

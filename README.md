@@ -71,6 +71,8 @@ recording of the guided voyage, which plays answers recorded beforehand and call
 
 ## New in 2.2
 
+- **One memory for all your projects.** Label what you save with its project and ask within that project, from any agent.
+  [How to set it up](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/memory.md#one-memory-for-several-projects).
 - **Other people's texts can't change your notes.** A web page or a mail can hide orders for your AI. Saved as `external`, which
   the memory's instructions ask of the agent, such a text is kept apart by the code, not by a model: it is never merged into your notes,
   never revises one and never marks one as replaced. In our test with hostile texts 0 of 92 notes changed, against 58 with 2.1.1.
@@ -81,8 +83,10 @@ recording of the guided voyage, which plays answers recorded beforehand and call
 - **Your Obsidian vault, in one command.** `llmwiki2 sync ~/Vault --as-notes` takes it in as it is, folders, links, tags and properties, with no
   model call. The vault is only read, and running it again brings what changed. Images and PDFs stay where they are.
   [What is kept and what is not](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/library/index.md#taking-in-notes-that-exist-already).
-- **One memory for all your projects.** Label what you save with its project and ask within that project, from any agent.
-  [How to set it up](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/memory.md#one-memory-for-several-projects).
+- **HTML pages read as text.** A `.html` file is no longer read as its source: the code keeps headings, lists, tables and links, and drops
+  scripts and styles. On 181 public web pages that is 17 times fewer characters in all, and at least 13 times fewer on half of them, with 2 words
+  of the articles lost out of 136,505. Menus and footers stay.
+  [How pages are read](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/library/steps.md#html-pages).
 
 ## New in 2.0
 
