@@ -1243,7 +1243,7 @@ def test_a_drain_tries_a_purge_in_front_of_the_queue_again_at_once(bundle: Path,
     monkeypatch.setattr(w.store, "purge_notes", held)
     assert "files" in w.purge(KEY).pending  # type: ignore[union-attr]
     receipt = w.remember("topic: birds-2\nthe amber heron.", key=KEY)
-    wait_for(lambda: w.status()["filer"] == "error")
+    wait_for(lambda: w._journal().error_seq == 1)  # the filer's attempt is over: its state says "error" from the first of its two tries
     free.set()
     w.drain(30)
     assert receipt.state == "filed"
