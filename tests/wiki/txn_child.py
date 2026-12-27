@@ -4,6 +4,7 @@
 """A child process of `test_txn`: one write section of the store, killed (`os._exit`) before the N-th durable system call.
 
     python -m tests.wiki.txn_child <bundle> <scenario> <crash-at>     crash-at 0: no crash, print the number of calls made
+                                                                      crash-at -N: at the commit of the N-th section, all written
 """
 
 from __future__ import annotations
@@ -18,9 +19,12 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from llmw2 import Wiki, WikiConfig
 from llmw2.bundle import txn
+from llmw2.bundle.proposals import Proposal, write_proposals
 from llmw2.bundle.store import WikiStore, write_atomic
 from llmw2.bundle.tree import Folder
+from llmw2.models.usage import UsageTracker
 
 CALLS = ("replace", "fsync", "fdatasync", "write", "pwrite", "link", "ftruncate", "unlink", "rmdir", "mkdir", "rename")
 GROUP = "a"  # the folder the scenarios work in; it holds notes "Note 1" ... "Note 6"
@@ -155,6 +159,67 @@ SCENARIOS: dict[str, Callable[[WikiStore], None]] = {
 }
 
 
+def setup_areas(root: Path) -> None:
+    """The bundle before a move of whole folders: two areas that share the name of a subfolder, a wrapper made by a batch, links between
+    the notes of all of them, archived copies, a file that is not a note, the mark of a folder made by filing, and a proposed area."""
+    store = WikiStore(root, actor="test")
+    store.init()
+    with store.lock():
+        for rel, titles in AREAS.items():
+            above, _, name = rel.rpartition("/")
+            parent = store.load().find(above) if above else store.load()
+            assert parent is not None
+            folder, _ = store.create_folder(parent, name, f"About {name}.")
+            for title in titles:
+                raw = store.save_raw(f"Text of {title}.", title=title, resource=None)
+                store.write_note(folder, title=title, summary=f"{title}.", body="# Overview\n\nFacts.", tags=[], source={"resource": raw})
+                store.append_log("Created", title)
+        notes = {n.title: n for n in store.load().all_notes()}
+        for one, other in LINKS:
+            store.link(notes[one], notes[other])
+        for title in ("One", "Eight"):
+            store.archive_note(notes[title])
+    (root / "a/deep/photo.bin").write_bytes(b"\x00not a note")
+    (root / "a/.filed").write_text("", encoding="utf-8")
+    write_proposals(root, [Proposal("Fresh", "A new area.", [str(notes["One"].id), str(notes["Six"].id)], id="p1")])
+
+
+AREAS = {
+    "a": ["One", "Two"],
+    "a/deep": ["Three", "Four"],
+    "b": ["Five"],
+    "b/deep": ["Six"],
+    "w": [],
+    "w/in": ["Seven"],
+    "w/in/x": ["Eight", "Nine"],
+    "w/in/y": ["Ten", "Eleven"],
+    "w/in/y/solo": ["Twelve"],
+}
+LINKS = [("One", "Three"), ("One", "Five"), ("Three", "Six"), ("Seven", "One"), ("Eight", "Two"), ("Nine", "Ten"), ("Eleven", "Twelve")]
+
+
+def open_wiki(root: Path) -> Wiki:
+    from tests.wiki.fakes import ContentLLM, FakeClassifier  # only the moves need it: the other scenarios start faster without
+
+    llm = ContentLLM(UsageTracker())
+    return Wiki(WikiConfig(bundle=root, mode="crow", concurrency=1), llm=llm, classifier=FakeClassifier(llm.usage))
+
+
+def _tidied(wiki: Wiki, *rels: str) -> None:
+    found = [wiki.store.load().find(rel) for rel in rels]
+    wiki._tidy([f for f in found if f is not None])
+
+
+# the moves of whole folders, as the wiki makes them: each opens its own sections (`setup_areas`)
+MOVES: dict[str, Callable[[Wiki], object]] = {
+    "rename": lambda w: w.rename_root("/a", "money"),
+    "mergeroots": lambda w: w.merge_roots("/b", "/a"),
+    "confirm": lambda w: w.confirm_proposal("p1"),
+    "lift": lambda w: _tidied(w, "w", "w/in", "w/in/x", "w/in/y", "w/in/y/solo"),
+    "lift1": lambda w: _tidied(w, "w/in/y/solo"),  # the first step of "lift"
+}
+
+
 def main(argv: list[str]) -> int:
     root, scenario, crash_at = Path(argv[1]), argv[2], int(argv[3])
     count = 0
@@ -167,18 +232,28 @@ def main(argv: list[str]) -> int:
         def counted(*args: object, **kwargs: object) -> object:
             nonlocal count
             count += 1
-            if crash_at and count == crash_at:
+            if count == crash_at:
                 os._exit(3)
             return real(*args, **kwargs)
 
         setattr(os, name, counted)
 
+    wiki = open_wiki(root) if scenario in MOVES else None
     for name in CALLS:
         if hasattr(os, name):
             wrap(name)
-    store = WikiStore(root, actor="test")
-    with store.lock(id="the-id"):
-        {**SCENARIOS, **SCRUBS}[scenario](store)
+    if crash_at < 0:
+        left = iter(range(-crash_at - 1, -1, -1))
+        commit = txn.Txn.commit
+        txn.Txn.commit = lambda self: commit(self) if next(left) else os._exit(3)  # type: ignore[method-assign]
+    if wiki is not None:
+        MOVES[scenario](wiki)
+    elif scenario == "recover":
+        WikiStore(root, actor="test").recover()
+    else:
+        store = WikiStore(root, actor="test")
+        with store.lock(id="the-id"):
+            {**SCENARIOS, **SCRUBS}[scenario](store)
     print(count)
     return 0
 

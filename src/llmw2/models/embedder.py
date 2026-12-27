@@ -25,6 +25,9 @@ from llmw2.models.client import HttpModel
 from llmw2.models.usage import UsageTracker
 
 BATCH = 16  # texts per request
+# Ollama cuts a text at the model's window, but an encoder reads a text in one batch, 2,048 tokens unless told otherwise: with some models a
+# text between the two is refused instead of cut
+OLLAMA_WINDOW = {"num_ctx": 8192, "num_batch": 8192}
 BATCH_CHARS = 24_000  # characters per request, but not on Ollama: a request of texts that together run past the window of common models
 # (8,192 tokens, about 4 characters a token) is refused by some providers
 _TOO_BIG = (
@@ -53,8 +56,13 @@ class HttpEmbedder(HttpModel):
     kind = "embedder"
 
     def __init__(self, cfg: EmbedderConfig, usage: UsageTracker, *, client: httpx.Client | None = None) -> None:
-        super().__init__(cfg.base_url, cfg.model, usage, api_key=cfg.api_key, timeout=cfg.timeout, client=client)
+        # Ollama is up or it is not: a second to connect, once, and a search goes on by words meanwhile
+        ollama = cfg.provider == "ollama"
+        timeout = httpx.Timeout(cfg.timeout, connect=min(1.0, cfg.timeout)) if ollama else cfg.timeout
+        super().__init__(cfg.base_url, cfg.model, usage, api_key=cfg.api_key, timeout=timeout, client=client)
+        self.retry_transport = not ollama
         self.provider = cfg.provider
+        self._options: dict[str, int] = {}  # Ollama's: `OLLAMA_WINDOW` once it refused a text for its length
         self._size = BATCH  # texts per request, lowered when a call got through only with smaller requests
 
     def __call__(self, texts: list[str]) -> list[list[float]]:
@@ -78,11 +86,15 @@ class HttpEmbedder(HttpModel):
 
     def _send(self, texts: list[str], limit: list[int]) -> list[list[float]]:
         """One request. Refused as too big (413, or a 400 or 404 that speaks of size), it goes again in two halves, the rest
-        in requests of the size that worked. Ollama truncates, so a refusal there is something else: it is raised as it is."""
+        in requests of the size that worked. Ollama truncates: a refusal there for a text's length goes again with a wider
+        batch (`OLLAMA_WINDOW`), kept from then on, and any other is raised as it is."""
         try:
             return self._batch(texts)
         except ModelError as e:
             text = str(e).lower()
+            if self.provider == "ollama" and e.status in (400, 413) and "context length" in text and not self._options:
+                self._options = OLLAMA_WINDOW
+                return self._send(texts, limit)
             if self.provider == "ollama" or not (e.status == 413 or (e.status in (400, 404) and any(w in text for w in _TOO_BIG))):
                 raise
             if len(texts) == 1:
@@ -96,7 +108,8 @@ class HttpEmbedder(HttpModel):
 
     def _batch(self, texts: list[str]) -> list[list[float]]:
         if self.provider == "ollama":  # truncate: a text longer than the model's window is cut, not refused
-            data = self._post("/api/embed", {"model": self.model, "input": texts, "truncate": True})
+            body: dict[str, Any] = {"model": self.model, "input": texts, "truncate": True}
+            data = self._post("/api/embed", {**body, "options": self._options} if self._options else body)
             vectors = data.get("embeddings")
         else:
             data = self._post("/embeddings", {"model": self.model, "input": texts})

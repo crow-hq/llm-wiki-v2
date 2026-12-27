@@ -18,6 +18,7 @@ pytest.importorskip("mcp")
 from mcp import Client
 
 from llmw2 import Candidate, LocalFolderSource, StepContext, Wiki, WikiConfig, cli, sync
+from llmw2.agents import librarian
 from llmw2.agents.base import fields_conflict
 from llmw2.bundle.tree import Folder, Note, matching
 from llmw2.memory import Memory
@@ -263,3 +264,79 @@ def test_recall_asks_with_where(bundle: Path, llm: FakeLLM) -> None:
     result = asyncio.run(go())
 
     assert not result.is_error and result.structured_content["notes"] == [SEED]
+
+
+def test_a_note_left_out_for_what_arrived_later_is_not_said_to_differ_in_its_fields(
+    bundle: Path, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ARRANGE: as in a rebuild or a purge, for a text older than the note
+    wiki = build(bundle, llm, {"team": "A"})
+    monkeypatch.setattr(librarian, "_later", lambda *_: True)
+
+    # ACT
+    same, other = (wiki.ingest(f"Plans of {t}.", title=t, fields={"team": t}) for t in ("A", "B"))
+
+    # ASSERT
+    said = [[d.choice for d in r.decisions if d.step == "match" and "excluded" in d.choice] for r in (same, other)]
+    assert said[0] == ["1 excluded by order of arrival"]
+    assert said[1] == ["2 excluded by fields"]  # one reason each: the notes of A differ in their fields already
+
+
+# -- the update arcs of a note, whose other end `where` leaves out --------------------------------------
+
+
+def arced(bundle: Path, llm: FakeLLM) -> Wiki:
+    """The price list of the sales team, replaced by a note of the legal team, and amended by one of its own."""
+    wiki = build(bundle, llm, None)
+    folder = wiki.store.load().find("/finance")
+    assert folder is not None
+    notes = {
+        title: wiki.store.write_note(
+            folder, title=title, summary=f"{title}.", body="Quokka price.", tags=[],
+            source={"resource": f"/raw/{team}.md"}, fields={"team": team},
+        )
+        for title, team in (("Price list", "sales"), ("Quokka lawsuit", "legal"), ("New discounts", "sales"))
+    }
+    old, *later = (notes[t] for t in ("Price list", "Quokka lawsuit", "New discounts"))
+    arcs = [{"note": n.rel, "type": k, "title": n.title, "on": "2025-04-01"} for n, k in zip(later, ("replaces", "amends"), strict=True)]
+    wiki.store.change_frontmatter(old, lambda fm: bool(fm.setdefault("changed_by", arcs)))
+    back = {"note": old.rel, "type": "replaces", "title": old.title, "on": "2025-04-01"}
+    wiki.store.change_frontmatter(later[0], lambda fm: bool(fm.setdefault("changes", [back])))
+    return wiki
+
+
+def through_every_door(wiki: Wiki, bundle: Path, team: str, capsys: pytest.CaptureFixture[str]) -> dict[str, str]:
+    """All that `where={"team": team}` gives out, by door: what the caller gets, and what the answer's step is given."""
+    given: list[str] = []
+    wiki.steps = replace(STEPS, answer=lambda ctx, question, notes: given.append("\n".join(n.full_text() for n in notes)) or "Read.")
+    where, server = {"team": team}, Memory(lambda: wiki).server
+    wiki.cfg.mcp = True
+
+    async def mcp(tool: str, arguments: dict[str, Any]) -> str:
+        async with Client(server) as client:
+            return str(await client.call_tool(tool, arguments))
+
+    out = {"search": str(wiki.search("quokka price", where=where)), "ask": str(wiki.ask("Quokka price?", where=where))}
+    out["http ask"] = TestClient(create_app(wiki)).post("/ask", json={"question": "Quokka price?", "where": where}).text
+    out["mcp search"] = asyncio.run(mcp("search", {"query": "quokka price", "where": where}))
+    out["mcp recall"] = asyncio.run(mcp("recall", {"question": "Quokka price?", "where": where}))
+    capsys.readouterr()
+    assert cli.main(["--bundle", str(bundle), "search", "quokka price", "--where", f"team={team}", "--json"]) == 0
+    out["cli search"] = capsys.readouterr().out
+    assert len(given) == 3
+    return out | {f"read by the answer {i}": text for i, text in enumerate(given)}
+
+
+def test_a_note_where_leaves_out_is_not_named_by_the_status_of_one_it_keeps(
+    bundle: Path, llm: FakeLLM, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wiki = arced(bundle, llm)
+
+    for door, said in through_every_door(wiki, bundle, "sales", capsys).items():
+        assert "lawsuit" not in said, door
+        if "ask" not in door and "recall" not in door:  # the reader still knows that the note is no longer in force
+            assert "superseded: replaced by a note left out here on 2025-04-01; amended by" in said and "New discounts" in said, door
+    for door, said in through_every_door(wiki, bundle, "legal", capsys).items():
+        assert "rice list" not in said and "price-list" not in said, door
+    assert "Quokka lawsuit" in str(wiki.search("quokka price")), "with no `where`, as before"
+    assert [h.title for h in wiki.search("quokka price", where={"team": "sales"}, in_force=True)] == ["New discounts"]

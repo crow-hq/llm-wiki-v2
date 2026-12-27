@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -653,3 +654,20 @@ def test_classic_mode_never_plans_or_splits(bundle: Path) -> None:
     # ASSERT
     assert filed_all(report, 4)
     assert not [op for op in llm.ops if op in (PLAN, PLAN_MORE, "librarian/split")]
+
+
+@pytest.mark.parametrize("window", [50, 2])
+def test_the_same_origin_twice_in_a_batch_leaves_the_later_one(bundle: Path, monkeypatch: pytest.MonkeyPatch, window: int) -> None:
+    """In CROW a window, or every window of a long batch, is read before anything is filed: an "unchanged" is looked at again."""
+    monkeypatch.setattr("llmw2.wiki.PLAN_BATCH", window)
+    wiki, _ = make_crow(bundle)
+    first, origin = item(1), item(1).origin
+    assert origin is not None
+    wiki.ingest_many([first])
+    later = replace(first, data=b"topic: red-1\nanother line.")
+
+    report = wiki.ingest_many([later, *(item(n) for n in range(2, 6)), replace(first, filename="doc-999.md")])
+
+    assert filed_all(report, 6)
+    record = wiki.origin(origin.key)
+    assert record is not None and "line of document 1." in wiki.store.read(record.raw.lstrip("/")).body

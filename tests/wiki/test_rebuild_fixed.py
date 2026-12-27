@@ -11,15 +11,20 @@ from typing import Any
 
 import pytest
 
-from llmw2 import CROW, Item, Route, Wiki
+from llmw2 import CROW, Item, Route, Wiki, WikiConfig, cli
 from llmw2.agents import steps_crow
 from llmw2.agents.base import Decision
 from llmw2.agents.prompts import Prompts
 from llmw2.agents.steps import Steps
+from llmw2.bundle import txn
 from llmw2.bundle.tree import Folder
+from llmw2.errors import InputError
+from llmw2.models.usage import UsageTracker
 from llmw2.wiki import PLAN_ROOTS_OPEN
-from tests.wiki.fakes import FakeClassifier, FakeLLM
+from tests.wiki.fakes import ContentLLM, FakeClassifier, FakeLLM
+from tests.wiki.problems import errors
 from tests.wiki.test_librarian_crow import add_folder, add_note, draft, make_wiki, uncertain_alpha
+from tests.wiki.test_remember import make
 
 HERE, NEW, NONE = "Here", "New subfolder", "None of these"
 SUMMARIZE, NAME_FOLDER = "librarian/summarize", "librarian/name_folder"
@@ -234,3 +239,47 @@ def test_a_single_document_splits_its_folder_unless_the_batch_is_a_rebuild(
 )
 def test_the_plan_prompts_keep_a_single_client_or_project_out_of_the_roots(name: str, values: dict[str, Any], rule: str) -> None:
     assert rule in " ".join(Prompts().render(name, **values).split())
+
+
+def test_a_rebuild_of_a_folder_makes_the_wiki_when_there_is_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/a.md").write_text("topic: red-1\nfirst text", encoding="utf-8")
+    root = tmp_path / "new/wiki"
+    wiki = Wiki(WikiConfig(bundle=root, mode="classic"), llm=ContentLLM(UsageTracker()))
+    monkeypatch.setattr(cli, "make_wiki", lambda **_: wiki)
+    assert not root.exists()
+
+    assert cli.main(["--bundle", str(root), "rebuild", str(tmp_path / "docs"), "--yes"]) == 0
+
+    assert ["first text" in n.body for n in wiki.store.load().all_notes()] == [True] and errors(wiki.check()) == []
+
+
+def test_a_rebuild_refused_as_an_interrupted_write_waits_leaves_no_mark_that_one_did_not_finish(bundle: Path) -> None:
+    wiki = make(bundle)[0]
+    wiki.ingest("topic: red-1\ntext")
+    items = wiki.raw_items()
+    (bundle / txn.UNDO_FILE).write_bytes(txn._encode({"t": "swap", "p": "red"}))  # the log of a newer version: nothing is written
+
+    with pytest.raises(txn.RestoreBlocked):
+        wiki.rebuild(items)
+
+    assert not txn.rebuild_interrupted(bundle)
+
+
+def test_a_rebuild_while_another_runs_is_refused_and_no_document_is_filed_twice(bundle: Path) -> None:
+    wiki, other = make(bundle)[0], make(bundle)[0]
+    for i in range(3):
+        wiki.ingest(f"topic: red-{i}\ntext <{i}>")
+    refused: list[str] = []
+
+    def meanwhile(*_: Any) -> None:
+        with pytest.raises(InputError, match="another rebuild of this wiki is running") as e:
+            other.rebuild(other.raw_items())
+        refused.append(str(e.value))
+
+    wiki.rebuild(wiki.raw_items(), on_result=meanwhile)
+    assert len(refused) == 3
+
+    other.rebuild(other.raw_items())  # free again
+    text = "\n".join(n.body for n in wiki.store.load().all_notes())
+    assert [text.count(f"text <{i}>") for i in range(3)] == [1, 1, 1]

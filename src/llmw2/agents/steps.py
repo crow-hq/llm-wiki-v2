@@ -116,6 +116,8 @@ class StepContext:
     relate_ahead: crow.RelateAhead | None = field(default=None, repr=False)
     # the notes the document may change (`agents.arcs`): CROW's `match` asks about them in its own request (None: no question)
     update_ahead: arcs.UpdateAhead | None = field(default=None, repr=False)
+    # the notes with a later document that share its rare values or its subject (`Librarian._changed_since`): asked once it is written
+    newer: list[Note] = field(default_factory=list, repr=False)
     # while asking, on a model whose window is known (Ollama's `num_ctx`): the window in tokens. The prompt of the answer that
     # `token_bound` says does not fit in it is not sent: `PromptOverWindow`, and the researcher makes it shorter. None: no guard
     window: int | None = None
@@ -123,6 +125,8 @@ class StepContext:
     # (`crow.k`), before they are reordered, so that the researcher may start the classifier's conflict question then, beside the reordering
     # (`Researcher._conflict_ahead`); None: no call
     found_hook: Callable[[list[Note], int], None] | None = field(default=None, repr=False)
+    # incremental BM25 index owned by `Wiki`, reused across calls to `steps_crow._closest`; None: build fresh per call
+    lexical_index: lexical.Bm25Cache | None = field(default=None, repr=False)
 
     def ask_json(
         self,

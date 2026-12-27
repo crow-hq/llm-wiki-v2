@@ -22,6 +22,7 @@ class Change:
     origin: Origin  # with `version` set when the source knows it, so unchanged items are not fetched
     filename: str  # decides the file type and the title: "minutes.pdf", "notes.md"
     fields: dict[str, Any] = field(default_factory=dict)  # the document's `fields`, chosen by whoever runs the connector
+    held: str = ""  # why a removal is only marked, whatever `purge_removed` says; or why an upsert is filed only as a file gone that moved
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class ChangeBatch:
     changes: list[Change] = field(default_factory=list)
     cursor: str = ""  # opaque to the caller: handed back to `changes` next time
     more: bool = False  # True: ask again at once with `cursor`
+    warnings: list[tuple[str, str]] = field(default_factory=list)  # (path, reason) of what was passed over; no error
 
 
 class SourceConnector(Protocol):

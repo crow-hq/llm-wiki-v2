@@ -11,6 +11,7 @@ __copyright__ = (
 )
 
 import asyncio
+import importlib.metadata
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -23,8 +24,9 @@ pytest.importorskip("mcp")
 from fastapi.testclient import TestClient
 from mcp import Client
 
-from llmw2 import Wiki, WikiConfig
+from llmw2 import Wiki, WikiConfig, __version__
 from llmw2.agents.researcher import NO_ANSWER
+from llmw2.bundle import txn
 from llmw2.errors import ConfigError
 from llmw2.memory import KEEP, NO_LIFESPAN, OFF, Memory
 from llmw2.models.relay import Relay
@@ -162,6 +164,52 @@ def test_remember_file_and_sync_folder_file_documents_from_this_computer(
     assert not synced.is_error and synced.structured_content["errors"] == []
 
 
+def test_sync_folder_external_marks_synced_sources_and_defaults_to_false(
+    bundle: Path, llm: FakeLLM, tmp_path: Path
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "memo.md").write_text("Revenue is booked on delivery.", encoding="utf-8")
+
+    async def run_sync(wiki: Wiki, arguments: dict[str, Any]) -> tuple[Any, dict[str, Any]]:
+        wiki.cfg.mcp = True
+        memory = Memory(lambda: wiki, local_files=True)
+        async with Client(memory.server) as client:
+            tools = {t.name: t for t in (await client.list_tools()).tools}
+            result = await client.call_tool("sync_folder", arguments)
+            return result, tools["sync_folder"].input_schema["properties"]
+
+    own_wiki = Wiki(WikiConfig(bundle=bundle / "own", mode="classic"), llm=llm)
+    ext_wiki = Wiki(WikiConfig(bundle=bundle / "ext", mode="classic"), llm=llm)
+    script_ingest(llm)
+    own_res, props = asyncio.run(run_sync(own_wiki, {"folder": str(docs)}))
+    script_ingest(llm)
+    ext_res, _ = asyncio.run(run_sync(ext_wiki, {"folder": str(docs), "external": True}))
+
+    assert "external" in props and props["external"].get("description")
+    assert not own_res.is_error and own_res.structured_content["created"] == 1
+    assert not ext_res.is_error and ext_res.structured_content["created"] == 1
+    own_note = own_wiki.read_note(NOTE)
+    own_src = own_note.frontmatter["sources"][0]
+    assert not own_note.external and "external" not in own_src
+    assert "external" not in own_wiki.read_note(own_src["resource"]).frontmatter
+    ext_note = ext_wiki.read_note(NOTE)
+    ext_src = ext_note.frontmatter["sources"][0]
+    assert ext_note.external is True and ext_src["external"] is True
+    assert ext_wiki.read_note(ext_src["resource"]).frontmatter["external"] is True
+
+
+def test_remember_says_which_file_to_close_when_an_interrupted_move_waits_for_it(
+    classic_wiki: Wiki, llm: FakeLLM, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script_ingest(llm)
+    monkeypatch.setattr(txn, "blocked", lambda root: "/a/one.md is held by another program: close it there")
+
+    kept = call(classic_wiki, "remember", {"text": "Revenue is booked on delivery.", "title": "Revenue recognition"})
+
+    assert kept.structured_content["saved"] and kept.structured_content["message"].startswith("/a/one.md is held by another program")
+
+
 def test_remember_keeps_the_text_files_it_as_a_note_and_read_note_reads_it_back(classic_wiki: Wiki, llm: FakeLLM) -> None:
     # ARRANGE
     script_ingest(llm)
@@ -237,6 +285,73 @@ def test_a_client_creates_proposes_and_settles_areas_and_the_limit_refuses(class
     assert no.structured_content["status"] == "dismissed" and built.note("Terms").rel == "legal/terms.md"
     assert yes.structured_content["moved"] == ["partners/tea.md"] and built.note("Tea").rel == "partners/tea.md"
     assert call(classic_wiki, "proposals", {}).structured_content["result"] == []
+
+
+def test_a_client_creates_a_subfolder_with_create_area_parent_and_refuses_bad_parents(classic_wiki: Wiki) -> None:
+    # ARRANGE
+    Built(classic_wiki)
+    classic_wiki.cfg.max_depth = 2
+    classic_wiki.cfg.max_top_folders = 4
+
+    # ACT
+    created = call(classic_wiki, "create_area", {"parent": "/finance", "name": "budgets", "description": "Annual budgets."})
+    duplicate = call(classic_wiki, "create_area", {"parent": "/finance", "name": "budgets", "description": "Budgets again."})
+    too_deep = call(classic_wiki, "create_area", {"parent": "/finance/budgets", "name": "q1", "description": "First quarter."})
+    at_root = call(classic_wiki, "create_area", {"parent": "/", "name": "top", "description": "At root."})
+    missing = call(classic_wiki, "create_area", {"parent": "/missing", "name": "sub", "description": "No parent."})
+    blank_top = call(classic_wiki, "create_area", {"parent": "  ", "name": "suppliers", "description": "Who we buy from."})
+    blank_full = call(classic_wiki, "create_area", {"parent": "", "name": "more", "description": "One too many."})
+
+    # ASSERT
+    assert not created.is_error and created.structured_content == {
+        "folder": "/finance/budgets", "description": "Annual budgets."
+    }
+    assert classic_wiki.tree().find("/finance/budgets") is not None
+    assert duplicate.is_error and "already exists" in text(duplicate)
+    assert too_deep.is_error and "max_depth" in text(too_deep)
+    assert at_root.is_error and "empty" in text(at_root)
+    assert missing.is_error and "/missing" in text(missing)
+    assert not blank_top.is_error and blank_top.structured_content == {
+        "folder": "/suppliers", "description": "Who we buy from."
+    }
+    assert blank_full.is_error and "max_top_folders" in text(blank_full)
+
+
+def test_status_warns_when_a_different_version_is_installed_on_disk(
+    classic_wiki: Wiki, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # ARRANGE
+    asked: list[str] = []
+
+    def fake_version(name: str) -> str:
+        asked.append(name)
+        return "9.9.9"
+
+    monkeypatch.setattr(importlib.metadata, "version", fake_version)
+    stale = call(classic_wiki, "status", {})
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: __version__)
+    same = call(classic_wiki, "status", {})
+
+    def not_found(name: str) -> str:
+        raise importlib.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", not_found)
+    checkout = call(classic_wiki, "status", {})
+
+    def broken(_name: str) -> str:
+        raise OSError("unreadable metadata")
+
+    monkeypatch.setattr(importlib.metadata, "version", broken)
+    unreadable = call(classic_wiki, "status", {})
+
+    # ASSERT
+    expected = f"this server runs {__version__} but 9.9.9 is installed: restart it"
+    assert asked == ["llmwiki2"]
+    assert not stale.is_error and expected in stale.structured_content["warnings"]
+    assert not same.is_error and not any("restart it" in w for w in same.structured_content["warnings"])
+    assert not checkout.is_error and not any("restart it" in w for w in checkout.structured_content["warnings"])
+    assert not unreadable.is_error and not any("restart it" in w for w in unreadable.structured_content["warnings"])
 
 
 # -- /mcp on the server ----------------------------------------------------------------

@@ -282,11 +282,11 @@ def test_a_file_the_system_will_not_open_for_writing_is_flushed_through_a_read_h
             raise PermissionError("read-only")
         return real_open(path, flags, *args)
 
-    monkeypatch.setattr(os, "open", open_)
     flushed: list[int] = []
-    monkeypatch.setattr(os, "fsync", lambda fd: flushed.append(fd))
-
-    txn._fsync_path(file)
+    with monkeypatch.context() as patch:  # undone before pytest removes the folder: on Linux that opens it too
+        patch.setattr(os, "open", open_)
+        patch.setattr(os, "fsync", lambda fd: flushed.append(fd))
+        txn._fsync_path(file)
 
     assert modes == [os.O_RDWR, os.O_RDONLY] and len(flushed) == 1
 
@@ -295,9 +295,9 @@ def test_a_folder_the_system_refuses_to_open_is_skipped(tmp_path: Path, monkeypa
     def denied(path: Any, flags: int, *args: Any) -> int:
         raise PermissionError("no")
 
-    monkeypatch.setattr(os, "open", denied)
-
-    txn._fsync_path(tmp_path, directory=True)  # nothing raised
+    with monkeypatch.context() as patch:  # undone before pytest removes the folder
+        patch.setattr(os, "open", denied)
+        txn._fsync_path(tmp_path, directory=True)  # nothing raised
 
 
 def test_a_flush_a_folder_refuses_is_ignored_and_one_a_file_refuses_is_an_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

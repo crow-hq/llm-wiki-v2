@@ -84,7 +84,7 @@ def answers(reply: str, questions: Mapping[str, Mapping[str, Any]]) -> dict[str,
         raise ValueError(f"no answer for {missing[0]!r}")
     nouls = scaled({key: number(unwrapped(got[key])) for key, question in questions.items() if question.get("type") != "choice"})
     return {
-        key: choice(got[key], question["criteria"]) if question.get("type") == "choice" else {"noul": nouls[key]}
+        key: choice(got[key], question["criteria"], alone=len(questions) == 1) if question.get("type") == "choice" else {"noul": nouls[key]}
         for key, question in questions.items()
     }
 
@@ -122,7 +122,7 @@ def closed(reply: str) -> str | None:
     return text + "".join(reversed(open_)) if open_ and not quoted else None
 
 
-def choice(value: Any, criteria: Mapping[str, str]) -> dict[str, Any]:
+def choice(value: Any, criteria: Mapping[str, str], *, alone: bool = True) -> dict[str, Any]:
     """A choice: every option with its probability (a missing one 0, an unknown one dropped), summing to 1, and the likeliest.
 
     An option is named as written, else regardless of case when no other option reads the same. An answer that is just
@@ -143,7 +143,11 @@ def choice(value: Any, criteria: Mapping[str, str]) -> dict[str, Any]:
     stated = scaled(stated)
     total = sum(stated.values())
     if total <= 0:
-        raise ValueError("no option has a probability above 0")
+        if alone or set(value) != set(criteria):
+            raise ValueError("no option has a probability above 0")
+        # beside other answers, every option at 0 says that the question does not apply (how a document changes a note it does not
+        # change): no option is preferred, and the answers given beside it are kept
+        stated, total = dict.fromkeys(stated, 1.0), float(len(stated))
     probabilities = {label: p / total for label, p in stated.items()}
     return {"choice": max(probabilities, key=probabilities.__getitem__), "probabilities": probabilities}
 

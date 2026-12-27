@@ -79,6 +79,11 @@ FIELDS: dict[str, tuple[str, ...]] = {
     "classifier_attempts": ("classifier", "attempts"),
     "classifier_state_chars": ("classifier", "state_chars"),
     "classifier_request_chars": ("classifier", "request_chars"),
+    "embedder_provider": ("embedder", "provider"),  # `setup` writes these; the rest of the embedder is set in the file by hand
+    "embedder_base_url": ("embedder", "base_url"),
+    "embedder_model": ("embedder", "model"),
+    "embedder_query_prefix": ("embedder", "query_prefix"),
+    "embedder_document_prefix": ("embedder", "document_prefix"),
     "mcp": ("mcp",),  # "true": the server answers as an MCP memory at /mcp (the page's Memory)
     "mcp_models": ("mcp_models",),  # "client": the MCP client's models do the memory's work; "hybrid": its writer only; "": this wiki's own
 }
@@ -331,7 +336,8 @@ class Settings:
             node = saved
             for key in parents:
                 node = node.setdefault(key, {})
-            value = str(value or "").strip()
+            value = str(value or "")
+            value = value if name.endswith("_prefix") else value.strip()  # the space that ends a prefix is part of it
             if value and is_default(name, value, clf_provider):
                 value = ""  # a default or preset value is not written: a new one still reaches this wiki
             if value:

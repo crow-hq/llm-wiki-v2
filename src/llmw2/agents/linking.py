@@ -84,6 +84,12 @@ def note_values(note: Note) -> frozenset[str]:
     return values
 
 
+def warm(root: Folder) -> None:
+    """Compute the values of every note, holding no lock: the first `rare_scores` then finds them computed (`note_values`)."""
+    for note in root.all_notes():
+        note_values(note)
+
+
 def rare_scores(
     root: Folder, note: Note, exclude: set[str], allow: Callable[[Note], bool] | None = None, *, ahead: bool = False
 ) -> list[tuple[Note, float]]:

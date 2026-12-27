@@ -43,7 +43,7 @@ def digest(root: Path, *, normalize: bool = False) -> str:
         name = path.relative_to(root).as_posix()
         if normalize:
             text = data.decode("utf-8")
-            text = re.sub(r"\d{4}-\d\d-\d\d(T[\d:]+(\+00:00)?)?", "T", text)
+            text = re.sub(r"\d{4}-\d\d-\d\d(T[\d:]+(\.\d{6})?(\+00:00)?)?", "T", text)
             text = re.sub(r"(?m)^id: '?[0-9a-f]{12}'?$", "id: X", text)
             text = re.sub(r"\d{8}-\d{6}", "TS", text)
             data = text.encode("utf-8")
@@ -239,15 +239,19 @@ def test_recovery_is_repeatable(base: Path) -> None:
     assert digest(base) == before
 
 
-def test_a_folder_cannot_be_moved_inside_a_transaction(base: Path) -> None:
+def test_a_folder_moved_by_a_section_that_raises_goes_back(base: Path) -> None:
     store = WikiStore(base, actor="test")
     root = store.load()
     store.create_folder(root, "b", "Another.")
-    with pytest.raises(txn.TxnUnsupported), store.lock():
+    before = digest(base)
+    with pytest.raises(RuntimeError), store.lock():
         store.move_folder("b", "c")
-    with store.lock(undo=False):
-        store.move_folder("b", "c")
-    assert (base / "c").is_dir()
+        raise RuntimeError("boom")
+    assert digest(base) == before and (base / "b").is_dir() and not (base / "c").exists()
+    for undo in (True, False):
+        with store.lock(undo=undo):
+            store.move_folder(*(("b", "c") if undo else ("c", "b")))
+    assert (base / "b").is_dir()
 
 
 def test_writes_outside_the_bundle_and_outside_a_section_are_plain(base: Path, tmp_path: Path) -> None:

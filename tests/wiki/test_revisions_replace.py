@@ -16,6 +16,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -989,6 +990,39 @@ def test_revise_builds_the_new_body_from_the_summary_the_changes_and_the_kept_se
     assert draft.body.index("## Changes from the previous version") < draft.body.index("## From the previous version")
 
 
+@pytest.mark.parametrize(("day", "kept"), [("2026-02-03", True), ("2026-07-10", False), ("2026-08-01", False), (None, False)])
+def test_revise_leaves_the_note_as_it_is_for_a_version_of_an_earlier_day(
+    bundle: Path, llm: FakeLLM, day: str | None, kept: bool
+) -> None:
+    wiki = make_wiki(bundle, llm)
+    note = seed(wiki)
+    note.frontmatter["sources"][-1]["event_day"] = "2026-07-10"
+
+    draft = revisions.revise(make_ctx(wiki, candidate=candidate()), note, replace(source_of(), event_day=day))
+
+    assert draft is not None and ((draft.title, draft.body) == (note.title, note.main_body())) is kept
+
+
+def test_an_earlier_version_that_arrives_late_is_cited_and_the_newest_one_is_read(bundle: Path, llm: FakeLLM) -> None:
+    # ARRANGE: the note of the version of July
+    wiki = make_wiki(bundle, llm, answer_sources=True)
+    ref = ref_of(wiki, NEW) | {"event_day": "2026-07-10"}
+    note = wiki.store.write_note(folder_of(wiki, "/"), title=TITLE, summary="The review.", body=OLD_BODY, tags=[], source=ref)
+    llm.add(SUMMARIZE, {"title": TITLE, "summary": "S.", "tags": [], "body": "The part code is AB-1234."})
+
+    # ACT: the one of February, of the same file
+    result = wiki.ingest(OLD, title=TITLE, origin=Origin("local", "", ORIGIN_ID), at=datetime(2026, 2, 3, 12, tzinfo=UTC))
+
+    # ASSERT: the note reads as before, with no merge asked and no archived copy; the source has its place by day
+    after = read(bundle / note.rel)
+    assert (result.action, result.note) == ("merged", note.rel) and MERGE not in llm.ops
+    assert "OLDBODYMARKER" in after.body and "AB-1234" not in after.body
+    assert archive_files(bundle) == [] and "previous_version" not in after.frontmatter
+    assert [s["event_day"] for s in after.frontmatter["sources"]] == ["2026-02-03", "2026-07-10"]
+    [hit] = wiki.search("part code wholesale order")
+    assert hit.day == "2026-07-10" and "AB-5678" in str(hit.passages) and "AB-1234" not in str(hit.passages)
+
+
 def test_revise_has_no_previous_version_section_when_nothing_is_kept(bundle: Path, llm: FakeLLM) -> None:
     wiki = make_wiki(bundle, llm)
     note = seed(wiki)
@@ -1269,6 +1303,22 @@ def test_historical_question_adds_the_archived_note_right_after_its_note(bundle:
     assert call[2]["q"]["instructions"].startswith("The question asks what a value or fact was in an earlier version")
     decision = next(d for d in answer.decisions if d.step == "historical")
     assert decision.decider == "classifier"
+
+
+@pytest.mark.parametrize(("before", "read"), [("sales", True), ("legal", False)])
+def test_with_where_the_archived_version_is_read_only_if_where_keeps_it_too(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, before: str, read: bool
+) -> None:
+    wiki, archived = priced_wiki(bundle, llm, classifier)
+    for file, team in ((bundle / "finance" / "pricing-tiers.md", "sales"), (bundle / archived.lstrip("/"), before)):
+        file.write_text(file.read_text(encoding="utf-8").replace("---\n", f"---\nfields: {{team: {team}}}\n", 1), encoding="utf-8")
+    retrieval(classifier, lambda text: 0.9)
+    llm.add(ANSWER, "Answer.")
+
+    answer = wiki.ask(QUESTION, where={"team": "sales"})
+
+    assert (archived.lstrip("/") in answer.notes) == read
+    assert ("Price was 100" in answer_prompt(llm)) == read
 
 
 def test_the_archived_note_follows_its_own_note_not_the_end_of_the_list(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:

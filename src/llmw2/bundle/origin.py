@@ -15,13 +15,15 @@ __copyright__ = (
 )
 
 import hashlib
+import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
 
 from llmw2.errors import InputError
 
 REQUIRED = ("source", "account", "id")
+_PLAIN_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def content_hash(text: str) -> str:
@@ -48,6 +50,38 @@ def format_day(moment: datetime) -> str:
     another day (00:30 at +01:00 is the day before in UTC). Refused as `format_at` refuses."""
     format_at(moment)
     return moment.date().isoformat()
+
+
+def given_at(event_at: str, event_day: str | None) -> str:
+    """An `at` that `format_at` and `format_day` write as these two: the time in UTC or, when its day was another where it happened, at the
+    nearest whole hour from UTC that has that day."""
+    utc, day = datetime.fromisoformat(event_at), event_day or event_at[:10]
+    ahead = 1 if day > event_at[:10] else -1
+    zones = (timezone(timedelta(hours=ahead * h)) for h in range(24))
+    return next((at.isoformat() for z in zones if (at := utc.astimezone(z)).date().isoformat() == day), event_at)
+
+
+def parse_at(value: str | None) -> datetime | None:
+    """Parse an ISO 8601 string into an aware datetime for `at`: a datetime with an offset is kept as is, a plain date
+    `YYYY-MM-DD` becomes that day at 12:00 UTC, and None stays None. A datetime without an offset or anything else raises
+    `InputError`."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise InputError("`at` must be an ISO 8601 date (YYYY-MM-DD) or datetime with a time zone offset")
+    raw = value.strip()
+    if _PLAIN_DATE.fullmatch(raw):
+        try:
+            day = date.fromisoformat(raw)
+        except ValueError as e:
+            raise InputError(f"`at` is not a valid date ({value!r}): {e}") from e
+        return datetime(day.year, day.month, day.day, 12, 0, tzinfo=UTC)
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError as e:
+        raise InputError(f"`at` must be an ISO 8601 date (YYYY-MM-DD) or datetime with a time zone offset, not {value!r}") from e
+    format_at(moment)
+    return moment
 
 
 @dataclass(frozen=True)

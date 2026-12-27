@@ -343,11 +343,13 @@ _TOP_LEVEL_ENV = (
     "bundle", "mode", "summarize", "max_depth", "max_top_folders", "max_steps", "max_links", "max_notes", "upload_mb", "concurrency",
     "usage_log",
     "prompts_dir", "note_chars", "note_length", "revisions", "plan", "relate_rare_values", "answer_conflicts",
-    "answer_sources", "search_passages", "answer_reasoning", "strict_new_folders", "link_scope", "overflow_folder", "mcp", "mcp_models",
+    "answer_sources", "search_passages", "answer_reasoning", "strict_new_folders", "link_scope", "overflow_folder",
+    "mcp", "mcp_models", "mcp_tools", "secret_check",
 )
 # OKF_<NAME> read as on or off
 _BOOL_FIELDS = (
-    "relate_rare_values", "answer_conflicts", "answer_sources", "search_passages", "answer_reasoning", "strict_new_folders", "mcp",
+    "relate_rare_values", "answer_conflicts", "answer_sources", "search_passages", "answer_reasoning",
+    "strict_new_folders", "mcp", "secret_check",
 )
 _BOOL_ENV = {"1": True, "true": True, "yes": True, "on": True, "0": False, "false": False, "no": False, "off": False}
 
@@ -409,6 +411,11 @@ class WikiConfig(BaseModel):
     # Who does the memory's model work: this wiki's own models, or the MCP client's, on its own plan (models.relay), or
     # "hybrid": the client's model writes and this wiki's classifier decides.
     mcp_models: Literal["wiki", "client", "hybrid"] = "wiki"
+    # The only tools the MCP memory serves, separated by commas (OKF_MCP_TOOLS, `llmwiki2 mcp --tools`); empty: all of them.
+    mcp_tools: str = ""
+    # With `mcp_models` "client", the client that is asked for the folder of a memory is asked too whether its text holds a secret, and one
+    # that does is set aside instead of filed (OKF_SECRET_CHECK; false, the default, as it also stops harmless codes). See `relay.SECRET`.
+    secret_check: bool = False
     concurrency: int = Field(8, ge=1, le=16)  # documents prepared (extracted, summarized) at once by a batch, the server, the filer
     actor: str = f"llmw2/{__version__}"  # OKF `generated.by`
     usage_log: Path | None = None  # optional JSONL audit of every model call
@@ -429,6 +436,19 @@ class WikiConfig(BaseModel):
     def _warn_removed_source_chars(cls, data: Any) -> Any:
         if isinstance(data, Mapping):
             warn_removed_source_chars(data, "in the settings or the config")
+            # said and not refused: a settings file written for another release must not stop the wiki
+            unknown = [str(name) for name in data if name not in cls.model_fields and name != "source_chars"]
+            sections: dict[str, type[BaseModel]] = {
+                "llm": LLMConfig,
+                "classifier": ClassifierConfig,
+                "crow": CrowConfig,
+                "embedder": EmbedderConfig,
+            }
+            for section, model in sections.items():
+                if isinstance(given := data.get(section), Mapping):
+                    unknown += [f"{section}.{name}" for name in given if name not in model.model_fields and name not in REMOVED_CROW]
+            if unknown:
+                warnings.warn(f"unknown setting, ignored: {', '.join(unknown)}", UserWarning, stacklevel=2)
         return data
 
     @model_validator(mode="after")

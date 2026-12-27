@@ -4,8 +4,8 @@ An agentic CLI is told, in its CLAUDE.md, to look in the project wiki before any
 (an older decision against a newer one, two notes that disagree on a figure), for what was tried, and for a tool that already does the
 job. This example files a small project wiki in CROW mode, runs that check THROUGH THE MCP TOOLS ONLY (`recall`, `search`, `read_note`),
 as a scripted stand-in for the agent, prints the briefing it would give, and then prints the limits, each backed by a value in the
-report: `search` marks no superseded note, what the answering model was given, the characters of the replies, and a task the wiki
-does not hold.
+report: `search` marks a superseded note in `status` without reordering it, what the answering model was given, the characters of
+the replies, and a task the wiki does not hold.
 
 It needs NO API key and no network: `Writer` and `Rules` are small stand-ins for the language model and the classifier, as in
 examples/update_arcs.py. The answer text is written by the stand-in: the library's part is the prompt it receives (the update arcs, the
@@ -45,8 +45,8 @@ Before you start a task, look in the project wiki for what is already known abou
    reads the sources of the notes for the words of the question. It follows the wiki's update arcs: it says which
    decision is in force and which was amended, replaced or withdrawn.
 2. `search` with 2 or 3 other phrasings of the task: its own words, the names of the parts it touches, what may
-   already exist (a tool, a plan, an audit). `search` ranks by words, and neither it nor `read_note` marks a
-   superseded note: take what is in force from `recall`.
+   already exist (a tool, a plan, an audit). `search` ranks by words without reordering superseded notes; `status`
+   on a hit and on `read_note` names the later note, and `recall` says what is in force.
 3. `read_note` the best hits. For an exact figure or item, read the `passages` of a hit: they are the words of the
    source itself.
 
@@ -194,7 +194,7 @@ class PretaskReport:
     prompt: str = ""  # what the answering model was given for the recall
     status_lines: list[str] = field(default_factory=list)
     hint_in_prompt: bool = False
-    read_marks_status: bool = True  # whether read_note of the superseded note says so
+    read_marks_status: bool = False  # whether read_note of the superseded note says so
     bare_cited: list[str] = field(default_factory=list)  # recall of the task alone: the notes it cites
     bare_passages: bool = True  # ... and whether its prompt held source passages
     passages_in_prompt: bool = False
@@ -271,7 +271,7 @@ def run_check(bundle: Path, writer: Writer, rules: Rules, report: PretaskReport,
         reads = asyncio.run(tools(wiki, [("read_note", {"path": p}) for p in best]))
         report.read = {p: r.content[0].text for p, r in zip(best, reads, strict=True)}
         old = report.read["plans/decision-dec-12-banner-images.md"].lower()
-        report.read_marks_status = "superseded" in old or "replaced" in old
+        report.read_marks_status = "status: superseded" in old
         report.reply_chars = chars(recall) + report.search_chars + sum(map(chars, reads))
         bare = asyncio.run(tools(wiki, [("recall", {"question": BARE_QUESTION})]))[0]  # the task alone, as a question
         report.bare_cited = list(bare.structured_content["notes"])
@@ -338,8 +338,8 @@ def show(r: PretaskReport) -> None:
         print(f"   - {line}")
     print("\n3. Limits")
     superseded = next(h for hs in r.search_hits.values() for h in hs if "dec-12" in h["path"])
-    print(f"   search alone returns the superseded note with no mark: {superseded}")
-    print(f"   read_note of the superseded note says it is superseded: {r.read_marks_status}")
+    print(f"   search keeps the superseded note in its word rank, marked in status: {superseded}")
+    print(f"   read_note of the superseded note carries its status line: {r.read_marks_status}")
     print(f"   recall of the task alone: source passages in its prompt: {r.bare_passages} (cited {len(r.bare_cited)} notes)")
     print("   the answer text above is written by a stand-in; the library's part is the prompt it was given:")
     print(f"     status lines: {r.status_lines}")

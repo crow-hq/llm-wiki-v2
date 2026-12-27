@@ -214,7 +214,7 @@ def test_the_notes_and_the_passages_are_ranked_by_the_one_bm25_of_lexical(
     avg = 7 / 3
     want_x = term(lexical.idf(3, 2), 2, 3, avg) + term(lexical.idf(3, 2), 1, 3, avg)
     assert scores["x"] == want_x and scores["z"] == term(lexical.idf(3, 2), 1, 2, avg)
-    assert from_index == 4 and got and len(summed) > from_index
+    assert from_index in (2, 4) and got and len(summed) > from_index  # a call a word with numpy, a call a posting without
     index.close()
     wiki.close()
 

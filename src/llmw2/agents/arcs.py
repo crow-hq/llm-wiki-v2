@@ -43,13 +43,26 @@ import math
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
-from functools import lru_cache, partial
+from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from llmw2.agents import linking
 from llmw2.agents.prompts import UPDATE, Prompts
 from llmw2.agents.steps_classic import incoming_values
-from llmw2.bundle.tree import CHANGED_BY, CHANGES, Folder, Note, arcs_of
+from llmw2.bundle.tree import (
+    ARC_TYPES,
+    CHANGED_BY,
+    CHANGES,
+    REMOVED,
+    Folder,
+    Note,
+    arc_state,
+    arcs_of,
+    fields_match,
+    latest_source,
+    note_sources,
+)
 
 if TYPE_CHECKING:
     from llmw2.agents.steps import StepContext
@@ -101,7 +114,7 @@ def _named(root: Folder, values: set[str], allow: Callable[[Note], bool] | None)
     notes = root.all_notes()
     held: dict[str, list[Note]] = {}
     for note in notes:
-        for value in _title_values(tuple(str(s.get("title") or "") for s in _sources(note))):
+        for value in _title_values(note):
             held.setdefault(value, []).append(note)
     cap = max(linking.RARE_MIN_CAP, linking.RARE_MAX_SHARE * len(notes))
     scores: dict[str, float] = {}
@@ -117,9 +130,16 @@ def _named(root: Folder, values: set[str], allow: Callable[[Note], bool] | None)
     return [by_rel[rel] for rel in sorted(scores, key=lambda rel: (-scores[rel], rel))]
 
 
-@lru_cache(maxsize=4096)
-def _title_values(titles: tuple[str, ...]) -> frozenset[str]:
-    return frozenset(v for v in incoming_values("\n".join(titles)) if not _YEAR.match(v))
+_TITLE_VALUES: dict[Path, tuple[tuple[str, ...], frozenset[str]]] = {}  # by note: its sources' titles, and the values they hold
+
+
+def _title_values(note: Note) -> frozenset[str]:
+    """The values the titles of a note's sources hold, worked out again only when the titles change; those of its old titles go."""
+    titles = tuple(str(s.get("title") or "") for s in _sources(note))
+    held = _TITLE_VALUES.get(note.path)
+    if held is None or held[0] != titles:
+        held = _TITLE_VALUES[note.path] = titles, frozenset(v for v in incoming_values("\n".join(titles)) if not _YEAR.match(v))
+    return held[1]
 
 
 def ahead_of(notes: list[Note], day: str, naming: frozenset[str] = frozenset()) -> UpdateAhead | None:
@@ -130,14 +150,12 @@ def ahead_of(notes: list[Note], day: str, naming: frozenset[str] = frozenset()) 
 
 
 def _sources(note: Note) -> list[dict[str, Any]]:
-    sources = note.frontmatter.get("sources")
-    return [s for s in sources if isinstance(s, dict)] if isinstance(sources, list) else []
+    return note_sources(note.frontmatter)
 
 
 def _latest_source(note: Note) -> tuple[str, str]:
     """The resource and the title of the last source a note cites ("" for none)."""
-    sources = _sources(note)
-    last = sources[-1] if sources else {}
+    last = latest_source(note.frontmatter) or {}
     return str(last.get("resource") or ""), str(last.get("title") or last.get("resource") or "")
 
 
@@ -208,6 +226,24 @@ def _add(frontmatter: dict[str, Any], key: str, entries: list[dict[str, Any]]) -
     return bool(new)
 
 
+def turn(frontmatter: dict[str, Any], key: str, note: str, of: str, value: bool) -> str:
+    """Take off the arc of `key` that names `note` (and the earlier source `of`), or with `value` put it back: its type, "" for no such
+    arc. One taken off keeps its place, as REMOVED with its type under `was`: no reader sees it, and `_add` does not write it again."""
+    found = frontmatter.get(key)
+    held: list[Any] = found if isinstance(found, list) else []
+    for i, arc in enumerate(held):
+        if not isinstance(arc, dict) or (str(arc.get("note")).lstrip("/"), arc.get("of") or "") != (note, of):
+            continue
+        kind = str(arc.get("was" if value else "type"))
+        if kind in ARC_TYPES:
+            now = {**arc, "type": kind if value else REMOVED, "was": kind}
+            if value:
+                del now["was"]
+            frontmatter[key] = [*held[:i], now, *held[i + 1 :]]
+            return kind
+    return ""
+
+
 def _checked(frontmatter: dict[str, Any], day: str) -> bool:
     if str(frontmatter.get(CHECKED) or "") >= day:
         return False
@@ -215,33 +251,42 @@ def _checked(frontmatter: dict[str, Any], day: str) -> bool:
     return True
 
 
-def status(frontmatter: dict[str, Any], rel: str, exists: Callable[[str], bool]) -> str:
+def shown_by(where: dict[str, Any] | None, note_at: Callable[[str], Note | None]) -> Callable[[str], bool] | None:
+    """The `shown` of `status` for a reader of the notes `where` keeps; None without one."""
+    if not where:
+        return None
+    return lambda rel: (note := note_at(rel)) is not None and fields_match(note.frontmatter.get("fields"), where)
+
+
+def status(
+    frontmatter: dict[str, Any], rel: str, exists: Callable[[str], bool], shown: Callable[[str], bool] | None = None
+) -> str:
     """The lines a reader gets from the arcs of the note at `rel`, with the state they give it; "" without any. `changed_by`: the later
     documents that changed it (`of`: an arc inside the note, between two of its own sources); `changes`: the earlier notes its
     document changes, with what that leaves of them; `checked_on` with no `changed_by`: the later documents that name its sources were
     checked against it, the last one recorded on that day, and none was found to change it (what was checked and recorded, no more). An
-    arc that names a note `exists` says is not there is left out."""
+    arc that names a note `exists` says is not there is left out. A note that `shown` leaves out is not named: the reader is told that this
+    one was changed, and when, not by which."""
     out = []
     later = [e for e in arcs_of(frontmatter, CHANGED_BY) if e.get("of") or e["note"] == rel or exists(e["note"])]
     if later:
-        gone = any(e["type"] in ("replaces", "withdraws") for e in later)
-        whole = gone and all(not e.get("of") for e in later)
-        state = "superseded" if whole else "partly superseded" if gone else "in force, amended"
-        out.append(f"Status: {state}: " + "; ".join(_changed_by(e) for e in later) + ".")
+        out.append(f"Status: {arc_state(later)}: " + "; ".join(_changed_by(e, shown) for e in later) + ".")
     elif checked := str(frontmatter.get(CHECKED) or "").strip():
         said = f"checked against the later documents that name its sources, last recorded on {checked}: none was found to change it"
         out.append(f"Status: {said}.")
-    earlier = [e for e in arcs_of(frontmatter, CHANGES) if exists(e["note"])]
+    earlier = [e for e in arcs_of(frontmatter, CHANGES) if exists(e["note"]) and (shown is None or shown(e["note"]))]
     if earlier:
         out.append("Changes: " + "; ".join(_changes(e) for e in earlier) + ".")
     return "\n".join(out) + "\n" if out else ""
 
 
-def _changed_by(entry: dict[str, Any]) -> str:
+def _changed_by(entry: dict[str, Any], shown: Callable[[str], bool] | None = None) -> str:
     done, when = _DONE[entry["type"]], f" on {entry['on']}" if entry.get("on") else ""
     title = entry.get("title") or entry["note"]
     if entry.get("of"):  # both documents are sources of this note
         return f'its earlier source "{entry.get("of_title") or entry["of"]}" was {done} by its later source "{title}"{when}'
+    if shown is not None and not shown(entry["note"]):
+        return f"{done} by a note left out here{when}"
     return f'{done} by "{title}" (/{entry["note"]}){when}'
 
 
@@ -250,10 +295,12 @@ def _changes(entry: dict[str, Any]) -> str:
     return f'{entry["type"]} "{entry.get("title") or entry["note"]}" (/{entry["note"]}){since}, {_LEFT[entry["type"]]}'
 
 
-def with_status(notes: Sequence[Note], exists: Callable[[str], bool]) -> list[Note]:
+def with_status(
+    notes: Sequence[Note], exists: Callable[[str], bool], shown: Callable[[str], bool] | None = None
+) -> list[Note]:
     """`notes` as an answer reads them: a note with arcs (or `checked_on`) as a copy that carries its `status`, the others as they are."""
     out = []
     for note in notes:
-        lines = "" if note.status else status(note.frontmatter, note.rel, exists)
+        lines = "" if note.status else status(note.frontmatter, note.rel, exists, shown)
         out.append(replace(note, status=lines) if lines else note)
     return out

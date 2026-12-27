@@ -12,6 +12,7 @@ __copyright__ = (
 )
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -29,6 +30,7 @@ from tests.wiki.fakes import ContentLLM
 from tests.wiki.problems import errors
 from tests.wiki.test_delete_by_index import complete
 from tests.wiki.test_ingest_many import make_wiki
+from tests.wiki.test_path_safety import link_folder
 from tests.wiki.test_sheets import workbook
 
 SECRET = "the purple falcon lands at midnight"
@@ -246,6 +248,70 @@ def test_the_archived_version_of_a_note_that_moved_goes_with_it(wiki: Wiki) -> N
     assert not list((wiki.cfg.bundle / ".archive").rglob("*.md")) and "falcon" not in everything(wiki)
 
 
+def test_the_archived_versions_of_the_notes_that_stay_name_nothing_of_what_was_purged(wiki: Wiki) -> None:
+    # ARRANGE: a See-also entry has the title and the summary of the note it leads to, and a revision archives it with the note
+    texts = {"a": ("red-1", SECRET), "b": ("blue-1", OTHER), "c": ("green-1", "the third one"), "d": ("gold-1", "the fourth one")}
+    wiki.ingest_many([doc(f"{name}.md", *text) for name, text in texts.items()])
+    notes = {n.title: n for n in wiki.store.load().all_notes()}
+    red, blue, green, gold = (notes[f"About {topic}"] for topic, _ in texts.values())
+    wiki.store.link(blue, red)
+    wiki.store.link(blue, green)
+    wiki.store.archive_note(blue)
+    arc = {"note": red.rel, "type": "amends", "title": red.title, "on": "2026-01-01"}
+    wiki.store.change_frontmatter(green, lambda fm: fm.update(changes=[arc]) is None)
+    wiki.store.archive_note(green)
+    gold.body = f"{gold.body.rstrip()}\n\nRead [this](/{red.rel}) and [that](/{green.rel}).\n"
+    wiki.store.archive_note(gold)
+    archive = wiki.cfg.bundle / ".archive"
+    assert sum("red-1" in file_text(p) for p in archive.rglob("*.md")) == 3
+
+    # ACT
+    report = wiki.purge(KEY_A)
+
+    # ASSERT
+    kept = "\n".join(file_text(p) for p in sorted(archive.rglob("*.md")))
+    assert report is not None and report.archived == [] and len(list(archive.rglob("*.md"))) == 3
+    assert "red-1" not in everything(wiki) and "falcon" not in everything(wiki)
+    assert "* [About green-1](" in kept and "Read this and [that](" in kept and OTHER in kept  # the rest is as it was
+
+
+@pytest.mark.parametrize("since", ["another note took its place", "it has another title"])
+def test_an_archived_version_that_links_to_where_a_purged_note_was_does_not_keep_its_title(wiki: Wiki, since: str) -> None:
+    # ARRANGE: no move follows the links of the archived versions
+    wiki.ingest_many([doc("a.md", "red-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    notes = wiki.store.load().all_notes()
+    blue, red = next(n for n in notes if "blue" in n.rel), next(n for n in notes if "red" in n.rel)
+    wiki.store.link(blue, red)
+    wiki.store.archive_note(blue)
+    wiki.create_folder("/", "elsewhere", "Somewhere else.")
+    moved = wiki.move_note(red.rel, "/elsewhere")
+    if since == "it has another title":
+        wiki.store.change_frontmatter(moved, lambda fm: fm.update(title="Crimson") is None)
+    else:
+        red.path.write_text(file_text(blue.path), encoding="utf-8")
+
+    # ACT
+    wiki.purge(KEY_A)
+
+    # ASSERT
+    assert "About red-1" not in everything(wiki)
+
+
+def test_a_delete_leaves_the_archived_versions_of_the_other_notes_as_they_were(wiki: Wiki) -> None:
+    # ARRANGE
+    wiki.ingest_many([doc("a.md", "red-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    blue, red = sorted(wiki.store.load().all_notes(), key=lambda n: n.rel)
+    wiki.store.link(blue, red)
+    version = wiki.cfg.bundle / wiki.store.archive_note(blue).lstrip("/")
+    before = file_text(version)
+
+    # ACT
+    wiki.delete_note(red.rel)
+
+    # ASSERT
+    assert file_text(version) == before
+
+
 # -- the log -------------------------------------------------------------------------------------------------------
 
 
@@ -459,6 +525,105 @@ def test_no_word_the_model_wrote_for_a_purged_document_is_left_in_any_file_of_th
     assert report is not None and report.folders == [f"/{MARKER}"] and report.described == []
     assert holding(wiki, MARKER) == [] and not (wiki.cfg.bundle / MARKER).exists()
     assert OTHER in everything(wiki) and folders_of(wiki) == ["/blue"] and errors(wiki.check()) == []
+
+
+def test_a_purge_takes_the_note_out_of_the_conflicts_noted_and_leaves_the_others(wiki: Wiki, monkeypatch: pytest.MonkeyPatch) -> None:
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    root = wiki.cfg.bundle
+    txn._note_conflicts(root, {n.rel: "it was changed after the interrupted filing" for n in wiki.store.load().all_notes()})
+    read, wipe = txn._read, txn.wipe
+
+    def held(path: Path) -> bytes | None:
+        if path.parent.name == "blue":
+            raise PermissionError(13, "held by another program")
+        return read(path)
+
+    def wiped(where: Path) -> None:
+        with monkeypatch.context() as patch:
+            patch.setattr(txn, "_read", held)
+            wipe(where)
+
+    monkeypatch.setattr(txn, "wipe", wiped)
+    wiki.purge(KEY_A)
+
+    assert holding(wiki, MARKER) == []
+    assert [rel.partition("/")[0] for rel, _ in txn.conflicts(root)] == ["blue"]
+
+
+def test_a_purge_while_a_program_holds_the_conflicts_says_so_and_the_filer_empties_them_later(
+    wiki: Wiki, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    root = wiki.cfg.bundle
+    txn._note_conflicts(root, {n.rel: "changed" for n in wiki.store.load().all_notes()})
+    read = txn._read
+
+    def held(path: Path) -> bytes | None:
+        if path.name == "conflicts":
+            raise PermissionError(13, "held by another program")
+        return read(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(txn, "_read", held)
+        report = wiki.purge(KEY_A)
+
+    assert report is not None and "undo" in report.pending and holding(wiki, MARKER) == [txn.CONFLICTS_FILE]
+    wiki._start_filer()
+    for _ in range(300):
+        if MARKER not in (root / txn.CONFLICTS_FILE).read_text(encoding="utf-8"):
+            break
+        time.sleep(0.1)
+    wiki.close()  # the files the filer locks cannot be read while it runs (Windows)
+    assert holding(wiki, MARKER) == [] and [rel.partition("/")[0] for rel, _ in txn.conflicts(root)] == ["blue"]
+
+
+def test_a_purge_names_the_folder_that_keeps_the_images_of_a_write_that_was_not_undone(
+    wiki: Wiki, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # ARRANGE: a write that touches the note and a folder kept elsewhere through a link, and does not end
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    root = wiki.cfg.bundle
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere/f.md").write_text("x", encoding="utf-8")
+    link_folder(root / "linked", tmp_path / "elsewhere")
+    note = next(n for n in wiki.store.load().all_notes() if n.rel.startswith(MARKER))
+    monkeypatch.setattr(cli, "make_wiki", lambda **_: wiki)
+    section = txn.Txn(root, id=None)
+    section.before_write(root / "linked/f.md", b"y")
+    section.before_write(note.path, b"z")
+    wiki.store.init()
+
+    # ACT
+    code = cli.main(["--bundle", str(root), "purge", KEY_A, "--yes"])
+
+    # ASSERT
+    [aside] = txn.asides(root)
+    assert {rel.rpartition("/")[0] for rel in holding(wiki, MARKER)} == {aside, f"{aside}/trash"}
+    assert code == 0 and f"delete it by hand: {aside}" in capsys.readouterr().err
+    shutil.rmtree(root / aside)
+    assert holding(wiki, MARKER) == []
+
+
+def test_a_conflict_noted_after_a_purge_cut_as_it_shortened_the_file_is_not_lost(wiki: Wiki, monkeypatch: pytest.MonkeyPatch) -> None:
+    wiki.ingest_many([doc("a.md", f"{MARKER}-1", SECRET), doc("b.md", "blue-1", OTHER)])
+    root = wiki.cfg.bundle
+    gone, stays = sorted((n.rel for n in wiki.store.load().all_notes()), reverse=True)
+    txn._note_conflicts(root, {gone: "changed"})
+    (root / gone).unlink()
+
+    ftruncate = os.ftruncate
+
+    def cut(fd: int, size: int) -> None:
+        if os.path.samestat(os.fstat(fd), os.stat(root / txn.CONFLICTS_FILE)):
+            raise OSError("the power went")
+        ftruncate(fd, size)
+
+    with monkeypatch.context() as patch, pytest.raises(OSError, match="the power went"), wiki.store.lock(undo=False):
+        patch.setattr(os, "ftruncate", cut)
+        txn.wipe(root)
+    txn._note_conflicts(root, {stays: "changed"})
+
+    assert txn.conflicts(root) == [(stays, "changed")]
 
 
 def test_a_dry_run_names_the_folders_that_a_purge_removes(wiki: Wiki) -> None:

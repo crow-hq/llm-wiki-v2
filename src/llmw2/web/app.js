@@ -30,6 +30,7 @@ function renderFolder(f, isRoot) {
   for (const n of f.notes) {
     const b = document.createElement("button");
     b.className = "note-link"; b.textContent = n.title; b.title = n.summary; b.dataset.path = n.path;
+    if (n.state) { b.dataset.state = n.state; b.title = `${n.state}. ${n.summary}`; } // changed by a later document (`agents.arcs`)
     b.onclick = () => (location.hash = "#/note/" + n.path);
     kids.append(withButtons(b, [[`Delete the note ${n.title}`, "trash", () => deleteNote(n)]]));
   }
@@ -113,7 +114,7 @@ function home() {
     </div>
     <div class="cards">
       <div class="card">${ICONS.folder}<div><b>${folders} folder${folders === 1 ? "" : "s"}</b><span>New ones appear when nothing fits, or make your own with + Folder in the sidebar.</span></div></div>
-      <div class="card">${ICONS.note}<div><b>Notes and files</b><span>Write a note with + Note, or drop text, Markdown, PDF, Word, PowerPoint, Excel or OpenDocument files: a spreadsheet gives a note per sheet. PDFs need a text layer.</span></div></div>
+      <div class="card">${ICONS.note}<div><b>Notes and files</b><span>Write a note with + Note, or drop text, Markdown, HTML, PDF, Word, PowerPoint, Excel or OpenDocument files: a spreadsheet gives a note per sheet. PDFs need a text layer.</span></div></div>
       <div class="card">${ICONS.search}<div><b>Ask anything</b><span>Answers cite the notes they come from: click one to read it.</span></div></div>
     </div>`, true);
   findVoyage().then((v) => { // a wiki that carries a voyage offers it again
@@ -153,12 +154,15 @@ async function noteView(path, { actions = true } = {}) {
     const versions = [ // a note revised in place points to its archived versions, an archived one to the current note
       archived && fm.archived_from ? `<div>Current version: ${link(fm.archived_from, fm.archived_from)}</div>` : "",
       fm.previous_version ? `<div>Previous version: ${link(fm.previous_version, fm.previous_version)}</div>` : ""].join("");
-    const arcs = (key) => (Array.isArray(fm[key]) ? fm[key] : []).filter((e) => e && e.note && !e.of && ARC_VERB[e.type]); // update arcs (`agents.arcs`); one inside the note itself is left out
-    const arcItem = (e, verb) => `<li><b>${verb}</b> ${link(e.note, e.title || e.note)}</li>`;
+    const arcs = (key) => (Array.isArray(fm[key]) ? fm[key] : []).filter((e) => e && e.note && ARC_VERB[e.type]); // update arcs (`agents.arcs`)
+    const arcItem = (e, verb, button) => `<li>${e.of ? `Its earlier source ${link(e.of, e.of_title || e.of)}: ` : ""}<b>${verb}</b> ${e.of ? esc(e.title || "a later source") : link(e.note, e.title || e.note)}${
+      e.on ? `<span class="on">${esc(e.on)}</span>` : ""}${button && actions ? ` <button class="btn ghost small" type="button" data-arc="${esc(e.note)}" data-of="${esc(e.of || "")}" data-said="${esc(`${verb.toLowerCase()} "${e.title || e.note}"`)}">${button}</button>` : ""}</li>`;
     const later = arcs("changed_by"), earlier = arcs("changes");
-    const gone = later.some((e) => e.type !== "amends");
-    const arcsHtml = (later.length ? `<div class="arcs ${gone ? "superseded" : "amended"}" role="note" aria-label="${gone ? "Superseded" : "Amended"}">
-        <div class="state">${gone ? "Superseded" : "Amended"}</div><ul>${later.map((e) => arcItem(e, ARC_VERB[e.type].by)).join("")}</ul></div>` : "")
+    const off = (Array.isArray(fm.changed_by) ? fm.changed_by : []).filter((e) => e && e.note && e.type === "removed" && ARC_VERB[e.was]); // taken off by a person (`Wiki.set_arc`)
+    const state = { superseded: "Superseded", "partly superseded": "Partly superseded" }[n.state] || "Amended", gone = state !== "Amended";
+    const arcsHtml = (later.length ? `<div class="arcs ${gone ? "superseded" : "amended"}" role="note" aria-label="${state}">
+        <div class="state">${state}</div><ul>${later.map((e) => arcItem(e, ARC_VERB[e.type].by, "Not so")).join("")}</ul></div>` : "")
+      + (off.length ? `<ul class="arcs-from">${off.map((e) => arcItem(e, "Not " + ARC_VERB[e.was].by.toLowerCase(), "Put back")).join("")}</ul>` : "")
       + (earlier.length ? `<ul class="arcs-from">${earlier.map((e) => arcItem(e, ARC_VERB[e.type].of)).join("")}</ul>` : "");
     const kind = fm.type === "Source" ? "raw source · " : archived ? "archived version · " : "";
     return { n, html: `<div class="crumbs">${kind}/${esc(n.path)}</div>
@@ -212,7 +216,8 @@ async function ask(question) {
   if (asking?.ticket !== ticket) return;
   const ids = hits.map((h) => h.path);
   $("#st-search").outerHTML = `<li class="ok"><b>✓</b><span>Found ${ids.length} note${ids.length === 1 ? "" : "s"} by search <em>no model · ${ms} ms</em></span></li>`;
-  $("#found").innerHTML = hits.map((h, i) => `<a href="#/note/${esc(h.path)}"><i>${i + 1}</i><span>${esc(h.title)}</span></a>`).join("");
+  $("#found").innerHTML = hits.map((h, i) => `<a href="#/note/${esc(h.path)}"${h.status ? ` title="${esc(h.status)}"` : ""}><i>${i + 1}</i><span>${esc(h.title)}</span>${
+    h.status ? `<em>${esc(h.status.split(":")[0])}</em>` : ""}</a>`).join("");
   try { // the brain, with the notes found lit and numbered in the search's order
     await loadD3();
     if (asking?.ticket !== ticket) return;
@@ -320,6 +325,7 @@ $("#view").addEventListener("click", (e) => {
   if (e.target.closest("[data-new-note]")) newNote();
   else if (e.target.closest("[data-empty]")) emptyWiki();
   else if (e.target.closest("[data-move-note]")) moveNote({ path: current, title: $("h2.title")?.textContent || current });
+  else if (e.target.closest("[data-arc]")) setArc(e.target.closest("[data-arc]"));
   else if (e.target.closest("[data-delete-note]")) deleteNote({ path: current, title: $("h2.title")?.textContent || current });
 });
 
@@ -395,6 +401,19 @@ $("#describeform").onsubmit = async (e) => {
   } catch (err) { $("#describe-error").textContent = err.message; $("#describe-error").hidden = false; }
   finally { ok.disabled = false; }
 };
+
+// -- a change recorded by mistake: taken off, or put back ------------------------
+async function setArc(button) {
+  const path = current, { arc: later, of, said } = button.dataset, value = button.textContent === "Put back";
+  const text = `Searches and answers will no longer say that this note is ${said}. No text changes, and filing that document again does not bring this back: you can, from this page.`;
+  if (!value && !await confirmDelete({ title: "Take this off?", text, action: "Take it off" })) return;
+  try {
+    await post("/note/arc", { path, later, of, value });
+    tell(value ? "Put back" : "Taken off", "ok");
+  } catch (e) { tell(e.message, "err"); }
+  refreshGraph();
+  if (current === path) showNote(path);
+}
 
 // -- deleting: a note, a folder, the whole wiki -------------------------------
 function confirmDelete({ title, text, action = "Delete", word = "" }) { // resolves true once the user confirms

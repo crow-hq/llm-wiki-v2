@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -28,7 +29,7 @@ from llmw2.agents.base import clean_tags, list_folders, list_notes
 from llmw2.agents.data import Candidate, NoteDraft, Route, Source
 from llmw2.agents.state import source_state, split_blocks
 from llmw2.bundle.files import extract_text
-from llmw2.bundle.tree import Folder, Note
+from llmw2.bundle.tree import Folder, Note, earlier, note_sources, source_day
 from llmw2.config import PROMPT_ROOM
 from llmw2.errors import InputError, ModelError, ReplyInvalid
 
@@ -54,6 +55,15 @@ MERGE_UNCHANGED_NOTE = (
     "\n\nThe previous reply returned the note unchanged, but the source has these values the note lacks; "
     'update the note with each of them, stating the value it replaces ("previously …") where it replaces one:\n'
 )
+# after the incoming text of a merge, when it is older than every source of the note (`late_note`), and at the end of the two requests
+# above: without it, what arrives last is taken for what holds
+MERGE_LATE_NOTE = (
+    "\n\nThe text above is of {day}, older than these sources of the existing note: {later}. Only where it conflicts with what the "
+    "note says from them, keep the note's fact as current and state this one as past, with its day. The other facts of this text, and "
+    "its updates to the rest of the note, are current.\n"
+)
+LATE_LISTED = 3  # most of those sources named, the latest
+LATE_TITLE = 120  # most characters of the title of each
 SOFT_CAP = 1.2 # a note body longer than the length asked for, times this, is logged, not cut
 
 # Routing options of the paper (§5.1 step 1) and consolidation options (step 3).
@@ -489,6 +499,7 @@ def merge(ctx: StepContext, note: Note, source: Source) -> NoteDraft:
     came = ", ".join(x for x in (source.title or title, source.resource) if x)
     reply_chars = len(existing) + ctx.cfg.target_note_chars(len(source.text))
     prompt, field = "librarian/merge", "incoming_body"
+    late = late_note(note, source)
     values: dict[str, Any] = {
         "title": note.title,
         "summary": note.summary,
@@ -497,7 +508,7 @@ def merge(ctx: StepContext, note: Note, source: Source) -> NoteDraft:
         "incoming_title": title,
         "incoming_summary": summary,
         "incoming_tags": tags,
-        "incoming_body": body[:budget],
+        "incoming_body": body[:budget] + late,
         "note_chars": ctx.cfg.target_note_chars(len(source.text), len(existing)),
         "incoming_from": f"written from {came}" if cand is not None else f"the source {came}",
         "source_text": "" if cand is not None else body[:budget],
@@ -513,7 +524,7 @@ def merge(ctx: StepContext, note: Note, source: Source) -> NoteDraft:
         if draft.body.strip() == existing.strip() and missing:
             log.warning("merge: the draft of %s is unchanged although the source has new values: asking again", note.rel)
             listed = _lost_originals(source.text[:budget], missing)
-            values["source_text"] += MERGE_UNCHANGED_NOTE + "\n".join(f"- {v}" for v in listed)
+            values["source_text"] += MERGE_UNCHANGED_NOTE + "\n".join(f"- {v}" for v in listed) + late
             again = ctx.ask_json(prompt, NoteDraft, **values)
             if not note_checks.echoes(again.body, MERGE_UNCHANGED_NOTE, existing + "\n" + source.text[:budget]):
                 draft = again
@@ -537,7 +548,7 @@ def merge(ctx: StepContext, note: Note, source: Source) -> NoteDraft:
     if lost and len(lost) > LOST_MAX * len(old):
         log.warning("merge: the draft of %s drops %d of %d values of the existing note: asking again", note.rel, len(lost), len(old))
         listed = _lost_originals(existing, lost)
-        values[field] = values[field] + MERGE_LOST_NOTE + "\n".join(f"- {v}" for v in listed)
+        values[field] = values[field] + MERGE_LOST_NOTE + "\n".join(f"- {v}" for v in listed) + late
         again = ctx.ask_json(prompt, NoteDraft, **values)
         if note_checks.echoes(again.body, MERGE_LOST_NOTE, existing + "\n" + body):
             log.warning("merge: the second draft of %s repeats the request instead of the note: the first is kept", note.rel)
@@ -545,7 +556,7 @@ def merge(ctx: StepContext, note: Note, source: Source) -> NoteDraft:
             draft = again
     # A small writer may copy the prompt's own words, its example included, as if they were facts of the note.
     told = "\n".join((ctx.prompts.load("librarian/merge"), ctx.prompts.load("librarian/merge_source"), MERGE_LOST_NOTE))
-    told += MERGE_UNCHANGED_NOTE
+    told += MERGE_UNCHANGED_NOTE + (MERGE_LATE_NOTE if late else "")
     if note_checks.echoes(f"{draft.summary}\n{draft.body}", told, f"{existing}\n{body}\n{source.text}"):
         log.warning("merge: the draft of %s copies the prompt's own words: the incoming note is added as a section", note.rel)
         return _appended(note, existing, cand, source)
@@ -677,13 +688,31 @@ def _row_cells(line: str) -> list[str] | None:
     return s[1:-1].split("|") if len(s) > 1 and s.startswith("|") and s.endswith("|") else None
 
 
+def late_note(note: Note, source: Source) -> str:
+    """What a merge is told of a `source` older than every source of the note, of which it names the last LATE_LISTED: it arrives last, and
+    is no news of what the note says. "" when one of them is not of a later day, or a day is not known: the writer cannot tell which
+    facts of the note come from which source, and would take a real change for an old one."""
+    mine = {"event_day": source.event_day, "event_at": source.event_at}
+    held = note_sources(note.frontmatter)
+    if not held or not all(earlier(mine, s) for s in held):
+        return ""
+    # a title is the text of others: one line, short and with no quotes of its own, so that it stays a name inside the sentence
+    later = ", ".join(f'"{_name(s)}" ({source_day(s)})' for s in held[-LATE_LISTED:])
+    return MERGE_LATE_NOTE.format(day=source_day(mine), later=later)
+
+
+def _name(source: Mapping[str, Any]) -> str:
+    """The title of a `source` entry of a note, as `late_note` names it."""
+    return " ".join(str(source.get("title") or "").split()).replace('"', "'")[:LATE_TITLE]
+
+
 def _source_values(note: Note, existing: str, source: Source, budget: int, reply_chars: int) -> dict[str, Any]:
     return {
         "title": note.title,
         "summary": note.summary,
         "tags": ", ".join(note.tags) or "(none)",
         "body": existing,
-        "source_text": source.text[:budget],
+        "source_text": source.text[:budget] + late_note(note, source),
         "length_rule": "",
         "reply_chars": reply_chars,
         "language_of": source.text or existing,

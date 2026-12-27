@@ -174,12 +174,12 @@ def tour(wiki: Wiki, writer: Writer, rules: Rules) -> dict[str, Any]:
     answer_report = wiki.ask("What was the turbidity at the north outlet in March?")
     show("\n4. ask(): a replaced report is read, flagged superseded, and its replacement is the one in force", answer_report)
 
-    # 5. search() is a plain ranking with no model: it does not drop or reorder superseded notes. Use the arcs to filter or mark.
+    # 5. search() is a plain ranking with no model: it does not drop or reorder superseded notes, and Hit.status carries the mark.
     hits = wiki.search("turbidity north outlet RP-310")
-    print("\n5. search() ranks by words only; mark the superseded hits yourself from the arcs")
-    superseded = {rel for rel, a in arcs_of.items() if any(e["type"] in ("replaces", "withdraws") for e in a.get("changed_by", []))}
+    print("\n5. search() ranks by words only; Hit.status marks superseded hits")
     for hit in hits:
-        print(f"   {hit.rank}. {hit.path:50} {'SUPERSEDED' if hit.path in superseded else 'in force'}")
+        print(f"   {hit.rank}. {hit.path:50} {hit.status or 'in force'}")
+    superseded = {h.path for h in hits if h.status.startswith("superseded")}
 
     # 6. A note whose arcs name it is moved or deleted with the arcs following; deleting the later note drops the arc that pointed at it.
     wiki.delete_note(new_report)

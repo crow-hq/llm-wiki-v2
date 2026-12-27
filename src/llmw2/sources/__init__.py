@@ -12,6 +12,18 @@ __copyright__ = (
 
 from llmw2.sources.base import Change, ChangeBatch, SourceConnector
 from llmw2.sources.local import LocalFolderSource
+from llmw2.sources.notes import ImportReport, import_notes
 from llmw2.sources.sync import SyncReport, documents, estimate, sync
 
-__all__ = ["Change", "ChangeBatch", "LocalFolderSource", "SourceConnector", "SyncReport", "documents", "estimate", "sync"]
+__all__ = [
+    "Change",
+    "ChangeBatch",
+    "ImportReport",
+    "LocalFolderSource",
+    "SourceConnector",
+    "SyncReport",
+    "documents",
+    "estimate",
+    "import_notes",
+    "sync",
+]

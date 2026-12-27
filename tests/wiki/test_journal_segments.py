@@ -11,8 +11,12 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import os
+import subprocess
+import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -424,3 +428,78 @@ def test_recycle_phase2_never_zeroes_segment_already_freed_and_claimed(
             fresh.close()
     finally:
         w.close()
+
+
+# -- check, while a segment is being reused and after a process died at it ------------------------------------------------------
+
+
+def _reuse_problems(root: Path) -> list[tuple[str, str]]:
+    return [(p.severity, p.message) for p in check(root) if "reused" in p.message]
+
+
+@pytest.mark.parametrize("held", ["before the zeros", "while it writes them"])
+def test_check_says_nothing_of_a_segment_that_is_being_reused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str) -> None:
+    j, _ = _filled(tmp_path)
+    inside, go = threading.Event(), threading.Event()
+    name = "_set_header" if held == "before the zeros" else "_zero_used"
+    real = getattr(J, name)
+
+    def paused(*args: object) -> None:
+        if name == "_set_header":
+            real(*args)  # the flag is on the disk, `prepare.lock` is not taken yet
+        if not inside.is_set():
+            inside.set()
+            go.wait(30)
+        if name == "_zero_used":
+            real(*args)
+
+    monkeypatch.setattr(J, name, paused)
+    done: list[bool] = []
+    t = threading.Thread(target=lambda: done.append(j.recycle(1)), daemon=True)
+    t.start()
+    try:
+        assert inside.wait(30)
+        assert _reuse_problems(tmp_path) == []
+    finally:
+        go.set()
+        t.join(30)
+    assert done == [True] and _reuse_problems(tmp_path) == []
+
+
+def test_check_reports_a_reuse_that_a_process_died_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    j, _ = _filled(tmp_path)
+    j.close()
+    die = (
+        "import os, sys; from pathlib import Path; from llmw2.bundle import journal as J; from tests.wiki.test_journal import new; "
+        "J._zero_used = lambda path: os._exit(7); new(Path(sys.argv[1])).recycle(1)"
+    )
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
+    assert subprocess.run([sys.executable, "-c", die, str(tmp_path)], env=env, timeout=120).returncode == 7
+
+    [(severity, message)] = _reuse_problems(tmp_path)
+    assert severity == "error" and "when a process died" in message
+
+    def no_lock(self: J.FileLock, timeout: float | None = None) -> bool:
+        raise PermissionError("no locks here")
+
+    with monkeypatch.context() as m:
+        m.setattr(J.FileLock, "acquire", no_lock)
+        [(severity, message)] = _reuse_problems(tmp_path)
+    assert severity == "warning" and "interrupted" in message
+
+    new(tmp_path).finish_recycling()
+    assert _reuse_problems(tmp_path) == []
+
+
+def test_checks_at_once_all_report_a_reuse_that_a_process_died_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    j, _ = _filled(tmp_path)
+
+    def die(path: Path) -> None:
+        raise OSError("cut before the zeros")  # the lock is let go, the flag stays: as after a death
+
+    with monkeypatch.context() as m, pytest.raises(OSError):
+        m.setattr(J, "_zero_used", die)
+        j.recycle(1)
+    with ThreadPoolExecutor(4) as pool:  # each takes the lock the others try
+        found = list(pool.map(lambda _: _reuse_problems(tmp_path), range(400)))
+    assert [p for p in found if [severity for severity, _ in p] != ["error"]] == []

@@ -5,6 +5,276 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [2.2.0] - 2026-12-26
+
+One memory can serve several projects and agents: what is saved carries its labels and its author, and a question can keep to one project.
+A text from outside (a page, a mail, the output of a tool) can be declared as such, and then never changes the user's notes. In a wiki with
+notes in two languages one search, or one question, finds the notes of both. Web pages are read as text. A synced folder is read as its
+owner keeps it: what its `.gitignore` files leave out stays out, and a file moved or renamed keeps its note with no model call. An Obsidian
+vault or another OKF wiki can be taken in as it is. While one session files into a large wiki the others wait much
+less, and the Brain page can be read with thousands of notes.
+
+Before you upgrade, read Changed: some files are refused, a synced folder may give fewer documents, and some calls refuse what they
+accepted, or report what they raised. The first search after upgrading makes the index of the source passages again, from the raw copies
+and with no model call: a few seconds on a large wiki. See [Upgrading](docs/upgrading.md#from-21-to-22).
+
+### Added
+
+- `external=True` on `remember`, `ingest`, `ingest_file` and `sync` says that the user neither said nor wrote the text. So do `external`
+  on the MCP tools `remember`, `remember_file` and `sync_folder` and in `POST /ingest` and `POST /upload`, and `--external` on the
+  `ingest` and `sync` commands. The code, not a model, keeps such a text apart: it is not merged into a note that is not external, does
+  not revise one or mark it as replaced, and adds no link to it. Its note is marked wherever it is read (`Note.external`, `Hit.external`,
+  `Answer.external`, `external` in the reply of `recall`, a line in `read_note` and in the prompt of the answer), also after a `rebuild`.
+  An answer that rests on external notes ends with a line that names them: those it cites or, when it cites none, those that alone have
+  the number, the code or the address it gives. Limits: the model may still believe the text; a value the answer writes in another form is
+  missed; and if an agent saves back, as its own text, an answer that cites an external note, the mark is lost. See
+  [the guide](docs/library/index.md#agent-memory-from-python).
+- A text that a person does not see and a model would read. The characters no screen shows (the letters of the Unicode tags, long runs of
+  characters of no width, the marks that show a text in reverse) are left out of every text that comes in, and of what the MCP tools give,
+  also from the notes you have. The text that a web page hides with its own tags, or a Word document as hidden text, is kept, since it may
+  be an answer that opens with a click, and marked `[hidden on the page]`. Fewer false statements hidden in a page reach a note as facts;
+  some still do. See [Agent memory from Python](docs/library/index.md#agent-memory-from-python).
+- `translation` on `Wiki.search` and `Wiki.ask`, the MCP tools `search` and `recall`, `GET /search`, `POST /ask`, `llmwiki2 search` and
+  `llmwiki2 ask` (`--translation`): the words of the query, or the question, in the other language of a wiki with notes in two, in the
+  same search and with no extra model call. An answer picks the passages of the sources and the rows of a sheet by both languages too.
+  Over MCP the client's model fills it by itself. `Wiki.languages` gives the languages of the notes.
+- `fields` on the MCP tool `remember`, as on `Wiki.remember`: labels, such as the project, that `where` of `recall` and `search` finds a
+  memory by. `GET /search` takes `where=KEY=VALUE` (repeatable), as `llmwiki2 search --where`. See
+  [One memory for several projects](docs/wiki/memory.md#one-memory-for-several-projects).
+- `llmwiki2 setup` offers the search by meaning when Ollama runs on this computer. It proposes a small model, EmbeddingGemma 2 (304 MB,
+  downloaded if you say so), or takes one of yours: its name in Ollama, the path of a `.gguf` file or the address of a server. It tests the
+  model and writes the prefixes it wants. A wiki with an embedder keeps it, and a script is asked nothing.
+  [The embedder](docs/wiki/providers.md#the-embedder-optional) says when it is worth it: in one memory for many projects, customers or
+  people, whose notes look alike.
+- A search, or `recall`, whose `where` asks for a field that no note has says so and names the fields there are, instead of giving nothing
+  and no word: `Hits.unmet`, `message` over MCP and HTTP. The same for a value that no note has.
+- `import_notes`, `llmwiki2 sync FOLDER --as-notes` and `as_notes` on the MCP tool `sync_folder` take in a folder whose Markdown files are
+  notes already, an Obsidian vault or another OKF wiki, with no model call: folders, links, tags, properties (under `fields`) and days.
+  The folder is only read. Imported again, it brings what changed; a note changed here too is left as it is, and the report says so. No
+  later document is merged into one of these notes, and `rebuild` refuses to have a model write them again unless told to (`--imported`,
+  `imported=True`). [The guide](docs/library/index.md#taking-in-notes-that-exist-already) says what is lost.
+- A `.llmwikiignore` in a synced folder, written as a `.gitignore`, leaves files out of every sync, or takes back what `.gitignore` leaves
+  out (`!FOLDER/**`). `import_notes` follows it too, and reads no `.gitignore`. `LocalFolderSource(exclude=...)` takes the same lines, for
+  a folder that cannot be written in.
+- `sync` of a folder says how many files it left out and why (`passed_over`), those of a type it does not read included, and names the
+  first notes that `.gitignore` hides. `sync --estimate` counts the documents by folder.
+- `in_force=True` on `Wiki.search` leaves out the notes that are fully superseded, and `external=False` the external ones, before the best
+  `k` are taken. The MCP tool `search` and `GET /search` have the same two (`in_force=true`, `external=false`), and `llmwiki2 search` has
+  `--in-force` and `--no-external`.
+- The hits of `search` carry `day` (the day of the latest source's event) and `status` (the note is superseded, partly superseded or
+  amended, with the path and the day of the later note), left out when empty. `read_note` over MCP gives the same as `Day:` and `Status:`
+  lines under the title.
+- A note marked amended or superseded by mistake: **Not so** on its page takes the update arc off, and **Put back** undoes it (`Wiki.set_arc`,
+  `POST /note/arc`). The arc does not come back when the later document is filed again. The page also shows the state in the catalogue and
+  among the notes a search found, with the day, and the arcs inside one note; `GET /tree` and `GET /note` give it as `state`.
+- `at` (an ISO 8601 datetime with offset, or `YYYY-MM-DD` for 12:00 UTC) on the MCP tools `remember` and `remember_file`, `POST /ingest`,
+  `POST /upload` and `llmwiki2 ingest --at` says when the fact happened. It is kept as `event_at` and `event_day`.
+- Keys are masked. A key whose form says what it is (the start that some thirty services give theirs, a private key, a signed token, the
+  password in an address, in a `curl -u` or in a link) becomes `[masked]` before a text is saved or read by one of the wiki's models: memories,
+  documents, synced folders, imported notes. The code does it, always, with no option and no model call. So does what the memory's tools
+  give, also from the notes you have. A password in plain words, a PIN or a key of another form is not seen:
+  [Secrets](docs/wiki/memory.md#secrets).
+- `OKF_SECRET_CHECK=true`, off by default, with the client's models: the request for the folder of a memory also asks whether its text
+  holds a password, a code or a key. One that seems to is set aside instead of filed, and what says so gives its id and never its text;
+  one reply files a false alarm. It reduces the secrets left in the notes and does not protect from them:
+  [Secrets](docs/wiki/memory.md#secrets) says what it misses.
+- The MCP memory can serve only some of its tools: `OKF_MCP_TOOLS`, or `llmwiki2 mcp --tools search,read_note,remember,recall` (`reply`
+  comes along when one of them needs it). By default it serves all of them, as before.
+- `reply` takes `at_most`, on the call that starts a run of the filing job: the run stops after that many memories and says how many still
+  wait.
+- The MCP tool `create_area` takes a `parent`, an existing folder to open a subfolder under. Empty, it opens a top-level one as before.
+- When a memory of `remember` waits and does not move, `status`, the receipt (`Receipt.held()`) and the reply of the MCP tool (`warning`)
+  say which one, the last error and how many wait with it: it failed three times in a row for a reason that may pass, or a purge of its key
+  has files that cannot be deleted yet, or the model does not answer and all wait. Only the process that files knows it.
+- `status` over MCP says when the version installed on disk is not the one the server runs, and to restart it.
+- `rebuild` without `--yes` says how many notes it cannot make again (no raw copy) and how many texts are not in the folder given.
+- A note's `sources` and the raw copy name the `author` of the text, when one was given.
+
+### Changed
+
+- When the embedder does not answer, `search`, `ask` and `recall` find the notes by their words alone and say so: `Hits.words_alone`,
+  `message` in `Answer`, over HTTP and in the MCP tools, a warning in `status`. It is asked again after a minute, and the notes saved
+  meanwhile are embedded then. Before, every search failed after its retries, one in line behind the other. A server of Ollama that is
+  not there is asked once, no longer three times.
+- The agent saves more of what you settle while you ask for something else. The lines that `llmwiki2 setup` writes in `CLAUDE.md` or
+  `AGENTS.md`, the instructions of the MCP server and the description of `remember` ask it to look in every message for how your work is
+  done, to save it without a word in its reply, and to leave out a password, what holds only once, and a leave to act without asking
+  together with what it lets the agent do. It may still keep such a leave now and then, written as if it were a rule: look at what it
+  saved (`log.md` in the wiki's folder lists it). **Run `llmwiki2 setup` again to get the new lines**: the server's instructions alone do
+  less. A session reads somewhat more.
+- An argument that an MCP tool or an HTTP route does not have is still ignored, and now the answer says so: "filter is not an argument of
+  recall: ignored", as one more text and `ignored` in the structured content of a tool, as `ignored` in the JSON object of a route. A `where`
+  written `filter` was answered from the whole wiki, with nothing that said it. Without such an argument the answers are as they were.
+- `.html` and `.htm` files are read as text with headings, lists, table rows, code and the addresses of links to the web (not in menus),
+  in the encoding of the page, instead of as their source: far fewer tokens for the same page, and no new dependency. Scripts, styles,
+  templates, comments and the `alt` of images are not read. Menus, footers and the text a page hides are, the last with a mark: for
+  somebody else's pages use `external=True`. A page with no text at all is an error, as a scanned PDF is. Pages filed before keep their notes, and a sync asks no
+  model for them; to have them read again, `rebuild` from their folder, or change them. See
+  [HTML pages](docs/library/steps.md#html-pages).
+- Files too large to read are refused with an `InputError`: a PDF, or a Word, PowerPoint or OpenDocument text, with more than 10 million
+  characters (before, a PDF had no limit and the others were cut at 20 million); an Office or OpenDocument file with more than 200 MB of
+  XML (before, 512 MiB); a PDF with a page that shows more than 500,000 characters. `OKF_MAX_TEXT_CHARS`, `OKF_MAX_XML_MB` and
+  `OKF_MAX_PAGE_CHARS` change the limits. Spreadsheets are still cut, and say so.
+- `sync` and `rebuild` of a folder, and `sync_folder`, may give fewer documents. They leave out what the `.gitignore` files of the folder
+  do and, **with or without a `.gitignore`**, `node_modules`, Python environments, caches marked by a `CACHEDIR.TAG` and npm's lock files.
+  What the wiki already holds is still followed. `--no-ignore` and `ignore=False` read them as before; `sync_folder` says which notes are
+  hidden and the line of `.llmwikiignore` that takes them back.
+- A file of a synced folder that is moved or renamed with the same text keeps its note and costs no model call; the report counts it as
+  `unchanged`. A spreadsheet is still filed again.
+- The first `sync` of a folder after a `rebuild` goes through the notes once for each 200 files, and no longer twice for each file.
+- `sync`, `import_notes` and `rebuild` of a folder stop when a folder in it cannot be listed, and nothing that cannot be read counts as
+  removed. Before, a drive that dropped, or a subfolder that could not be opened, could pass for documents removed, and `--purge-removed`
+  deleted their notes. A folder that may not be opened and never gave a document is passed over by `sync` and `import_notes`, with a
+  warning. See [reliability](docs/reliability.md#known-limits).
+- `sync` also stops when the folder is gone, or has no document left although some were taken from it: a drive that is not mounted looks
+  like that. If you removed them on purpose, put a document in the folder and sync again.
+- `rebuild` deletes nothing, and says why, where it used to go on. With no document to file again, `report.stopped` says so: before, a
+  call with no item emptied the wiki, and **a wiki whose notes were all written by hand lost them all, for good**. It is an `InputError`
+  when a file of the folder given does not open, or while another `rebuild` runs on the same wiki, which used to leave documents twice.
+- A `rebuild` from the wiki's own copies (`raw_items()`, `llmwiki2 rebuild` with no folder, the MCP tool) keeps the raw copies of the
+  texts it files, and the new notes cite them. The `generated.at` of a raw copy has microseconds.
+- `purge` and `forget` are no longer an error while a program holds a file they have to delete, or while an interrupted write cannot be
+  undone. What `remember` kept is forgotten at once, the files go in the background, and the report says what is left (`pending`), why and
+  what to do (`held`, new). A program that relied on the error has to look at these two.
+- Until those files are gone, what is given again under the same key waits, so that it is not deleted with them. A document is refused
+  with `NoteChanged` (`sync` lists it in `errors`, and the next one files it). A memory of `remember` is saved and stays in the queue,
+  with the later ones of its key, and `drain` and `Receipt.wait` raise `FilerError`.
+- A memory that keeps failing for a reason that may pass (a text the model refuses or never finishes) no longer holds up the others. They
+  are filed, the later ones of its key excepted, and it is tried again after a delay that grows. Filed at last, it counts as arrived before
+  them, so that an old value does not pass for the current one. When several fail one after the other it is the model, and all wait as
+  before. With the client's models, the run after one that failed starts from the others.
+- `forget` with the id of a memory set aside (or `delete_note` of its `pending:<id>`, or `purge("pending:<id>")`) takes out that one
+  alone. Before, it took out the whole key, with the note an earlier or a later text of it had made.
+- `remember` with a `key` that starts with `external:` and without `external=True` is an `InputError`: that prefix names the memories
+  given as external.
+- `remember` with the same `key` and a text the key had before (A, B, then A again) is a new version, and A is back in force. Before, it
+  was taken as a retry and B stayed. It is still a retry while the text is the key's last version, or when `at` is the one given the first
+  time and the journal still holds that entry; any other retry that arrives after a later version brings the older text back.
+- When memories were set aside after three failures of the models, `search` and `recall` over MCP end with a line that says how many
+  (`set_aside`), and `search` and `ask` on the command line print it on stderr, as their text is in no result. `status` names the first
+  five, and `read_note` of `pending:<id>` gives the text, both with all it was remembered with and what to do.
+- With the client's models, filing the memories of `remember` no longer holds the wiki while the client thinks: another session, or the
+  same client, can move a note or open a folder meanwhile. The steps of a memory may then run more than once, so a step of your own that
+  writes outside the wiki sees each run. `remember_file`, `sync_folder` and `rebuild` hold the wiki as before.
+- `status()["filer"]` is `"other"` also in a process whose own filer waits while another process files. Before, it was `"idle"`.
+- In a wiki with notes in exactly two languages, the schema of the MCP tools `search` and `recall` shows `translation`, naming the two,
+  and lists it as required, so that models fill it. The server still serves a call without it. Any other wiki lists the same arguments as
+  before.
+- The schemas of the results of the MCP tools no longer carry generated `title`s: a few hundred characters less in every session.
+- Renaming an area, merging two and the tidy-up at the end of a batch are done whole or not at all: when a process dies in one, the next
+  to open the wiki puts it back, with what was edited or added in the folder meanwhile. They take longer, as every file is made safe
+  first. While another program holds a file that has to go back nothing is filed or moved, and the error names it (503 over HTTP);
+  `remember` still keeps what it is given.
+- On Windows, the commands write UTF-8 into a pipe or a file, and a console shows a replacement for the characters it lacks. Before, they
+  stopped with `UnicodeEncodeError` at an emoji.
+- A large wiki is held for less time. The first write of a process reads the wiki before it asks for the lock: with 2,300 notes the other
+  sessions wait about half a second, where they waited about five. The index of words that ranks the candidate notes is updated only for
+  the notes added, changed or removed, and the search by words scores only the notes that hold a word of the query, with the same results.
+  Filing itself is not faster: with the client's models, whose replies make the steps run again, a text takes about a tenth of a second
+  more of the wiki's own work than before.
+- On the Brain page cards no longer cover each other, a folder of hundreds of notes shows its notes and not a white disc, and a note has
+  the colour of its area, or under Formats that of its file type.
+- The description of the MCP tool `remember` asks the client's model to say in the first sentence when what it saves is not settled yet (only
+  tried, supposed or proposed), and who would settle it: such a note could be read later as a decision.
+
+### Fixed
+
+- With some embedders, Ollama refused a note dense in tokens (a table, code, some alphabets) instead of cutting it, and that one note left the
+  whole wiki searched by words. The request now goes again with a wider batch.
+- Filing a memory in a wiki of thousands of notes did two things again for every note each time: it made the path of its file and, past
+  4096 notes, read the titles of its sources. Both are now done once.
+- Searches that arrive while the passages' index is behind the raw folder no longer split the same copies and list the same folder each on
+  its own: one brings it up to date and the others wait for it. A purge made while others save and search no longer leaves copies it
+  deleted in that index, nor a search without a copy that is there.
+- A search listed the whole raw folder once per hit while the folder had just changed; it now looks once a search.
+- A setting nobody knows (`WikiConfig(mispelt=1)`, or a name in the settings file) was dropped without a word: a warning now names it.
+  `Wiki.from_env` takes `steps`, `author` and `redact` as `Wiki` does; it dropped them, and the wiki ran its own steps.
+- A note that a later one replaces or withdraws reads "superseded" also when a document merged into it had changed it before. It read "partly
+  superseded", and `in_force=True` kept it.
+- **The answer to a question asked on the page could not be seen**: the panel with it, and with the notes found, was transparent, since
+  2.0.0. On a page as narrow as a phone the box for the question had no width either.
+- With `where`, the status line of a note no longer gives the title and the path of a later or earlier note that `where` leaves out: it says
+  that the note was changed, and when. The version a note had before is read only if `where` keeps it too. In `search`, `ask`, the HTTP API,
+  the MCP memory and the command line. `where` is still a filter, not an access control.
+- **An earlier version of a document that arrived after the later one replaced its note.** When both have a day (`at`), the note now stays
+  as it is and the earlier version is only cited, with no model call for a merge. With no day, or on the same day, the last to arrive counts.
+  A `rebuild`, and a `purge` of another document of the note, file the same version again.
+- **A text of an earlier day that arrived last was merged as the latest news**, and its old value became the current one. When it is older
+  than every source of the note, the request to merge now gives its day and says that where the two conflict the note's fact stays and
+  this one is told as past, with its day. The other requests are the same as before. Not covered: a note that has sources both before
+  and after the text, and texts with no day (`at`).
+- The sources of a note are kept by day, not by arrival: after a text of an earlier day, `Hit.day` and the passages that `search`
+  and the answer read are still those of the most recent source.
+- A text given to `remember` again with other `fields` and no `key` was taken for a retry, and its fields were lost. It is another memory
+  now, with a note of its own when a field has another value.
+- **A batch with the same origin twice could keep the older text in force.** The later one was found "unchanged" before the one in front
+  of it was filed; `ingest_many` now looks again.
+- **A `rebuild` from the wiki's own copies that stopped or was killed lost the documents not filed yet, for good**, and running it again
+  did not say so. A raw copy that could not be read was deleted: it stays, and the report names it.
+- Such a rebuild filed the documents in the order of their names, and so did a `purge` or `forget` with the other documents of the notes
+  it deleted: a fact that had been replaced could come back as the current one. They are now filed in the order they had arrived, and keep
+  the titles of their sources as they were given.
+- After a `rebuild`, or a `purge` of another document of its note, a document marked as removed at its source is still marked. Before, it
+  was in force again and no `sync` marked it.
+- A file taken out of a synced folder just before or during a `rebuild` was never marked as removed. The next `sync` now marks it, and
+  does not delete its notes, also with `--purge-removed`: a warning names it.
+- After a `rebuild` or a `purge`, a document whose text ends with a line break, or has the line breaks of Windows, is known when it is
+  seen again. Before, it was filed a second time and merged into its own note.
+- A `rebuild` of a wiki whose top-level folders were all closed to filing deleted the notes and then filed nothing. It now opens a folder,
+  as in an empty wiki, also when that is one more than `max_top_folders`.
+- `rebuild` no longer says that the limit of top-level folders was reached when there was room, nor counts as "excluded by fields" a note
+  left out of a merge because it holds a later text. `check` stops asking for a cut rebuild to be run again when nothing is left to file,
+  or the wiki was emptied since (`clear`). A `sync` whose purge stopped says to run `rebuild`.
+- A `purge` or `forget` of a key given again before the first one was complete left what had been remembered under that key between the
+  two, and reported it as forgotten. It now takes it out too.
+- While a `purge` still had files to delete, a file renamed meanwhile, or the same text given with an origin for the first time, took the
+  copy away from it, and it ended with the text still in the wiki: it is now filed as a document of its own. A file renamed to the path
+  that was being purged went away with it.
+- `purge` of a spreadsheet also takes its sheets with a `#` in their name.
+- The other documents of a note that a `purge` deletes lost, filed again, the mark that a later document had changed them (CROW).
+- A model that did not answer for more than three days ended the thread that files what `remember` keeps.
+- A `purge` or `forget` left the title and the summary of a deleted note in the archived versions of the notes that linked to it.
+- A `purge` also takes the notes it deletes out of the list of conflicts of an interrupted filing (`.llmw2/journal/conflicts`), which kept
+  their paths. `Purged.aside`, new, lists the folders where the images of a write that could not be undone are kept: they may hold the
+  text, and are for you to look at and delete. `check` names them and `llmwiki2 purge` prints them.
+- With the client's models, a server that ends, or whose settings change, no longer waits up to 300 s for a purge cut before.
+- The versions of a `key` follow the order in which they were written to the journal. Before, after the journal reused a segment, or with
+  a clock set back between two calls, an older version could be filed or shown in the place of a newer one.
+- When `remember` is called again with the same `key` before the earlier entry is filed, `search`, `ask` and `read_note` show only the
+  latest version instead of both.
+- `read_note`, `ask` and `recall` read a text not filed yet whole, also a `# See also` section of its own, which they left out.
+- A memory set aside right after the journal began a new segment is no longer shown by `search` for another second, and `GET /note` of its
+  `pending:<id>` says in `status` that it is set aside.
+- Several sessions on one HTTP server no longer get the same requests of the filing job, nor answer them twice. One files; the others are
+  told so and go on.
+- A run of the filing job ends at the first memory that fails, also on a loaded machine. Before, it could miss the error and try the
+  memory again at once, which cost one of its three attempts.
+- With the client's models, a note that a new memory replaces is marked as superseded also when the client's reply gives another note of
+  the same request a 0 for every answer. Before, the marks of all the notes of that reply were lost with nothing said.
+- The index of the passages keeps the words of its copies when many change their time at once (a wiki copied, restored from a backup or
+  checked out by git). Before, an answer or a search could no longer find those passages.
+- An answer no longer misses what a note it read says. A passage could be left out because the note already had its words, and the note
+  then be shortened without them.
+- The text of a source or of a note stays in its own part of a prompt whatever it contains, and is not changed.
+- Properties nested too deep to be read are invalid YAML as any other, and the wiki goes on.
+- A connector that says there is more and gives the same page again made `sync` go on forever, and so did, from Python 3.12, a folder with
+  junctions that point at each other. It stops, and says which.
+- With `link_scope` `root` or `folder`, renaming a closed folder, or moving a note inside it, took away the See also entries between its
+  notes.
+- Merging an area that holds a file that is not a note says so and changes nothing. The notes had moved already when it said it.
+- A folder that another program holds open (Windows) is not renamed, and the error says so. One that cannot be tidied is left as it is,
+  with a warning, and no longer ends the batch with an error after the documents are filed.
+- Lines that somebody else puts in the frontmatter of the root `index.md` (a title, a licence), and keys added to a note's `generated`,
+  stay when the wiki writes the file again.
+- `check` no longer fails when another session purges, moves or deletes a file or a folder, or writes an index again, while it reads the
+  wiki, and no longer takes the reuse of a journal segment that is running for one that died.
+- When a newer version of llmwiki2 died in the middle of a write, this one leaves its undo log as it is, writes nothing and says what to
+  do. Earlier versions undo what they know and empty the log.
+- `status` no longer fails on a wiki opened on a relative path once its search index file exists.
+- The tests no longer leave gigabytes of temporary folders behind (`pytest>=7.3`).
+
 ## [2.1.1] - 2026-12-22
 
 Revisions of documents in Chinese and Japanese, and no outdated value left in a note when a merge can only add a section.
@@ -1493,6 +1763,7 @@ The first release of the `llm-wiki-v2` repository, built on Google's Open Knowle
 - The package and module are named `llmw2` and the command `llmwiki2`.
 - Dropped the OKF fork (own document parser, no viewer, no reference agent) and the Bifrost gateway.
 
+[2.2.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.2.0
 [2.1.1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.1.1
 [2.1.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.1.0
 [2.0.4]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.0.4

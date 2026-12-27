@@ -36,6 +36,7 @@ class HttpModel:
     retry_status = frozenset({408, 429, 500, 502, 503, 504, 529})
     attempts = 3
     backoff = 0.5  # seconds, doubled on each retry, plus up to as much again at random so clients don't retry in step
+    retry_transport = True  # False: a connection that fails or times out is not tried again
     max_retry_after = 30.0  # a provider's Retry-After is honoured up to this; longer waits fail instead of hanging a request
 
     def __init__(
@@ -46,7 +47,7 @@ class HttpModel:
         *,
         api_key: str = "",
         needs_key: bool = False,
-        timeout: float = 60.0,
+        timeout: float | httpx.Timeout = 60.0,
         client: httpx.Client | None = None,
         headers: Mapping[str, str] | None = None,
     ) -> None:
@@ -85,7 +86,7 @@ class HttpModel:
             try:
                 response = self.client.post(url, json=payload, headers=headers)
             except httpx.TransportError as e:
-                if attempt == self.attempts:
+                if attempt == self.attempts or not self.retry_transport:
                     raise ModelError(f"{self.kind} request to {url} failed: {self._without_key(e)}") from e
             else:
                 if response.status_code < 400:

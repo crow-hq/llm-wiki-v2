@@ -23,7 +23,7 @@
 | I want… | Start with | Go to |
 |---|---|---|
 | A company or professional brain over my documents | `uvx llmwiki2 demo` | [Company and professional brain](#company-and-professional-brain) |
-| One memory for Claude Code, Codex or my own agents | `uv tool install "llmwiki2[mcp]"` then `llmwiki2 setup` | [Agentic memory](#agentic-memory) |
+| One memory for all my projects, shared by Claude Code, Codex or my own agents | `uv tool install "llmwiki2[mcp]"` then `llmwiki2 setup` | [Agentic memory](#agentic-memory) |
 | A robot's memory that outlives its process | `llmwiki2 mcp` | [Robotic brain](#robotic-brain) <sub>preview</sub> |
 | To build and calibrate my own brain in Python | `pip install llmwiki2`, then `import llmw2` | [Build on it](#build-on-it) |
 | A personal brain, with no code | | [Crow, the desktop app](https://crowllmwiki.com/) |
@@ -68,6 +68,25 @@ recording of the guided voyage, which plays answers recorded beforehand and call
 <td valign="top"><b><a href="#robotic-brain">Robotic brain</a></b> <sub>preview</sub><br>A robot's memory that outlives its process: kill it, and a new one opens the same folder and carries on. Preview shown in simulation.<br><b>3 of 3</b> confirmed memories found after the kill in the simulated run.</td>
 </tr>
 </table>
+
+## New in 2.2
+
+- **One memory for all your projects.** Label what you save with its project and ask within that project, from any agent.
+  [How to set it up](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/memory.md#one-memory-for-several-projects).
+- **Other people's texts can't change your notes.** A web page or a mail can hide orders for your AI. Saved as `external`, which
+  the memory's instructions ask of the agent, such a text is kept apart by the code, not by a model: it is never merged into your notes,
+  never revises one and never marks one as replaced. In our test with hostile texts 0 of 92 notes changed, against 58 with 2.1.1.
+  A model can still believe a false text it finds: 4 times out of 60, against 45.
+  [How it was measured](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/reliability.md#8-hostile-texts).
+- **A key pasted by mistake is masked** before it is saved, when its form says what it is (`sk-…`, `ghp_…`, a private key, a password in an
+  address). A password in plain words is not seen.
+- **Your Obsidian vault, in one command.** `llmwiki2 sync ~/Vault --as-notes` takes it in as it is, folders, links, tags and properties, with no
+  model call. The vault is only read, and running it again brings what changed. Images and PDFs stay where they are.
+  [What is kept and what is not](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/library/index.md#taking-in-notes-that-exist-already).
+- **HTML pages read as text.** A `.html` file is no longer read as its source: the code keeps headings, lists, tables and links, and drops
+  scripts and styles. On 181 public web pages that is 17 times fewer characters in all, and at least 13 times fewer on half of them, with 2 words
+  of the articles lost out of 136,505. Menus and footers stay.
+  [How pages are read](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/library/steps.md#html-pages).
 
 ## New in 2.0
 
@@ -174,9 +193,10 @@ pip install llmwiki2
 llmwiki2                              # the page opens: pick a provider, paste its key, Save and start
                                       # one OpenRouter or OrcaRouter key covers the writer and the classifier
 llmwiki2 sync ~/Shared/handbook       # or keep a whole folder in step with the wiki
+llmwiki2 sync ~/Vault --as-notes      # or take in an Obsidian vault or another OKF wiki as it is, with no model
 ```
 
-- **Drop anything:** text, Markdown, PDF, Word, PowerPoint, Excel, OpenDocument. Each lands in the right folder, merged with
+- **Drop anything:** text, Markdown, HTML, PDF, Word, PowerPoint, Excel, OpenDocument. Each lands in the right folder, merged with
   what the wiki already knows; a spreadsheet gives a note per sheet.
 - **Ask in plain words:** when the notes it reads disagree, the answer is prompted to give every value.
 - **It stays right as it grows:** on 1,000 Enron mails, the right note was among those CROW read every time, against 76% at the start falling to 60% at the end with the LLM deciding alone ([benchmarks](https://github.com/crow-hq/llm-wiki-v2/blob/main/benchmarks/README.md#crow-as-the-wiki-grows)).
@@ -224,6 +244,9 @@ hybrid choice, with a small classifier, is quicker). Then talk to it in any lang
 
 - **One brain for all of them.** Agents and sessions share one folder on a machine, or one server over HTTP; every agent finds
   what the others remembered, also before it is filed.
+- **All your projects in it.** Label what you save with its project and ask within that project: notes of two projects are never merged, and
+  one customer's contract does not come up for another. Leave the label out to look everywhere.
+  [How to set it up](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/memory.md#one-memory-for-several-projects).
 - **Forget means gone.** `forget` takes a memory out for good, with the notes written from it: in our runs, once the background filer had finished, 0 bytes of the
   forgotten text were left in any file of the folder.
 - **Readable, so fixable.** A memory is merged into the note on its subject, in a folder that says what it holds, and every

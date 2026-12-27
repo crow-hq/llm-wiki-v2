@@ -11,6 +11,9 @@ entry's section asks the same request, byte for byte, it takes that answer inste
 differently (the section before changed a folder, or the notes the match reads) is asked as it would have been. So the section
 decides on the very requests it would have made without this; each answer is taken once, so a request asked twice (a vote) gets two
 answers, as from the model. A request still on its way when the section asks it is waited for, not asked twice.
+
+With the client's models the section of an entry of `remember`'s queue never waits for a model with the lock held (`Kept`,
+`Wiki._file`).
 """
 
 from __future__ import annotations
@@ -21,11 +24,15 @@ __copyright__ = (
 )
 
 import concurrent.futures
+import contextvars
 import threading
-from collections import deque
+from collections import Counter, deque
 from typing import Any
 
+from llmw2.bundle import txn
+
 Key = tuple[Any, ...]
+STALE_PASSES = 3  # passes that left an answer unused (the wiki changed meanwhile) before a section keeps the lock while it asks
 
 
 class Late(Exception):
@@ -79,6 +86,71 @@ class Answers:
         return call()
 
 
+class Unanswered(txn.Rerun):
+    """A section asked what has no answer yet. Not an Exception: no step may take it for a model that failed and fall back."""
+
+
+class Kept:
+    """The answers of one filing whose models are asked outside the wiki's lock, by request. A request with no answer yet ends the
+    section, what it wrote is undone, the request is made with the lock let go, and the section runs again from the start. Unlike
+    `Answers` they are not used up: each pass reads them again from the first (a request asked twice, a vote, has two), and only for
+    the very same request. A call that failed is kept as its answer, so that the step falls back as it would have."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by: dict[Key, list[tuple[bool, Any]]] = {}
+        self._used: Counter[Key] = Counter()
+        self._missing: list[tuple[Key, Any]] = []
+        self._dead: set[tuple[Key, int]] = set()  # answers a pass has left unused, counted once
+        self.stale = 0  # passes that left unused an answer no pass had left unused before: the wiki changed under them
+
+    @property
+    def holds(self) -> bool:
+        """Whether this pass asks what is missing under the lock, so that it ends however fast the wiki changes."""
+        return self.stale >= STALE_PASSES
+
+    def start(self) -> None:
+        """A new pass of the section: every answer is there to be read again."""
+        self._used.clear()
+        self._missing.clear()
+
+    def take(self, key: Key, call: Any) -> Any:
+        """In the section: the answer kept for this very request; else `Unanswered`, with the request noted for `ask`. A route's
+        choice also takes the answer given before folders were only added to it, as if the note had been filed just before."""
+        with self._lock:
+            if key[:2] == ("choice", "route"):  # the last part of a key: the options offered, each with its description
+                older = (k for k, got in self._by.items() if k[:-1] == key[:-1] and set(k[-1]) <= set(key[-1]) and self._used[k] < len(got))
+                key = next(older, key)
+            at, answers = self._used[key], self._by.get(key, [])
+            if at >= len(answers) and not self.holds:
+                self._missing.append((key, call))
+                raise Unanswered()
+            self._used[key] += 1
+        if at >= len(answers):
+            return call()
+        ok, out = answers[at]
+        if not ok:
+            raise out
+        return out
+
+    def ask(self) -> None:
+        """With the lock let go: make the requests the last pass missed, together when more than one, and keep what they give."""
+        unused = {(key, at) for key, answers in self._by.items() for at in range(self._used[key], len(answers))}
+        self.stale += not unused <= self._dead
+        self._dead |= unused
+
+        def one(call: Any) -> tuple[bool, Any]:
+            try:
+                return True, call()
+            except Exception as e:
+                return False, e
+
+        with concurrent.futures.ThreadPoolExecutor(len(self._missing)) as pool:  # each in a copy of the caller's context: usage follows
+            asked = [(key, pool.submit(contextvars.copy_context().run, one, call)) for key, call in self._missing]
+        for key, job in asked:
+            self._by.setdefault(key, []).append(job.result())
+
+
 class AheadClassifier:
     """The classifier as a step sees it, its `choice`, `nouls` and `nouls_and_choices` going through `answers` (ahead, or in the
     section)."""
@@ -112,7 +184,7 @@ class AheadClassifier:
 
 
 class AheadLLM:
-    """The writer as a step sees it, its JSON requests going through `answers` (the route's fallback, the one the route asks)."""
+    """The writer as a step sees it, its requests going through `answers`, JSON (the route's fallback, a merge) and plain text."""
 
     def __init__(self, inner: Any, answers: Answers, *, ahead: bool) -> None:
         self._inner = inner
@@ -122,11 +194,27 @@ class AheadLLM:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
+    def _through(self, key: Key, call: Any) -> Any:
+        return self._answers.ask(key, call) if self._ahead else self._answers.take(key, call)
+
     def json(self, system: str, user: str, schema: Any, *, op: str = "", max_tokens: int | None = None) -> Any:
         key = ("json", op, system, user, f"{schema.__module__}.{schema.__qualname__}", max_tokens)
 
         def call() -> Any:
             return self._inner.json(system, user, schema, op=op, max_tokens=max_tokens)
 
-        out = self._answers.ask(key, call) if self._ahead else self._answers.take(key, call)
+        out = self._through(key, call)
         return out.model_copy(deep=True) if hasattr(out, "model_copy") else out
+
+    def complete(self, system: str, user: str, *, cut: list[str] | None = None, **options: Any) -> str:
+        key = ("complete", system, user, cut is None, tuple(sorted(options.items())))
+
+        def call() -> tuple[str, list[str]]:
+            got: list[str] = []  # `cut` is an output: kept with the reply, given again with it
+            return self._inner.complete(system, user, **({} if cut is None else {"cut": got}), **options), got
+
+        out: str
+        out, got = self._through(key, call)
+        if cut is not None:
+            cut.extend(got)
+        return out

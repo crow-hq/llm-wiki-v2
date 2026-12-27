@@ -66,7 +66,7 @@ export async function showGraph(onLive, { deleteFolder, emptyWiki, newFolder, le
   function lit() { // what the lens and the focused folder stress, the legend that goes with it, and the folder buttons
     const G = field.graph, f = brain.focus, inside = within(f);
     const changed = new Set(G.arcs.flatMap((a) => [a.src, a.dst]));
-    field.set({ highlight: inside.length ? inside : brain.lens === "changes" ? [...changed] : [], lens: brain.lens === "changes", arcLabels: brain.lens === "changes", tile: brain.lens === "formats" ? 1.35 : 1 });
+    field.set({ highlight: inside.length ? inside : brain.lens === "changes" ? [...changed] : [], lens: brain.lens === "changes", arcLabels: brain.lens === "changes", formats: brain.lens === "formats", tile: brain.lens === "formats" ? 1.35 : 1 });
     document.querySelectorAll("[data-lens]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.lens === brain.lens)));
     const formats = {};
     for (const n of field.notes) if (n.format) formats[n.format] = (formats[n.format] || 0) + 1;

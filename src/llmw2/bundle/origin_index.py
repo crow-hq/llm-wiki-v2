@@ -23,6 +23,7 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import contextlib
 import os
 import struct
 import threading
@@ -59,6 +60,10 @@ class Copy:
     hash: str | None
     version: str | None
     removed: bool
+    external: bool  # `external: true` in its frontmatter: declared so when it was given
+
+
+Known = tuple[int, dict[str, str]]  # the time up to which raw copies are known, and by file name the origin of each
 
 
 class _Raws(dict[str, tuple[bytes, Copy | None]]):
@@ -117,16 +122,16 @@ class OriginIndex:
         """The modification time of raw/, for `raw_written`."""
         return _mtime(self.root / RAW)
 
-    def raw_written(self, name: str, before: int) -> None:
-        """The store saved the new raw copy `name`; `before` is `raw_time` taken before it did. In a session, if the copies
-        known were those of raw/ as it was then, this one is added to them and raw/ is not listed again for it: only a
-        change by someone else (a different time of the folder) will be."""
+    def raw_written(self, name: str, before: int, frontmatter: dict[str, Any]) -> None:
+        """The store saved the new raw copy `name`, with that frontmatter; `before` is `raw_time` taken before it did. In a session,
+        if the copies known were those of raw/ as it was then, this one is added to them and raw/ is not listed again for it: only
+        a change by someone else (a different time of the folder) will be."""
         with self._lock:
             raw = self.root / RAW
             key = str(raw)
             if not self.session or self._synced.get(key) != before:
                 return
-            _update(self._raws, name, _Found(raw / name), _parse_copy)
+            _update(self._raws, name, _Found(raw / name), lambda name, _: _copy(name, frontmatter))
             self._synced[key] = self._trusted[key] = _mtime(raw)
 
     def touch(self, name: str) -> None:
@@ -164,17 +169,42 @@ class OriginIndex:
             found = {k: list(self._raws.by_key.get(k, {}).values()) for k in keys}
         return {k: sorted(v, key=lambda c: (c.seq, c.at, Path(c.name).stem)) for k, v in found.items()}
 
-    def keys(self, prefix: str) -> set[str]:
-        """The origin keys starting with `prefix` (the sheets of one spreadsheet: "<key>#")."""
+    def keys(self, prefix: str, in_force: bool = False) -> set[str]:
+        """The origin keys starting with `prefix` (the sheets of one spreadsheet: "<key>#"); with `in_force`, those with a copy not
+        marked as removed."""
         with self._lock:
             self._refresh()
-            return {c.key for _, c in self._raws.values() if c is not None and c.key and c.key.startswith(prefix)}
+            copies = (c for _, c in self._raws.values() if c is not None and not (in_force and c.removed))
+            return {c.key for c in copies if c.key and c.key.startswith(prefix)}
 
-    def unclaimed(self, hash: str) -> list[Copy]:
-        """The copies saved without an origin whose text has this hash, oldest first."""
+    def in_force(self, prefix: str, since: Known | None = None) -> Known:
+        """The copies not marked as removed whose origin key starts with `prefix`, with the rest of their key. With `since`, what this gave
+        before (without those that do not matter any more), only the copies written after it are read: one changed by hand and given an
+        older time is not seen."""
+        raw = self.root / RAW
+        time_of_raw, now = _listed(raw)
+        at = time_of_raw - (RACY_NS if now - time_of_raw <= RACY_NS else 0)  # it may change again without showing it
+        if since is None:
+            with self._lock:
+                self._refresh()
+                kept: dict[str, str] = {}
+                copies = [copy for _, copy in self._raws.values()]
+        else:
+            entries = self._entries(raw)
+            new = {name for name, entry in entries.items() if (st := _stat({}, name, entry)) is None or st.st_mtime_ns > since[0]}
+            kept = {name: rest for name, rest in since[1].items() if name in entries and name not in new}
+            copies = []
+            for name in new:
+                with contextlib.suppress(OSError):  # vanished since the listing
+                    copies.append(_parse_copy(name, entries[name]))
+        found = (c for c in copies if c is not None and not c.removed and c.key.startswith(prefix))
+        return at, kept | {c.name: c.key.removeprefix(prefix) for c in found}
+
+    def unclaimed(self, hash: str, external: bool | None = None) -> list[Copy]:
+        """The copies saved without an origin whose text has this hash, oldest first; with `external`, only those that are, or are not."""
         with self._lock:
             self._refresh()
-            found = list(self._raws.by_hash.get(hash, {}).values())
+            found = [c for c in self._raws.by_hash.get(hash, {}).values() if external in (None, c.external)]
         return sorted(found, key=lambda c: (c.at, Path(c.name).stem))
 
     def hashes(self) -> set[str]:
@@ -187,35 +217,26 @@ class OriginIndex:
         """The notes citing any of `raws` ("/raw/…md"), each with the highest position in `raws` it cites."""
         if not raws:
             return {}
+        cited = self.cited(raws)
+        return {rel: at for at, raw in enumerate(raws) for rel in cited.get(raw, ())}
+
+    def cited(self, raws: Iterable[str]) -> dict[str, list[str]]:
+        """The notes citing each of `raws`, those that some note cites: one look at the folders and one walk of the notes for them all."""
+        wanted = {raw.encode(): raw for raw in raws}
+        found: dict[str, list[str]] = {}
         with self._lock:
             self._refresh(notes=True)
-            first: dict[str, int] = {}
-            for at, raw in enumerate(raws):
-                first.setdefault(raw, at)
-            wanted = [b"\0" + raw.encode() for raw in first]
-            newest: dict[str, int] = {}
             for rel, packed in self._notes.items():
-                if any(packed.find(w, _SIG.size) >= 0 for w in wanted):  # then read exactly: a name may hold another as a prefix
-                    cited = packed[_SIG.size + 1 :].decode().split("\0")
-                    if positions := [first[r] for r in cited if r in first]:
-                        newest[rel] = max(positions)
-        return newest
+                for name in packed[_SIG.size + 1 :].split(b"\0"):
+                    if (raw := wanted.get(name)) is not None:
+                        found.setdefault(raw, []).append(rel)
+        return found
 
     def _refresh(self, notes: bool = False) -> None:
         raw = self.root / RAW
         if not (self.session and self._unchanged(raw)):
             listed = _listed(raw)
-            # a raw copy that is a link must lead into the bundle, and in a raw/ kept elsewhere through one only the files named as raw
-            # copies are some (`links.Folders`, whose rule this is, would ask the system about each file)
-            own = links.inside(self.root, raw)
-            raws = {
-                e.name: e
-                for e in _scan(raw)
-                if e.name.endswith(".md")
-                and (own or links.RAW_NAME.fullmatch(e.name))
-                and e.is_file()
-                and (not e.is_symlink() or links.inside(self.root, e.path) or links.inside(raw, e.path))
-            }
+            raws = self._entries(raw)
             if self.session and str(raw) in self._synced:  # listed in this session: a copy is never edited, but by `touch`, so only
                 for name in self._raws.keys() - raws.keys():  # the new ones are read
                     del self._raws[name]
@@ -227,6 +248,20 @@ class OriginIndex:
             self._remember(raw, listed)
         if notes:  # only `citing` reads the notes: walking the whole tree for the other queries would cost a stat per note
             self._refresh_notes(self.root, "", trust=self.session)  # outside a session every folder is listed (and `_listing` kept)
+
+    def _entries(self, raw: Path) -> dict[str, os.DirEntry[str]]:
+        """The raw copies listed in `raw`, by name."""
+        # one that is a link must lead into the bundle, and in a raw/ kept elsewhere through one only the files named as raw copies are
+        # some (`links.Folders`, whose rule this is, would ask the system about each file)
+        own = links.inside(self.root, raw)
+        return {
+            e.name: e
+            for e in _scan(raw)
+            if e.name.endswith(".md")
+            and (own or links.RAW_NAME.fullmatch(e.name))
+            and e.is_file()
+            and (not e.is_symlink() or links.inside(self.root, e.path) or links.inside(raw, e.path))
+        }
 
     def _unchanged(self, path: Path) -> bool:
         """Whether the folder is as it was when last listed (and that was long enough after its last change)."""
@@ -383,9 +418,15 @@ def _update_note(notes: dict[str, bytes], name: str, entry: os.DirEntry[str]) ->
 
 def _parse_copy(name: str, entry: Any) -> Copy | None:
     try:
-        fm = OKFDocument.read(Path(entry.path)).frontmatter
+        return _copy(name, OKFDocument.read(Path(entry.path)).frontmatter)
+    except OKFDocumentError:
+        return None
+
+
+def _copy(name: str, fm: dict[str, Any]) -> Copy | None:
+    try:
         origin = Origin.from_dict(fm["origin"]) if isinstance(fm.get("origin"), dict) else None
-    except (OKFDocumentError, InputError):
+    except InputError:
         return None
     if origin is None and "origin" in fm:  # one that is no origin: not a copy to adopt either
         return None
@@ -398,6 +439,7 @@ def _parse_copy(name: str, entry: Any) -> Copy | None:
         hash=str(fm["hash"]) if fm.get("hash") else None,
         version=(origin.version or None) if origin else None,
         removed=bool(fm.get("removed")),
+        external=fm.get("external") is True,
     )
 
 

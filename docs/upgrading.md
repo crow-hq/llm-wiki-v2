@@ -40,8 +40,7 @@ and partial, and answers read the notes alone. It returns, with exit code 0, onc
 2.x needs no embedder, as 1.x did not: search then goes by words (BM25). An embedder helps when questions use other words
 than the notes, and on large wikis; the MultiHop-RAG figures in the README were measured with one (bge-m3). A local one
 through Ollama costs nothing but the time to embed the notes once. If your wiki already has one, `llmwiki2 index` also
-embeds the notes that have no vector yet. To add one (we recommend starting with bge-m3: `ollama pull bge-m3`, then two
-settings), see [The embedder (optional)](wiki/providers.md#the-embedder-optional).
+embeds the notes that have no vector yet. To add one (`llmwiki2 setup` proposes a small one when Ollama runs), see [The embedder (optional)](wiki/providers.md#the-embedder-optional).
 
 **3. Restart the client.** Each Claude Code or Codex session starts its own memory process: sessions already open keep
 running 1.x until you close them.
@@ -75,6 +74,40 @@ defaults that changed, and the settings that bring back 1.x's behaviour, are in 
   filed now that amends, replaces or withdraws a 1.x note marks both.
 - **With an embedder,** `search` joins the lists by words and by meaning with Reciprocal Rank Fusion, so its order can differ
   from 1.x; `OKF_EMBEDDER_FUSION=slots` gives the earlier order. With no embedder nothing changes.
+
+## From 2.1 to 2.2
+
+Update the package where your client or server runs it and restart it, as in the first step above; no note is rewritten. The index of the
+source passages changed format: the first search (or `llmwiki2 index`, to do it beforehand) makes it again from the raw copies, with no
+model call. It takes a few seconds on a large wiki (about 6 s with 2,300 notes).
+
+In a wiki with notes in two languages the MCP tools `search` and `recall` now show a field, `translation`, which the client's model fills by itself:
+restart the client to see it. A client of your own that validates its calls against the schema finds it under `required`; the server still serves a
+call without it. Nothing changes for a wiki in one language.
+
+Before you use `external`, update and restart every process that uses the wiki: a 2.1 process that files what 2.2 keeps drops the
+mark, and may join your own text into an external note. The same before you use `forget` or `purge` with the id of a memory set aside:
+a 2.1 process does not know that form, goes on counting the memory, and could keep its text if the call was cut half way.
+
+The same before you rename or merge areas. If a 2.2 process dies while it does, open the wiki with 2.2 before you go back to 2.1: it puts the
+folder back. A 2.1 process does not know how, and throws away what 2.2 needs to do it. From 2.2 on, a version that finds the undo log of a
+newer one stops, leaves the log as it is and says what to do.
+
+A folder you sync may give fewer documents. Its `.gitignore` files now count, and `node_modules`, Python environments, marked caches and
+npm's lock files (`package-lock.json`, `npm-shrinkwrap.json`) are left out even where there is no `.gitignore`. Nothing already in the wiki
+goes: a document filed before is still followed. If `.gitignore` hides notes you want in the wiki, the sync names the first ones: write
+`!FOLDER/**` in a `.llmwikiignore` in the folder, or use `--no-ignore`. Any other folder gives the same documents as before, except files
+over the new [size limits](configuration.md) and HTML pages with no text, which are errors now; the sync may also say which types of file
+it does not read.
+
+Keys with a known form are [masked](wiki/memory.md#secrets) in what comes in and in what the memory's tools give: there is nothing to turn on.
+A document that holds one, filed by 2.1, is filed again without it the next time its file changes. The copies on the disk from before still have it.
+
+`OKF_SECRET_CHECK` is new and off: nothing changes unless you turn it on. Memories saved by 2.1 and still queued are asked about too. If
+you go back to 2.1, first `forget` what was [set aside for a secret](wiki/memory.md#secrets) or have it filed.
+
+HTML files filed by 2.1 keep their notes, written from the page's source: a sync knows them and asks no model. To have them read as 2.2
+reads HTML, run `rebuild` from their folder, or change them. Your own `extract` step, if you gave one, is used as before.
 
 ## Going back to 1.x
 

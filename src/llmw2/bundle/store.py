@@ -27,6 +27,7 @@ import bisect
 import contextlib
 import contextvars
 import hashlib
+import itertools
 import logging
 import operator
 import os
@@ -38,21 +39,21 @@ import threading
 import time
 import uuid
 from array import array
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import yaml
 
-from llmw2.bundle import links, logfile, txn
+from llmw2.bundle import links, logfile, tree, txn
 from llmw2.bundle.document import DELIMITER, OKFDocument, OKFDocumentError, read_bytes, read_frontmatter
 from llmw2.bundle.filelock import FileLock, WaitBudget
-from llmw2.bundle.files import SUFFIXES
+from llmw2.bundle.files import SUFFIXES, title_of
 from llmw2.bundle.origin import Origin, OriginRecord, content_hash
 from llmw2.bundle.origin_index import RACY_NS as RACY_NS
-from llmw2.bundle.origin_index import OriginIndex
+from llmw2.bundle.origin_index import Known, OriginIndex
 from llmw2.bundle.tree import (
     CLOSED,
     INDEX,
@@ -69,6 +70,7 @@ from llmw2.bundle.tree import (
     device_safe,
     drop_links,
     drop_see_also,
+    is_imported,
     is_raw,
     is_remote,
     join_see_also,
@@ -200,6 +202,18 @@ def now_iso() -> str:
     return utc_now().isoformat(timespec="seconds")
 
 
+_saved = datetime.min.replace(tzinfo=UTC)  # the last time a raw copy was saved by this process
+_saved_lock = threading.Lock()
+
+
+def saved_at() -> str:
+    """The `generated.at` of a raw copy: with microseconds, and always later than the one before in this process."""
+    global _saved
+    with _saved_lock:
+        _saved = max(utc_now(), _saved + timedelta(microseconds=1))
+        return _saved.isoformat(timespec="microseconds")
+
+
 def _entry(title: str, link: str, text: str) -> str:
     """One OKF index / See-also line: `* [Title](link) - text`."""
     title = " ".join(title.split()).replace("[", "(").replace("]", ")")
@@ -242,6 +256,25 @@ class _Parsed(NamedTuple):  # a tuple, not a dataclass: one is made for every no
     changed: int  # st_ctime_ns: a time restored by hand (`cp -p`, `rsync -t`) leaves the stamp, not this one (where there is one)
     frontmatter: bytes  # pickled: each load hands out its own copy, which callers edit in place
     body: str
+    path: Path  # the file as a path, made once: making one for every note at every load is a third of what filing a memory costs
+
+
+class _ParsedCache:
+    """Parsed notes (`_parsed`), eviction epoch and lock, shared when a store borrows another's cache."""
+
+    def __init__(self) -> None:
+        self.entries: dict[str, _Parsed] = {}
+        self.epoch = 0  # bumped on `_delete` so a concurrent `load`/`note_at`/`folder_at` never restores evicted entries
+        self.lock = threading.Lock()
+        self.warm = False  # True once the tree was read ahead of a write and kept (`WikiStore.read_ahead`)
+        self.warming = threading.Lock()
+
+    def merge(self, seen: dict[str, _Parsed | None]) -> None:
+        for w, p in seen.items():
+            if p is None:
+                self.entries.pop(w, None)
+            else:
+                self.entries[w] = p
 
 
 @dataclass
@@ -280,8 +313,8 @@ class WikiStore:
         self.root = Path(root)
         self.actor = actor
         self._origins = OriginIndex(self.root)
-        self._parsed: dict[str, _Parsed] = {}  # note path -> what its file held, as of the last load
-        self._parsed_epoch = 0  # bumped on `_delete` so a concurrent unlocked `load`/`note_at`/`folder_at` never restores evicted entries
+        self._parsed_cache = _ParsedCache()  # parsed notes (note path -> last loaded), epoch and lock; shared via `borrow_parsed`
+        self._parsed_shared = False  # True once borrowed (`borrow_parsed`): fills from the first session too
         # a batch (`session`): the folders as the last load built them, by path, with the modification time of the folder
         # then, and the notes read while still recent (read again at the next load)
         self._depth = 0
@@ -353,9 +386,10 @@ class WikiStore:
         write_atomic(path, logfile.newest_first_to_oldest_first(read_utf8_or_latin1(path)))
         self._log = logfile.LogTail()
 
-    def recover(self) -> txn.Restored:
-        """Undo a filing that a process died in the middle of, if one did (the undo log is not empty and nobody holds the lock)."""
-        return self._recover(blocking=True)
+    def recover(self, *, blocking: bool = True) -> txn.Restored:
+        """Undo a filing that a process died in the middle of, if one did (the undo log is not empty and nobody holds the lock).
+        `blocking` false: do not wait for a writer at work, whose section is not to be undone."""
+        return self._recover(blocking=blocking)
 
     def _recover(self, *, blocking: bool) -> txn.Restored:
         """`blocking` false: only if the bundle is free right now (a process that holds it is in the middle of a section of its
@@ -378,10 +412,12 @@ class WikiStore:
         if not txn.pending(self.root):
             txn.sweep_trash(self.root)
             return txn.Restored()
-        done = txn.recover(self.root)
+        try:
+            done = txn.recover(self.root)
+        finally:  # also when a folder could not go back whole yet
+            self.forget()
         if done.rolled_back:
             log.warning("restored the wiki to before an interrupted filing (%d paths, %d left alone)", done.paths, len(done.conflicts))
-        self.forget()
         return done
 
     @contextlib.contextmanager
@@ -394,8 +430,9 @@ class WikiStore:
         rest of `.llmw2/`. The lock is not reentrant: do not nest it.
 
         The section is a transaction (`llmw2.bundle.txn`): every file it changes is saved first in an undo log, so a section that
-        raises, or a process that dies in it, leaves the bundle as it was. A section that moves or deletes whole folders
-        opens with `undo=False` and writes as it always did. A log left by a dead process is undone as the lock is taken.
+        raises, or a process that dies in it, leaves the bundle as it was. A section that deletes whole folders opens with
+        `undo=False` and writes as it always did. A log left by a dead process is undone as the lock is taken
+        (`txn.RestoreBlocked` while another program holds a file that has to go back: nothing is written).
         `id` is stored in the commit record; `after_commit` runs once the section is durable and before the log is emptied.
         """
         unlogged = False
@@ -405,24 +442,31 @@ class WikiStore:
                 yield
                 unlogged = True
             else:
-                yield from self._section(id, after_commit)
+                unlogged = yield from self._section(id, after_commit)
         if unlogged:  # the paths are not known: the index looks at the files, with the lock let go
             self.tell_written(None)
 
-    def _section(self, id: str | None, after_commit: Callable[[], None] | None) -> Iterator[None]:
-        """The transaction of a `lock` (held)."""
+    def _section(self, id: str | None, after_commit: Callable[[], None] | None) -> Generator[None, None, bool]:
+        """The transaction of a `lock` (held). Returns whether it moved a folder whole: what it wrote does not name the notes in it."""
         section = txn.Txn(self.root, id=id)
         try:
             with txn.active(section):
                 yield
             section.commit()
-        except BaseException:
+        except BaseException as e:
+            undone = False
             try:
                 section.rollback()
+                undone = True
             finally:
-                self.forget()  # what a session kept of the tree is not what is on disk now
+                if undone and isinstance(e, txn.Rerun):
+                    self._forget_written(section.touched())
+                else:
+                    self.forget(origins=False)  # what a session kept of the tree is not what is on disk now
+                self._origins.distrust()  # the origin index keeps what it read, each file checked again at its next look
             raise
-        self.tell_written(section.touched())  # before `after_commit`: what the journal is told is filed is in the index already
+        if not section.moves:
+            self.tell_written(section.touched())  # before `after_commit`: what the journal is told is filed is in the index already
         if after_commit is not None:
             try:
                 after_commit()
@@ -432,6 +476,7 @@ class WikiStore:
                 self.forget()
                 raise
         section.finish()
+        return bool(section.moves)
 
     def tell_written(self, written: list[str] | None) -> None:
         """Tell `on_written` (if set, and not held back by `written_later`) what was written; its errors are logged, never raised."""
@@ -480,6 +525,36 @@ class WikiStore:
         finally:
             if got is not None:
                 got.release()
+
+    _ahead = False  # True while `read_ahead` reads
+
+    def read_ahead(self, notes: Callable[[], int], use: Callable[[Folder], None]) -> None:
+        """Before the first write of a process asks for the lock, the long reading is made: the tree, whose parsed notes the `load`
+        under the lock takes for the files that did not change since, and what `use` computes from it. The other threads of the
+        process wait for it here, not for the lock. With no place to read (`reading`), a folder that goes while it is read, or a
+        call that bounds its waits (`waiting`, whose seconds are all for the lock), the section reads, as it did."""
+        cache = self._parsed_cache
+        if _bounded.get() is not None:
+            return
+        with cache.warming:
+            if cache.warm:
+                return
+            try:
+                with self.reading(notes()) as place:
+                    if not place:
+                        return
+                    with self._session_guard:
+                        fresh = not self._dirs  # else the session has read the tree already (`Wiki.plan`), and keeps it
+                    self._ahead = True  # kept for the `load` under the lock, in the first session too (`_fills`)
+                    try:
+                        use(self.load())
+                        cache.warm = fresh  # otherwise nothing was parsed here, and a later write reads ahead again
+                    finally:
+                        self._ahead = False
+                        if fresh:  # listed again under the lock: a note edited in place leaves its folder's time as it was
+                            self._stale()  # the notes whose files are as they were are taken from this listing, not made again
+            except OSError as e:  # read with no lock: another process may be moving what is read
+                log.debug("not read ahead of the write: %s", e)
 
     @contextlib.contextmanager
     def waiting(self, budget: WaitBudget) -> Iterator[None]:
@@ -577,42 +652,76 @@ class WikiStore:
                 self._origins.forget()
         self._log = logfile.LogTail()
 
+    def _forget_written(self, paths: Iterable[str]) -> None:
+        """A section that ends to run again was undone, `paths` what it wrote: what is kept of those folders goes, notes and all (they
+        may say what it wrote). Every other folder is listed again, so that what anybody else did meanwhile is seen, however coarse the
+        clock of its folder; a note whose file is as it was is not made again."""
+        with self._session_guard:
+            for path in (self.root / rel for rel in paths):
+                self._held.pop(str(path), None)
+                for key in (str(path), str(path.parent)):
+                    self._dirs.pop(key, None)
+                    self._loose.pop(key, None)
+            self._stale()
+        self._log = logfile.LogTail()
+
+    @property
+    def _parsed(self) -> dict[str, _Parsed]:
+        return self._parsed_cache.entries
+
+    def borrow_parsed(self, owner: WikiStore) -> None:
+        """Share `owner`'s parsed-note cache, eviction epoch and lock (`Wiki._borrow_sources`)."""
+        self._parsed_cache = owner._parsed_cache
+        self._parsed_shared = True
+
     def load(self) -> Folder:
         if not self.root.is_dir():
             raise FileNotFoundError(f"wiki not found: {self.root} (run `llmwiki2 init`)")
+        cache = self._parsed_cache
         if self._depth:
             with self._session_guard:
+                with cache.lock:
+                    epoch = cache.epoch
                 self._relisted = False
-                root = self._load_folder(self.root, "", "", None, self._parsed)  # `_parsed` outlives the session
-                if self._relisted and self._parsed:  # a folder listed again: what no note of the tree is any more goes
-                    live = {str(n.path) for n in root.all_notes()}
-                    self._parsed = {w: p for w, p in list(self._parsed.items()) if w in live}
+                seen: dict[str, _Parsed | None] = {}
+                root = self._load_folder(self.root, "", "", None, seen)  # `_parsed` outlives the session
+                with cache.lock:
+                    if cache.epoch == epoch:
+                        if self._relisted and cache.entries:  # a folder listed again: what no note of the tree is any more goes
+                            live = {str(n.path) for n in root.all_notes()}
+                            for gone in [w for w in cache.entries if w not in live]:
+                                del cache.entries[gone]
+                        cache.merge(seen)
                 return root
-        with self._session_guard:
-            epoch = self._parsed_epoch
-        seen: dict[str, _Parsed] = {}  # what this load met, so the cache never outgrows the wiki
+        with cache.lock:
+            epoch = cache.epoch
+        seen = {}  # what this load met, so the cache never outgrows the wiki
         folder = self._load_folder(self.root, "", "", None, seen)
-        with self._session_guard:
-            if self._parsed_epoch == epoch:
-                self._parsed = seen
+        with cache.lock:
+            if cache.epoch == epoch:
+                cache.entries.clear()
+                cache.entries.update({w: p for w, p in seen.items() if p is not None})
         return folder
 
     @property
     def _fills(self) -> bool:
-        return not self._depth or self._sessions > 1 or self._keeps
+        return not self._depth or self._sessions > 1 or self._keeps or self._parsed_shared or self._ahead
 
     def _note_of(
-        self, where: str, rel: str, folder: Folder | None, st: os.stat_result, stamp: Stamp, seen: dict[str, _Parsed]
+        self, where: str, rel: str, folder: Folder | None, st: os.stat_result, stamp: Stamp, seen: dict[str, _Parsed | None]
     ) -> Note | None:
-        """The note of a file: from `_parsed` (the stamp is the same) or read; `seen` (what this load keeps, `_parsed` itself in a
-        session) holds it once the file is older than RACY_NS, else not (a file written this very moment may change again unseen).
+        """The note of a file: from `_parsed` (the stamp is the same) or read; `seen` holds what this load keeps once the file is
+        older than RACY_NS, else None (a file written this very moment may change again unseen).
         None when the file cannot be read, or is gone since the listing (another process deleted or moved the note: the load
-        goes on as if it had not been listed). The first session of a store does not keep what it parses (`_fills`): the copy of the front
-        matter of every note costs about 3% of that session, and nothing in a process that has only one session will ever use it."""
+        goes on as if it had not been listed). The first session of a store does not keep what it parses (`_fills`), unless its cache is
+        shared: the copy of the front matter of every note costs about 3% of that session, and nothing in a process that has only one
+        session will ever use it."""
         # `same_stamp`: on Windows a listing gives no inode and `note_at` (a stat of the file) does
-        if (hit := self._parsed.get(where)) and same_stamp(hit.stamp, stamp) and hit.changed == st.st_ctime_ns:
+        with self._parsed_cache.lock:
+            hit = self._parsed_cache.entries.get(where)
+        if hit and same_stamp(hit.stamp, stamp) and hit.changed == st.st_ctime_ns:
             seen[where] = hit
-            return Note(Path(where), rel, pickle.loads(hit.frontmatter), hit.body, folder, stamp)
+            return Note(hit.path, rel, pickle.loads(hit.frontmatter), hit.body, folder, stamp)
         try:
             doc = OKFDocument.read(Path(where))
         except (FileNotFoundError, PermissionError):  # gone since the listing; or deleted while another process had it open, where the
@@ -620,14 +729,15 @@ class WikiStore:
         except OKFDocumentError as e:
             log.warning("skipping %s: %s", rel, e)
             return None
+        path = Path(where)
         if self._fills and time.time_ns() - st.st_mtime_ns > RACY_NS:
-            seen[where] = _Parsed(stamp, st.st_ctime_ns, pickle.dumps(doc.frontmatter), doc.body)
+            seen[where] = _Parsed(stamp, st.st_ctime_ns, pickle.dumps(doc.frontmatter), doc.body, path)
         else:
-            seen.pop(where, None)
-        return Note(Path(where), rel, doc.frontmatter, doc.body, folder, stamp)
+            seen[where] = None
+        return Note(path, rel, doc.frontmatter, doc.body, folder, stamp)
 
     def _load_folder(
-        self, path: Path, rel: str, description: str, parent: Folder | None, seen: dict[str, _Parsed]
+        self, path: Path, rel: str, description: str, parent: Folder | None, seen: dict[str, _Parsed | None]
     ) -> Folder:
         key = str(path)
         prior: dict[str, Note] = {}
@@ -711,9 +821,10 @@ class WikiStore:
         except (FileNotFoundError, NotADirectoryError):
             return None
         folder = Folder(path, "/".join(parts))
-        with self._session_guard:
-            epoch = self._parsed_epoch
-        seen: dict[str, _Parsed] = {}
+        cache = self._parsed_cache
+        with cache.lock:
+            epoch = cache.epoch
+        seen: dict[str, _Parsed | None] = {}
         descriptions: dict[str, str] | None = None
         for entry in entries:  # as `_load_folder` lists a folder
             name = entry.name
@@ -735,9 +846,9 @@ class WikiStore:
                 if (note := self._note_of(entry.path, child_rel, folder, st, stamp_of(st), seen)) is not None:
                     folder.notes.append(note)
         if seen:
-            with self._session_guard:
-                if self._parsed_epoch == epoch:
-                    self._parsed.update(seen)
+            with cache.lock:
+                if cache.epoch == epoch:
+                    cache.merge(seen)
         return folder
 
     def notes_at(self, rels: Iterable[str], folders: dict[str, Folder | None]) -> list[Note]:
@@ -948,21 +1059,22 @@ class WikiStore:
                     return None
                 st = os.stat(where)
         except OSError:  # gone: what was parsed of it is of no use any more
-            with self._session_guard:
-                self._parsed.pop(where, None)
+            with self._parsed_cache.lock:
+                self._parsed_cache.entries.pop(where, None)
             return None
         if not stat.S_ISREG(st.st_mode):
             return None
-        with self._session_guard:
-            epoch = self._parsed_epoch
-        seen: dict[str, _Parsed] = {}
+        cache = self._parsed_cache
+        with cache.lock:
+            epoch = cache.epoch
+        seen: dict[str, _Parsed | None] = {}
         note = self._note_of(where, rel, None, st, stamp_of(st), seen)
-        with self._session_guard:
-            if self._parsed_epoch == epoch:
-                if where in seen:
-                    self._parsed[where] = seen[where]
+        with cache.lock:
+            if cache.epoch == epoch:
+                if (p := seen.get(where)) is not None:
+                    cache.entries[where] = p
                 else:
-                    self._parsed.pop(where, None)
+                    cache.entries.pop(where, None)
         return note
 
     # -- writing --------------------------------------------------------------
@@ -1107,7 +1219,8 @@ class WikiStore:
         sources: list[Any] = fm["sources"] if isinstance(fm.get("sources"), list) else []
         used = {str(s.get("id")) for s in sources if isinstance(s, dict)}
         new_id = next(f"s{n}" for n in range(1, len(sources) + 2) if f"s{n}" not in used)
-        fm["sources"] = [*sources, {"id": new_id, **source}]
+        at = next((i for i, s in enumerate(sources) if isinstance(s, dict) and tree.earlier(source, s)), len(sources))
+        fm["sources"] = [*sources[:at], {"id": new_id, **source}, *sources[at:]]  # by day: the last one is the latest, not a late arrival
         if fields:
             old = fm.get("fields")
             fm["fields"] = {**(old if isinstance(old, dict) else {}), **fields}
@@ -1117,7 +1230,8 @@ class WikiStore:
                 fm["omitted"] = omitted
             else:
                 fm.pop("omitted", None)
-        fm["generated"] = {"by": self.actor, "at": now_iso(), "body_hash": body_hash(split_see_also(note.body)[0])}
+        was_made = fm["generated"] if isinstance(fm.get("generated"), dict) else {}  # with the keys somebody else put there
+        fm["generated"] = {**was_made, "by": self.actor, "at": now_iso(), "body_hash": body_hash(split_see_also(note.body)[0])}
         self._save(note)
         if note.folder is not None:
             self.write_index(note.folder)
@@ -1132,7 +1246,8 @@ class WikiStore:
     def _refresh_see_also(self, note: Note) -> None:
         """Show the note's title and summary in the See-also entries that link to it, in the notes of the tree.
 
-        Only the entries change, and their link stays; archived versions are not touched.
+        Only the entries change, and their link stays; archived versions are not touched. The words of an external note enter no other
+        note that is not external, even one a user linked to it by hand.
         """
         top = note.folder
         while top is not None and top.parent is not None:
@@ -1150,6 +1265,8 @@ class WikiStore:
 
         for other in top.all_notes() if top is not None else self.load().all_notes():
             if other is note or other.rel == note.rel or note.path.name not in other.body:  # a link names the file
+                continue
+            if note.external and not other.external:
                 continue
             if shown(other) != other.body:
                 self._edit(other, refresh)
@@ -1175,7 +1292,8 @@ class WikiStore:
         return self._edit(note, lambda one: change(one.frontmatter))
 
     def link(self, a: Note, b: Note) -> bool:
-        """Add a See-also entry in both notes; False if they were already linked."""
+        """Add a See-also entry in both notes; False if they were already linked. An entry carries the title and the summary of the note it
+        leads to, so one that leads to an external note is written only in another external note."""
         changed = self._add_see_also(a, b)
         changed = self._add_see_also(b, a) or changed
         return changed
@@ -1191,19 +1309,21 @@ class WikiStore:
             one.body = join_see_also(main, entries)
             return True
 
-        if note is target or any(f"]({link})" in e for e in split_see_also(note.body)[1]):
+        if note is target or (target.external and not note.external) or any(f"]({link})" in e for e in split_see_also(note.body)[1]):
             return False
         return self._edit(note, add)
 
-    def raw_slug(self, title: str) -> str:
-        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    def raw_slug(self, title: str, arrived: str | None = None) -> str:
+        stamp = arrived or datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
         return self.unique_slug(Folder(self.root / RAW, RAW), f"{stamp}-{slugify(title, max_len=40)}")
 
-    def declare_filing(self, folder: Folder | None, *, raw_title: str, note_title: str | None) -> tuple[str, str | None]:
+    def declare_filing(
+        self, folder: Folder | None, *, raw_title: str, note_title: str | None, arrived: str | None = None
+    ) -> tuple[str, str | None]:
         """Choose the file names of the raw copy (and the new note in `folder`, if there is one) a filing is about to write, and tell the
         section's undo log of them and of the index and log it is about to append to in ONE record, so that the filing pays one
         flush for what it would pay four for. Returns the names, for `save_raw` and `write_note` to use. Nothing is written."""
-        raw = self.raw_slug(raw_title)
+        raw = self.raw_slug(raw_title, arrived)
         note = self.unique_slug(folder, slugify(note_title)) if folder is not None and note_title is not None else None
         section = txn.current()
         if section is not None:
@@ -1225,12 +1345,14 @@ class WikiStore:
         slug: str | None = None,
         event_at: str | None = None,
         event_day: str | None = None,
+        external: bool = False,
+        author: str | None = None,
     ) -> str:
         """Keep a copy of an ingested source; returns its bundle-absolute path ("/raw/…").
 
         The frontmatter records the text's hash and, when given, where the original lives and `event_at`, the time of the event it tells
-        of, and `event_day`, its day where it happened (top-level keys, written only when given: a copy without them is as it has always
-        been). `slug`: the file name `declare_filing` chose.
+        of, `event_day`, its day where it happened, `external` and `author` (top-level keys, written only when given: a copy without them
+        is as it has always been). `slug`: the file name `declare_filing` chose.
         """
         slug = slug or self.raw_slug(title)
         fm: dict[str, Any] = {"type": SOURCE_TYPE, "title": title}
@@ -1244,11 +1366,15 @@ class WikiStore:
             fm["event_at"] = event_at
         if event_day:
             fm["event_day"] = event_day
-        fm["generated"] = {"by": self.actor, "at": now_iso()}
+        if external:
+            fm["external"] = True
+        if author:
+            fm["author"] = author
+        fm["generated"] = {"by": self.actor, "at": saved_at()}
         txn.mkdir(self.root / RAW, exist_ok=True)
         before = self._origins.raw_time()
         write_atomic(self.root / RAW / f"{slug}.md", OKFDocument(fm, text).serialize())
-        self._origins.raw_written(f"{slug}.md", before)
+        self._origins.raw_written(f"{slug}.md", before, fm)
         return f"/{RAW}/{slug}.md"
 
     def source_text(self, note: Note, bodies: dict[str, str] | None = None) -> str:
@@ -1276,14 +1402,24 @@ class WikiStore:
         except OSError:
             return []
 
-    def raw_copies(self) -> list[tuple[dict[str, Any], str]]:
-        """Every raw copy as (frontmatter, text), oldest first. One that cannot be read is left out."""
-        found = []
+    def raw_files(self) -> tuple[list[tuple[str, dict[str, Any], str]], list[str]]:
+        """Every raw copy as ("/raw/…", frontmatter, text) in the order they arrived (the second of its name, then `generated.at`),
+        and those that cannot be read."""
+        found, unreadable = [], []
         for path in self._raw_paths():
-            with contextlib.suppress(OSError, OKFDocumentError):
+            try:
                 doc = OKFDocument.read(path)
-                found.append((doc.frontmatter, doc.body))
-        return found
+            except (OSError, OKFDocumentError):
+                unreadable.append(f"/{RAW}/{path.name}")
+                continue
+            made = doc.frontmatter.get("generated")
+            at = str(made.get("at", "")) if isinstance(made, dict) else ""
+            found.append(((path.name[:15], at, path.name), (f"/{RAW}/{path.name}", doc.frontmatter, doc.body)))
+        return [copy for _, copy in sorted(found, key=lambda f: f[0])], unreadable
+
+    def raw_copies(self) -> list[tuple[dict[str, Any], str]]:
+        """Every raw copy as (frontmatter, text), oldest first (`raw_files`). One that cannot be read is left out."""
+        return [(fm, text) for _, fm, text in self.raw_files()[0]]
 
     def source_formats(self) -> dict[str, str]:
         """The kind of file each raw copy was made from, by its resource ("/raw/x.md" -> "pdf"): the suffix of the file name it was
@@ -1306,30 +1442,36 @@ class WikiStore:
 
         Copies no note cites (an ingest interrupted after saving the raw) are ignored: None if none is cited.
         """
-        copies = self._origins.copies(key)
-        if not copies:
-            return None
-        rels = [f"/{RAW}/{c.name}" for c in copies]
-        # Notes ordered by the newest copy they cite, so the last one cites the latest cited copy.
-        newest = self._origins.citing(rels)
-        if not newest:
-            return None
-        top = max(newest.values())
-        latest = copies[top]
-        return OriginRecord(
-            raw=rels[top],
-            hash=latest.hash,
-            version=latest.version,
-            removed=latest.removed,
-            notes=sorted(newest, key=lambda rel: (newest[rel], rel)),
-        )
+        return self.find_origins([key]).get(key)
 
-    def adopt_raw(self, origin: Origin, text: str) -> bool:
-        """Give `origin` to a raw copy saved without one, when a note cites it and its text is `text`; False if none is.
+    def find_origins(self, keys: Iterable[str]) -> dict[str, OriginRecord]:
+        """`find_origin` of each of these keys, those that have one: the notes are walked once for them all."""
+        copies = {key: found for key, found in self._origins.copies_of(keys).items() if found}
+        cited = self._origins.cited(f"/{RAW}/{c.name}" for found in copies.values() for c in found) if copies else {}
+        records = {}
+        for key, found in copies.items():
+            rels = [f"/{RAW}/{c.name}" for c in found]
+            # Notes ordered by the newest copy they cite, so the last one cites the latest cited copy.
+            if not (newest := {note: at for at, rel in enumerate(rels) for note in cited.get(rel, ())}):
+                continue
+            top = max(newest.values())
+            latest = found[top]
+            records[key] = OriginRecord(
+                raw=rels[top],
+                hash=latest.hash,
+                version=latest.version,
+                removed=latest.removed,
+                notes=sorted(newest, key=lambda note: (newest[note], note)),
+            )
+        return records
+
+    def adopt_raw(self, origin: Origin, text: str, external: bool = False) -> bool:
+        """Give `origin` to a raw copy saved without one, when a note cites it and its text is `text`; False if none is. A copy of the
+        user's text never becomes that of an `external` one, nor the other way: the note of one would go with the key of the other.
 
         Only the frontmatter changes: the copy's text and hash stay, so the copy is still the text as ingested.
         """
-        copies = self._origins.unclaimed(content_hash(text))
+        copies = self._origins.unclaimed(content_hash(text), external)
         newest = self._origins.citing([f"/{RAW}/{c.name}" for c in copies])
         if not newest:
             return False
@@ -1338,11 +1480,26 @@ class WikiStore:
         fm = OKFDocument.parse(raw).frontmatter
         fm["origin"] = origin.to_dict()
         fm["seq"] = 1 + max((c.seq for c in self._origins.copies(origin.key)), default=0)
+        self._write_front(path, raw, fm)
+        return True
+
+    def reuse_raw(self, resource: str, text: str, external: bool) -> bool:
+        """Whether this raw copy still holds `text`, so that a note filed again cites it. It then says `external` when the text is."""
+        path = self.root / resource.lstrip("/")
+        raw = path.read_text(encoding="utf-8-sig")
+        doc = OKFDocument.parse(raw)
+        if content_hash(text) not in (doc.frontmatter.get("hash"), content_hash(doc.body)):
+            return False
+        if external and doc.frontmatter.get("external") is not True:
+            self._write_front(path, raw, doc.frontmatter | {"external": True})
+        return True
+
+    def _write_front(self, path: Path, raw: str, fm: dict[str, Any]) -> None:
+        """Write a raw copy again with another frontmatter: its text stays."""
         end = raw.index(f"\n{DELIMITER}\n", len(DELIMITER))  # a saved copy always has a frontmatter block
         head = yaml.safe_dump(fm, sort_keys=False, allow_unicode=True).rstrip()
         write_atomic(path, f"{DELIMITER}\n{head}{raw[end:]}")
         self._origins.touch(path.name)
-        return True
 
     def seen_text(self, text: str) -> tuple[str, str] | None:
         """The note that cites a raw copy of exactly this text saved without an origin, and that copy ("/raw/…"); None if there is none.
@@ -1401,9 +1558,13 @@ class WikiStore:
             return f"{day[:4]}-{day[4:6]}-{day[6:]}T{time_[:2]}:{time_[2:4]}:{time_[4:]}"
         return None
 
-    def origin_keys(self, prefix: str) -> set[str]:
-        """The origin keys of raw copies starting with `prefix`."""
-        return self._origins.keys(prefix)
+    def origin_keys(self, prefix: str, in_force: bool = False) -> set[str]:
+        """The origin keys of raw copies starting with `prefix`; with `in_force`, of those not marked as removed."""
+        return self._origins.keys(prefix, in_force)
+
+    def origins_in_force(self, prefix: str, since: Known | None = None) -> Known:
+        """See `OriginIndex.in_force`."""
+        return self._origins.in_force(prefix, since)
 
     def mark_origin_removed(self, key: str) -> OriginRecord | None:
         """Stamp `removed` on every raw copy of this key that lacks it; the copies' text is untouched.
@@ -1426,6 +1587,36 @@ class WikiStore:
         if record is not None and changed:
             self.append_log("Source removed", "deleted at its source", record.raw.lstrip("/"), key)
         return record
+
+    def move_origin(self, keys: Sequence[str], origin: Origin, text: str, fields: dict[str, Any], external: bool = False) -> bool:
+        """The original with exactly `text`, filed under the first of `keys` that has it, is now `origin`; False if none has, or if it was
+        filed as the user's and is `external` now. Its raw copies and the notes that cite them take the new path, the notes also `fields`;
+        no text, folder or link changes."""
+        records = ((key, self.find_origin(key)) for key in keys)
+        found = next(((k, r) for k, r in records if r and not r.removed and r.hash == content_hash(text)), None)
+        if found is None:
+            return False
+        key, record = found
+        copies = self._origins.copies(key)
+        if external and not all(c.external for c in copies):
+            return False
+        names = {f"/{RAW}/{c.name}" for c in copies}
+        for name in names:
+            path = self.root / name.lstrip("/")
+            raw = path.read_text(encoding="utf-8")
+            self._write_front(path, raw, _at_path(OKFDocument.parse(raw).frontmatter, origin, name == record.raw))
+        for rel in self._origins.citing(sorted(names)):
+            note = self.read(rel)
+            cited = note.frontmatter["sources"]
+            note.frontmatter["sources"] = [
+                _at_path(s, origin, s["resource"] == record.raw) if isinstance(s, dict) and s.get("resource") in names else s for s in cited
+            ]
+            if fields and not is_imported(note.frontmatter):  # an imported note keeps its own properties
+                old = note.frontmatter.get("fields")
+                note.frontmatter["fields"] = {**(old if isinstance(old, dict) else {}), **fields}
+            self._save(note)
+        self.append_log("Source moved", "the same text, at another path", record.raw.lstrip("/"), origin.key)
+        return True
 
     def unclaimed_raws(self, hash: str) -> list[str]:
         """The raw copies ("/raw/…") of a text saved with no origin, by the hash of the text ("sha256:…"), oldest first."""
@@ -1673,7 +1864,7 @@ class WikiStore:
         ever; no difference writes nothing."""
         lead: list[str] = []
         if folder.is_root:
-            lead.append(f'---\nokf_version: "{OKF_VERSION}"\n---\n')
+            lead.append(f'---\nokf_version: "{OKF_VERSION}"\n{self._root_keys()}---\n')
         if folder.subfolders:
             lines = [_entry(f.name, f"{f.name}/{INDEX}", f.description) for f in folder.subfolders]
             lead.append("# Subdirectories\n\n" + "\n".join(lines) + "\n")
@@ -1692,6 +1883,22 @@ class WikiStore:
                     txn.append(path, add)
                 return
             write_atomic(path, text)
+
+    def _root_keys(self) -> str:
+        """The lines that somebody else put in the frontmatter of the root index.md (a title, a licence), as they are, or their keys
+        alone when the lines cannot stand below ours (`{title: Mine}`); "" for one that cannot be read as YAML, which is written again
+        without them."""
+        with contextlib.suppress(FileNotFoundError, OKFDocumentError):
+            text = read_utf8_or_latin1(self.root / INDEX).replace("\r\n", "\n")
+            if found := OKFDocument.parse(text).frontmatter:
+                keys = {k: v for k, v in found.items() if k != "okf_version"}
+                lines = itertools.takewhile(lambda line: line.rstrip() != DELIMITER, text.split("\n")[1:])
+                kept = "".join(f"{line}\n" for line in lines if not re.match(r"""["']?okf_version["']?\s*:""", line))
+                with contextlib.suppress(OKFDocumentError):
+                    if OKFDocument.parse(f"---\nokf_version: 0\n{kept}---\n").frontmatter == {"okf_version": 0, **keys}:
+                        return kept
+                return yaml.safe_dump(keys, sort_keys=False, allow_unicode=True) if keys else ""
+        return ""
 
     @staticmethod
     def _missing_entries(current: str, head: str, entries: list[str]) -> str | None:
@@ -1713,12 +1920,18 @@ class WikiStore:
         """One line at the end of `log.md`, in the order of arrival (see `llmw2.bundle.logfile`), under a `## YYYY-MM-DD` heading
         that is added when the day (UTC) is not the day of the last heading; inside `authored`, the line ends with ` · by <author>`.
         A log of 1.0.5 or earlier is first turned around. Nothing of the log is read or rewritten: a line costs its own bytes."""
+        self.append_logs([(verb, text, link, link_title)])
+
+    def append_logs(self, lines: Sequence[tuple[str, str, str | None, str | None]]) -> None:
+        """`append_log` for many lines (its arguments, for each) with one write."""
         path = self.root / LOG
         self._not_through_link(path)
-        entry = f"* **{verb}**: " + " - ".join(p for p in (f"[{link_title or link}]({link})" if link else "", text) if p)
-        if (author := _author.get()) is not None:
-            entry += f" · by {author}"
-        entry = logfile.single_line(entry)  # a line break in a title or a name would forge another line of the log
+        by = f" · by {author}" if (author := _author.get()) is not None else ""
+        entries = []
+        for verb, text, link, title in lines:
+            entry = f"* **{verb}**: " + " - ".join(p for p in (f"[{title or link}]({link})" if link else "", text) if p)
+            entries.append(logfile.single_line(entry + by))  # a line break in a title or a name would forge another line of the log
+        entry = "\n".join(entries)
         if not path.exists():
             write_atomic(path, logfile.TITLE + "\n")
         tail = self._log
@@ -1797,6 +2010,8 @@ class WikiStore:
             reserved[target.rel].add(slug)
             plan.append((note, target, f"{target.rel}/{slug}.md" if target.rel else f"{slug}.md"))
         mapping = {note.rel: new for note, _, new in plan}
+        if (section := txn.current()) is not None:  # known before the first write: one record and one flush for all their images
+            section.declare(images=[note.path for note, _, _ in plan], gone=True)
 
         def remap(path: str) -> str:
             return mapping.get(path, path)
@@ -1852,7 +2067,11 @@ class WikiStore:
         description, old_parent = folder.description, folder.parent
         came_from = {n.rel: n.folder.label for n in folder.all_notes() if n.folder is not None}  # the folder each note leaves
         self._stale()
-        txn.replace_dir(folder.path, parent.path / name)
+        try:
+            txn.replace_dir(folder.path, parent.path / name)
+        except PermissionError as e:
+            why = f"/{old} cannot be moved now: a program is in it, or has a file of it open ({e.strerror}). Close it, then try again"
+            raise InputError(why) from e
         root = self.load()
         moved = root.find(new)
         assert moved is not None
@@ -1979,11 +2198,27 @@ class WikiStore:
 
     def archived_of(self, gone: Callable[[str], bool], raws: Collection[str] = ()) -> list[Path]:
         """The archived versions of what `gone` says went (the path each was archived from), or that cite one of `raws`."""
-        return [
-            path
-            for path, doc, was in self._archived()
-            if (was and gone(was)) or (raws and any(r in raws for r in raw_sources(doc.frontmatter)))
-        ]
+        return [path for path, doc, was in self._archived() if _went(doc, was, gone, raws)]
+
+    def _unname(self, path: Path, doc: OKFDocument, gone: Callable[[str], bool], titles: set[str]) -> bool:
+        """Take out of `doc`, the archived version at `path` of a note that stays, what names the notes a purge takes: its links and arcs
+        to them (a See-also entry has the title and the summary of the note it leads to). No move followed the links of an archived
+        version: those to a path where no file is go too, and the entries with one of `titles`. True if it changed."""
+
+        def lost(target: str) -> bool:
+            return gone(target) or not (self.root / target).exists()
+
+        here = path.relative_to(self.root / ARCHIVE_DIR).as_posix()  # the folder the note was in: its links start there
+        body = drop_links(doc.body, here, lost)
+        main, entries = split_see_also(body)
+        if len(kept := [e for e in entries if not any(f"[{title}](" in e for title in titles)]) < len(entries):
+            body = join_see_also(main, kept)
+        arcs = arcs_without(doc.frontmatter, lost)
+        if body == doc.body and not arcs:
+            return False
+        doc.body = body
+        set_arcs(doc.frontmatter, arcs)
+        return True
 
     def _rehome_archive(self, old: str, new: str) -> None:
         """Archived copies of the note at `old` now say they come from `new`."""
@@ -2064,18 +2299,22 @@ class WikiStore:
         self.append_log("Removed folder", f"{folder.label}, {why}")
         return True
 
-    def clear(self, *, keep_folders: bool = False) -> Deleted:
+    def clear(self, *, keep_folders: bool = False, drop_raws: Collection[str] | None = None) -> Deleted:
         """Empty the wiki: every note, folder (with all it holds), raw copy and archived version go, and the log starts
         again. The sync cursors go too, so the next `sync` files every document again. Other files of the top level stay.
         With `keep_folders` (a rebuild) the folders stay, with their descriptions and no notes, and so does the classifier's
-        answer cache, which is what a rebuild reuses; emptying the wiki removes it.
+        answer cache, which is what a rebuild reuses; emptying the wiki removes it. With `drop_raws` ("/raw/…") only those raw
+        copies go.
         """
         root = self.load()
         self._stale()
-        deleted = self._delete(root, root.all_notes(), [] if keep_folders else list(root.subfolders))
-        for raw in sorted((self.root / RAW).glob("*.md")):
-            txn.unlink(raw)
-            deleted.sources.append(f"/{RAW}/{raw.name}")
+        raws = [f"/{RAW}/{p.name}" for p in sorted((self.root / RAW).glob("*.md"))]
+        keep = set() if drop_raws is None else set(raws) - set(drop_raws)
+        deleted = self._delete(root, root.all_notes(), [] if keep_folders else list(root.subfolders), keep=keep)
+        for raw in raws:
+            if raw not in keep and (path := self.root / raw.lstrip("/")).exists():
+                txn.unlink(path)
+                deleted.sources.append(raw)
         deleted.sources = list(dict.fromkeys(deleted.sources))
         archive = self.root / ARCHIVE_DIR
         deleted.archived += [f"/{p.relative_to(self.root).as_posix()}" for p in sorted(archive.rglob("*.md"))]
@@ -2107,10 +2346,11 @@ class WikiStore:
         copies, in the order of the tree, in place of every note of `root` but those that go (`delete_note` with `linking`)."""
         gone_notes = {n.rel for n in notes}
         gone_dirs = [f.rel for f in folders]
-        with self._session_guard:  # a `load` in another thread fills the cache under it too
-            self._parsed_epoch += 1
+        with self._parsed_cache.lock:  # a `load` in another thread (or a store sharing this cache) checks the epoch under it too
+            self._parsed_cache.epoch += 1
             for gone_note in [*notes, *(n for top in folders for n in top.all_notes())]:
-                self._parsed.pop(str(gone_note.path), None)  # what was deleted is kept in no cache (a purge leaves no text behind)
+                # what was deleted is kept in no cache (a purge leaves no text behind)
+                self._parsed_cache.entries.pop(str(gone_note.path), None)
 
         def gone(target: str) -> bool:
             return target in gone_notes or any(target == d or target.startswith(f"{d}/") for d in gone_dirs)
@@ -2145,14 +2385,24 @@ class WikiStore:
             and (path := self.root / resource.lstrip("/")).resolve().parent == (self.root / RAW).resolve()  # unresolved, for the undo log
             and path.is_file()
         ]
-        archived = self.archived_of(gone, drop)
+        archived: list[Path] = []
+        unnamed: list[tuple[Path, OKFDocument]] = []  # archived versions of other notes that name what a purge takes
+        titles = {n.title for n in notes}
+        for path, doc, was in self._archived():
+            if _went(doc, was, gone, drop):
+                archived.append(path)
+            elif drop and self._unname(path, doc, gone, titles):
+                unnamed.append((path, doc))
         if (section := txn.current()) is not None and not folders:
             # what a delete rewrites or deletes is known before its first write: one record, one flush, for all the images (and for
             # `log.md`, which `delete_note` appends to next), instead of a record and a flush for each
             indexes = [n.folder.path / INDEX for n in notes if n.folder is not None]
             section.declare(
                 extend=[self.root / LOG] if (self.root / LOG).exists() else [],
-                images=[*(n.path for n in linked), *(n.path for n in notes), *indexes, *archived, *(path for _, path in raws)],
+                images=[
+                    *(n.path for n in linked), *(n.path for n in notes), *indexes, *archived, *(path for path, _ in unnamed),
+                    *(path for _, path in raws),
+                ],
             )
         for note in linked:
             if self._edit(note, unlink):
@@ -2175,6 +2425,8 @@ class WikiStore:
         for path in archived:  # the archived versions of what went
             txn.unlink(path)
             deleted.archived.append(f"/{path.relative_to(self.root).as_posix()}")
+        for path, doc in unnamed:
+            write_atomic(path, doc.serialize())
         for resource, path in raws:
             txn.unlink(path)
             deleted.sources.append(resource)
@@ -2208,6 +2460,8 @@ class WikiStore:
         with self._writing(note.path.parent, tracked=held):
             write_atomic(note.path, OKFDocument(note.frontmatter, note.body).serialize())
             note.stamp = stamp_of(os.stat(note.path))
+            if self._depth:  # another may write it again within the same tick: a later listing of its folder reads it
+                self._recent.add(str(note.path))
             if add and folder is not None:
                 folder.notes.append(note)
                 if held:
@@ -2243,6 +2497,11 @@ class WikiStore:
         except (OSError, OKFDocumentError):
             raise NoteChanged(f"/{note.rel} was removed or broken while it was being filed") from None
         note.frontmatter, note.body, note.stamp = doc.frontmatter, doc.body, stamp
+
+
+def _went(doc: OKFDocument, was: str, gone: Callable[[str], bool], raws: Collection[str]) -> bool:
+    """Whether an archived version goes: the note at `was` it was archived from does, or it cites one of `raws`."""
+    return bool(was and gone(was)) or any(r in raws for r in raw_sources(doc.frontmatter))
 
 
 def _mtime(path: Path) -> int:
@@ -2317,6 +2576,20 @@ def _descriptions(path: Path) -> dict[str, str]:
             if listed := subfolder_of(link):
                 found[listed] = text
     return found
+
+
+def _at_path(entry: dict[str, Any], origin: Origin, latest: bool) -> dict[str, Any]:
+    """A raw copy's frontmatter, or a note's entry for it, with its original at the path of `origin`; the `latest` has its version too."""
+    was = entry.get("origin")
+    if not isinstance(was, dict):
+        return entry
+    now = origin.to_dict()
+    entry = {**entry, "origin": now if latest else {**was, "id": now["id"], **({"link": now["link"]} if "link" in now else {})}}
+    if entry.get("title") == title_of(str(was.get("id"))):  # the title a file name gave
+        entry["title"] = title_of(origin.id)
+    if entry.get("resource") and entry["resource"] == was.get("link") and origin.link:
+        entry["resource"] = origin.link
+    return entry
 
 
 def _raw_sources(note: Note) -> list[str]:

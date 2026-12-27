@@ -36,6 +36,9 @@ class Item:
     fields: dict[str, Any] = field(default_factory=dict)
     event_at: str | None = None
     event_day: str | None = None
+    external: bool = False  # as in `Wiki.remember`
+    author: str | None = None  # who gave it first, for a raw copy filed again
+    external_markers: tuple[frozenset[str], frozenset[str]] | None = None  # (content hashes, origin keys) known external (rebuild)
 
     def __post_init__(self) -> None:
         if sum(x is not None for x in (self.text, self.data, self.fetch)) != 1:

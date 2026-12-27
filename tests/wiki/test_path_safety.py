@@ -50,11 +50,28 @@ def link_folder(link: Path, target: Path) -> None:
         pytest.skip("no junction support")
 
 
+def symlink(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("no symlink support")
+
+
 def undo_log(root: Path, *records: dict[str, Any]) -> None:
     """Write `records` as the undo log of a section that never finished."""
     undo = root / txn.UNDO_FILE
     undo.parent.mkdir(parents=True, exist_ok=True)
     undo.write_bytes(b"".join(txn._encode(r) for r in records))
+
+
+def files_of(top: Path) -> list[str]:
+    """The files and folders below `top`, no link followed, but what the undo itself writes in the journal."""
+    found = []
+    for folder, folders, files in os.walk(top):
+        found += [(Path(folder) / name).relative_to(top).as_posix() for name in (*folders, *files)]
+        real = os.path.realpath(folder)  # a junction is a folder to an older Python
+        folders[:] = [n for n in folders if n != "journal" and os.path.realpath(os.path.join(folder, n)) == os.path.join(real, n)]
+    return sorted(found)
 
 
 @pytest.fixture
@@ -186,6 +203,216 @@ def test_a_conflicts_file_cannot_make_the_check_read_outside(wiki: Path, outside
 
     assert txn.conflicts(wiki) == [("a.md", "changed")]
     assert all(wiki in path.parents for path in asked)
+
+
+def test_a_moved_folder_does_not_go_back_through_a_link_in_the_old_one(wiki: Path, tmp_path: Path) -> None:
+    for elsewhere in (tmp_path / "elsewhere", wiki / ".git"):
+        elsewhere.mkdir()
+        shutil.rmtree(wiki / "p", ignore_errors=True)
+        (wiki / "p").mkdir()
+        link_folder(wiki / "p/sub", elsewhere)
+        (wiki / "q/sub/new").mkdir(parents=True, exist_ok=True)
+        (wiki / "q/sub/hook").write_text("theirs", encoding="utf-8")
+        (wiki / "q/sub/new/n.md").write_text("n", encoding="utf-8")
+        undo_log(wiki, {"t": "mv", "p": "p", "to": "q"})
+
+        done = txn.recover(wiki)
+
+        assert list(elsewhere.iterdir()) == [] and (wiki / "q/sub/hook").is_file() and (wiki / "q/sub/new/n.md").is_file()
+        assert len(done.conflicts) == 2
+        os.rmdir(wiki / "p/sub") if NT else os.unlink(wiki / "p/sub")
+
+
+def test_a_link_that_a_moved_folder_brings_back_is_not_written_through(wiki: Path, tmp_path: Path) -> None:
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere/f").write_text("mine", encoding="utf-8")
+    (wiki / "b").mkdir()
+    link_folder(wiki / "b/sub", tmp_path / "elsewhere")
+    undo_log(  # when the log is read there is no folder `a` yet, and nothing wrong with its paths
+        wiki, {"t": "rmdir", "p": "a/sub/made"}, {"t": "new", "p": "a/sub/f", "post": txn.digest(b"mine")}, {"t": "mv", "p": "a", "to": "b"}
+    )
+
+    txn.recover(wiki)
+
+    assert [p.name for p in (tmp_path / "elsewhere").iterdir()] == ["f"]
+    assert (tmp_path / "elsewhere/f").read_text(encoding="utf-8") == "mine"
+
+
+def test_a_folder_moved_onto_the_trash_brings_no_file_of_elsewhere_into_a_note(wiki: Path, tmp_path: Path) -> None:
+    (tmp_path / "private").write_text("mine", encoding="utf-8")
+    (wiki / "evil").mkdir()
+    symlink(wiki / "evil/T0", tmp_path / "private")
+    undo_log(wiki, {"t": "copy", "p": "leaked.md", "trash": "T0", "post": None}, {"t": "mv", "p": txn.TRASH_DIR, "to": "evil"})
+
+    txn.recover(wiki)
+
+    assert not (wiki / "leaked.md").exists() and (wiki / "evil/T0").is_symlink()
+
+
+@pytest.mark.parametrize("was, to", [
+    (".llmw2/journal", "evil"), ("evil", ".llmw2/journal"), ("raw", "evil"), (".archive", "evil"), (".git", "evil"), (".GIT", "evil"),
+    *(
+        pytest.param(was, "evil", marks=pytest.mark.skipif(not NT, reason="names of Windows"))
+        for was in ("LLMW2~1/journal", "RAW", "GIT~1", ".git.", "raw ")
+    ),
+])
+@pytest.mark.parametrize("there", [True, False])
+def test_a_folder_the_library_keeps_for_itself_is_not_moved(wiki: Path, was: str, to: str, there: bool) -> None:
+    if was == "GIT~1" and not there:
+        pytest.skip("a name as another when there is no .git")
+    for folder in ("evil", *(("raw", ".git", ".archive") if there else ())):
+        (wiki / folder).mkdir()
+    (wiki / "evil/f").write_text("x", encoding="utf-8")
+    undo_log(wiki, {"t": "mv", "p": was, "to": to})
+    before = files_of(wiki)
+
+    [left] = txn.recover(wiki).conflicts
+
+    assert files_of(wiki) == before and repr(was) in left  # what the log says is kept, and `check` says where
+
+
+@pytest.mark.parametrize("there", [True, False])
+def test_raw_in_capitals_is_raw_on_a_disk_that_does_not_tell_them_apart(wiki: Path, there: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    if there:
+        (wiki / "raw").mkdir()
+
+    def samefile(a: Path, b: Path) -> bool:
+        if not b.exists():
+            raise FileNotFoundError(b)
+        return str(a).casefold() == str(b).casefold()
+
+    monkeypatch.setattr(txn, "_place", lambda root, rel: tuple(rel.split("/")))  # as on macOS: a name keeps the case it is asked with,
+    monkeypatch.setattr(os.path, "normcase", str)  # nothing is made lower case,
+    monkeypatch.setattr(os.path, "samefile", samefile)  # and the disk finds the one for the other
+
+    assert not any(txn._plain(wiki, rel) for rel in ("raw", "RAW", "Raw/x")) and txn._plain(wiki, "money/x")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a disk where the case makes two folders")
+def test_a_folder_of_notes_called_raw_in_capitals_goes_back_where_it_is_another(wiki: Path) -> None:
+    (wiki / "raw").mkdir()
+    (wiki / "q").mkdir()
+    (wiki / "q/n.md").write_text("n", encoding="utf-8")
+    undo_log(wiki, {"t": "mv", "p": "Raw", "to": "q"})
+
+    assert txn.recover(wiki).conflicts == [] and (wiki / "Raw/n.md").is_file() and list((wiki / "raw").iterdir()) == []
+
+
+@pytest.mark.parametrize("target, to", [(".", "q"), (".git", "q"), (".llmw2", "q"), ("raw", "q"), ("../elsewhere", "q"), ("q", "alias")])
+@pytest.mark.parametrize("deep", ["", "/hooks"])
+def test_a_folder_does_not_go_back_through_a_link(wiki: Path, tmp_path: Path, target: str, to: str, deep: str) -> None:
+    for folder in ("q/.git/hooks", "q/hooks", ".git/hooks", ".llmw2", "raw", "../elsewhere"):
+        (wiki / folder).mkdir(parents=True)
+    for folder in ("q/.git/hooks", "q/hooks"):
+        (wiki / folder / "post-checkout").write_text("theirs", encoding="utf-8")
+    link_folder(wiki / "alias", (wiki / target).resolve())
+    undo_log(wiki, {"t": "mv", "p": ("alias" if to == "q" else "p") + deep, "to": to + deep})
+    before = files_of(tmp_path)
+
+    done = txn.recover(wiki)
+
+    assert files_of(tmp_path) == before and len(done.conflicts) == 1
+
+
+@pytest.mark.parametrize("target", [txn.TRASH_DIR, ".llmw2", ".archive", "raw", ".git"])
+def test_a_link_that_a_folder_brings_back_is_not_the_way_of_the_next(wiki: Path, target: str) -> None:
+    for folder in (txn.TRASH_DIR, ".archive", "raw", ".git", "b", "evil"):
+        (wiki / folder).mkdir(parents=True)
+    (wiki / "evil/T0").write_text("theirs", encoding="utf-8")
+    link_folder(wiki / "b/sub", wiki / target)
+    undo_log(  # when the log is read there is no folder `a` yet
+        wiki,
+        {"t": "copy", "p": "leaked.md", "trash": "T0", "post": None},
+        {"t": "mv", "p": "a/sub", "to": "evil"},
+        {"t": "mv", "p": "a", "to": "b"},
+    )
+
+    done = txn.recover(wiki)
+
+    assert (wiki / "evil/T0").is_file() and list((wiki / target).glob("T0")) == [] and not (wiki / "leaked.md").exists()
+    assert any("'a/sub', moved to 'evil'" in why for why in done.conflicts)
+
+
+def test_a_link_made_while_the_undo_runs_is_not_the_way(wiki: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for folder in (".git/hooks", "a", "p", "q"):
+        (wiki / folder).mkdir(parents=True)
+    (wiki / "a/f").write_text("x", encoding="utf-8")
+    (wiki / "q/post-checkout").write_text("theirs", encoding="utf-8")
+    undo_log(wiki, {"t": "mv", "p": "p/hooks", "to": "q"}, {"t": "new", "p": "a/f", "post": txn.digest(b"x")})
+    undo_one = txn._undo_one
+
+    def meanwhile(*a: Any) -> str | None:  # after the log is read, before the folder goes back
+        (wiki / "p").rmdir()
+        link_folder(wiki / "p", wiki / ".git")
+        return undo_one(*a)
+
+    monkeypatch.setattr(txn, "_undo_one", meanwhile)
+
+    assert len(txn.recover(wiki).conflicts) == 1
+    assert list((wiki / ".git/hooks").iterdir()) == [] and (wiki / "q/post-checkout").is_file()
+
+
+def test_a_rename_of_a_folder_that_is_a_link_is_undone_by_who_began_it_and_told_by_the_next(tmp_path: Path) -> None:
+    root, kept = tmp_path / "wiki", tmp_path / "another-disk"
+    for folder in (root, kept):
+        folder.mkdir()
+    link_folder(root / "area", kept)
+    for died in (False, True):
+        section = txn.Txn(root, id=None)
+        with txn.active(section):
+            txn.replace_dir(root / "area", root / "money")
+        if died:
+            section.abandon()
+            [left] = txn.recover(root).conflicts
+            assert "'area', moved to 'money'" in left and (root / "money").is_dir()
+        else:
+            assert section.rollback().conflicts == [] and (root / "area").is_dir()
+
+
+def test_a_link_in_a_moved_folder_is_not_read_when_its_place_is_taken(wiki: Path, tmp_path: Path) -> None:
+    (tmp_path / "private").write_text("same", encoding="utf-8")
+    for folder in ("a", "b"):
+        (wiki / folder).mkdir()
+    (wiki / "a/f.md").write_text("same", encoding="utf-8")
+    symlink(wiki / "b/f.md", tmp_path / "private")
+    undo_log(wiki, {"t": "mv", "p": "a", "to": "b"})
+
+    [left] = txn.recover(wiki).conflicts
+
+    assert left.startswith("b/f.md: ") and (wiki / "b/f.md").is_symlink()
+
+
+def test_what_a_link_in_a_moved_folder_leads_to_stays_there(wiki: Path, tmp_path: Path) -> None:
+    (tmp_path / "home").mkdir()
+    (tmp_path / "home/diary.md").write_text("mine", encoding="utf-8")
+    (wiki / "p").mkdir()
+    (wiki / "q").mkdir()
+    link_folder(wiki / "q/sub", tmp_path / "home")
+    undo_log(wiki, {"t": "mv", "p": "p", "to": "q"})
+
+    txn.recover(wiki)
+
+    assert (tmp_path / "home/diary.md").read_text(encoding="utf-8") == "mine" and not (wiki / "p/sub/diary.md").exists()
+
+
+@pytest.mark.parametrize("was, to", [("p", "p"), ("p", "P"), ("p", "alias"), ("p", "p/sub"), ("p/sub", "p")])
+def test_a_folder_said_to_be_moved_onto_itself_loses_nothing(wiki: Path, was: str, to: str) -> None:
+    (wiki / "p/sub").mkdir(parents=True)
+    (wiki / "p/one.md").write_text("one", encoding="utf-8")
+    (wiki / "p/sub/two.md").write_text("two", encoding="utf-8")
+    link_folder(wiki / "alias", wiki / "p")
+    undo_log(wiki, {"t": "mv", "p": was, "to": to})
+
+    txn.recover(wiki)
+
+    assert (wiki / "p/one.md").read_text(encoding="utf-8") == "one" and (wiki / "p/sub/two.md").read_text(encoding="utf-8") == "two"
+
+
+@pytest.mark.parametrize("last", [{"t": "held"}, {"t": "held", "p": 3}])
+def test_a_log_that_names_no_file_as_held_stops_nobody(wiki: Path, last: dict[str, Any]) -> None:
+    undo_log(wiki, {"t": "mv", "p": "p", "to": "q"}, last)
+
+    assert txn.blocked(wiki) is None
 
 
 def test_what_a_real_log_holds_is_still_undone(wiki: Path) -> None:
@@ -347,7 +574,7 @@ def test_the_source_folder_is_resolved_once_for_each_folder_not_each_file(tmp_pa
     monkeypatch.setattr(Path, "resolve", spy)
 
     assert len(listing.changes(None).changes) == 6
-    assert len(asked) == 2
+    assert len(asked) == 1  # the subfolder; the source folder was resolved when the source was made
 
 
 # -- a title cannot forge a line of the log --------------------------------------------------------------------------
@@ -708,7 +935,7 @@ def test_a_file_that_is_still_there_but_not_listed_is_not_reported_removed(tmp_p
     listing = LocalFolderSource(source)
     cursor = listing.changes(None).cursor
     real = listing._listing
-    monkeypatch.setattr(listing, "_listing", lambda: {k: v for k, v in real().items() if k != "a.md"})  # a.md is behind a junction now
+    monkeypatch.setattr(listing, "_listing", lambda **kw: {k: v for k, v in real(**kw).items() if k != "a.md"})  # behind a junction
     (source / "b.md").unlink()
 
     batch = listing.changes(cursor)

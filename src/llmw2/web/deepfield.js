@@ -135,8 +135,8 @@ export function deepField(host, { interactive = true, alive = true, label = "The
   let G = readGraph({ nodes: [], links: [] }), notes = [], folders = [], kids = new Map(), size = new Map(), centres = new Map();
   let gap = 1 / 60, budget = 1, style = {}, hover = null, t = d3.zoomIdentity, moving = false, idle = 0, frame = 0, laid = false, layoutKey = "", anchors = new Map();
   let BH = 900, time = 0, last = 0, drift = [0, 0], avoid = null, avoidAt = 0, avoidRects = [];
-  let dust = new Map(), threads = new Map(), wrapCache = new Map();
-  const labelState = new Map(); // a label's eased opacity and where it was last placed
+  let dust = new Map(), threads = new Map(), wrapCache = new Map(), areaTint = new Map();
+  const labelState = new Map(), visNotes = []; // label easing state; scratch list of visible notes per frame
 
   const zoom = d3.zoom().scaleExtent([0.02, 14]).clickDistance(4).filter((e) => interactive && (!e.ctrlKey || e.type === "wheel") && !e.button)
     .on("zoom", (e) => {
@@ -236,14 +236,71 @@ export function deepField(host, { interactive = true, alive = true, label = "The
     const ticks = warm ? 140 : notes.length > 300 ? 260 : 360;
     for (let i = 0; i < ticks; i++) sim.tick();
     laid = true;
+    const minRoom = computeRooms();
+    zoom.scaleExtent([0.02, Math.max(14, Math.min(60, Math.ceil(130 / (.58 * Math.max(4, minRoom)))))]);
     size = new Map(folders.map((f) => [f.id, 30 + 8 * Math.sqrt(kids.get(f.id).length)]));
     centres = new Map([...kids].map(([id, list]) => [id, list.length ? [list.reduce((s, n) => s + n.x, 0) / list.length, list.reduce((s, n) => s + n.y, 0) / list.length] : anchors.get(id) || [0, 0]]));
     G.see = links.filter((l) => l.kind === "see_also");
+    for (const l of G.see) l._sign = (hash(l.source.id + l.target.id) % 2 ? 1 : -1) * .14;
     G.tracts = links.filter((l) => l.kind === "contains" && l.target.kind === "folder" && l.source.id !== "/");
+    areaTint = new Map(G.areas.map((a) => { const c = areaColor(G.areas, a).map((v) => Math.round(v * .72 + 255 * .28)); return [a, { c, css: rgb(c) }]; }));
+    const arcSrc = new Set(G.arcs.map((a) => a.src)), supSpr = sprite([150, 150, 160], .4), creamSpr = sprite(CREAM, .9);
+    for (const n of notes) {
+      n._h = hash(n.id); n._freq = .8 + (n._h % 7) * .17;
+      n._st = G.state.get(n.id) || ""; n._sup = n._st === "superseded"; n._amd = n._st === "amended";
+      n._hasArc = Boolean(n._st) || arcSrc.has(n.id);
+      const tint = n._sup ? null : areaTint.get(n.area || n.id.split("/")[0]);
+      n._spr = n._sup ? supSpr : tint ? sprite(tint.c, .9) : creamSpr;
+      n._dot = n._sup ? "#77716b" : tint ? tint.css : "#f1e9da";
+      n._tab = n._sup ? "#77716b" : n.format ? tabColor(n.format) : "#b9b2a4";
+      n._fmt = n.format ? n.format.toUpperCase() : "";
+    }
+    for (const f of folders) {
+      const list = kids.get(f.id), all = list.length ? list : notes.filter((n) => n.id.startsWith(f.id.slice(1) + "/"));
+      f._all = all; f._txt = f.label.toUpperCase();
+      const base = areaColor(G.areas, f.area).map((v) => Math.round(v * .5 + 243 * .5));
+      f._colLit = rgb(base, .85); f._colDim = rgb(base, .35);
+      if (all.length) {
+        let cx = 0, topN = all[0], botN = all[0], maxR = 0;
+        for (const n of all) { cx += n.x; if (n.y < topN.y) topN = n; if (n.y > botN.y) botN = n; if (n.froom > maxR) maxR = n.froom; }
+        f._cx = cx / all.length; f._topN = topN; f._botN = botN; f._maxRoom = maxR;
+      }
+    }
     buildDust();
     wrapCache = new Map();
     canvas.setAttribute("aria-label", `${label}: ${notes.length} notes in ${folders.length} folders, ${G.see.length} links, ${G.arcs.length} update arcs. Every note is also listed in the catalogue.`);
     draw();
+  }
+
+  // Nearest-neighbour distance per note (`n.room`) and median room per folder (`n.froom`), computed once per layout.
+  function computeRooms() {
+    const cs = 64;
+    if (notes.length < 2) { for (const m of notes) m.room = m.froom = cs; return cs; }
+    const grid = new Map();
+    for (const m of notes) {
+      const k = (Math.floor(m.x / cs) + 32768) * 65536 + Math.floor(m.y / cs) + 32768;
+      (grid.get(k) || grid.set(k, []).get(k)).push(m);
+    }
+    let minRoom = cs;
+    for (const m of notes) {
+      const gx = Math.floor(m.x / cs) + 32768, gy = Math.floor(m.y / cs) + 32768;
+      let bd = Infinity;
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        for (const o of grid.get((gx + dx) * 65536 + gy + dy) || []) {
+          if (o !== m) { const d = (m.x - o.x) ** 2 + (m.y - o.y) ** 2; if (d < bd) bd = d; }
+        }
+      }
+      m.room = bd < Infinity ? Math.sqrt(bd) : cs;
+      if (m.room < minRoom) minRoom = m.room;
+    }
+    for (const list of kids.values()) {
+      if (!list.length) continue;
+      const rs = list.map((m) => m.room).sort((a, b) => a - b);
+      const med = rs[rs.length >> 1];
+      for (const m of list) m.froom = med;
+    }
+    for (const m of notes) if (!m.froom) m.froom = m.room;
+    return minRoom;
   }
 
   // The star dust of each cluster and the points of each filament, made once per layout and grouped by colour, so a frame sets a
@@ -267,7 +324,8 @@ export function deepField(host, { interactive = true, alive = true, label = "The
         const u = r(), j = (r() + r() + r() - 1.5) * (r() < .7 ? 2.4 : 9), p = r(), al = Math.floor(r() * 4), s = .35 + Math.pow(r(), 2) * 1.3;
         groups[(p < .5 ? 0 : 4) + al].push(u, j, s);
       }
-      threads.set(l, { groups: groups.map((g) => new Float32Array(g)), phase: frac(hash(l.target.id) / 7919), speed: .1 + (hash(l.source.id) % 7) / 60 });
+      const th = { groups: groups.map((g) => new Float32Array(g)), phase: frac(hash(l.target.id) / 7919), speed: .1 + (hash(l.source.id) % 7) / 60 };
+      threads.set(l, th); l._th = th;
     }
   }
 
@@ -305,7 +363,12 @@ export function deepField(host, { interactive = true, alive = true, label = "The
   document.addEventListener("visibilitychange", onVisible);
   motionQuery.addEventListener?.("change", draw);
   const tileRaw = (k = t.k) => 7 * Math.pow(k, 1.45) * (style.tile ?? 1);
-  const tileSize = () => { const tw = Math.min(240, Math.max(3, tileRaw())); return [tw, tw * 1.3]; };
+  // Each note's tile is capped by its own nearest-neighbour room (0.58 * sqrt(1 + 1.3^2) < 1) so neighbours never overlap.
+  const tileW = (room, raw, k) => Math.min(240, raw, .58 * k * room);
+  const pointR = (k = t.k) => Math.min(6.5, 1.2 + 1.45 * Math.pow(Math.max(0, k), .7));
+  const tileMorph = (tw) => smooth(54, 62, tw); // tight grow-out from point to tile before card text (100..104)
+  const FIL_COL = [0, 1, 2, 3, 4, 5, 6, 7].map((b) => b < 4 ? `rgba(255,140,100,${.18 + (b % 4) * .16})` : `rgba(243,234,216,${.15 + (b % 4) * .14})`);
+  const FIL_DIM = [0, 1, 2, 3, 4, 5, 6, 7].map((b) => b < 4 ? `rgba(255,140,100,${(.18 + (b % 4) * .16) * .18})` : `rgba(243,234,216,${(.15 + (b % 4) * .14) * .18})`);
 
   function render(now) {
     frame = 0;
@@ -327,6 +390,7 @@ export function deepField(host, { interactive = true, alive = true, label = "The
     const arcFocus = style.arcFocus ? new Set(style.arcFocus) : null, heroes = new Set(style.heroes || []);
     const kfit = Math.min((W * .9) / (1.16 * BH), (H * .9) / (1.04 * BH)), rel = k / kfit;
     const far = 1 - smooth(1.5, 5, rel); // the brain form: strong from far, gone close up
+    const raw = tileRaw(k), pr = pointR(k), vx = V.x, vy = V.y;
     const breathe = (ph, a = .12) => 1 + (live ? a * Math.sin(time * .7 + ph) : 0);
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -393,35 +457,60 @@ export function deepField(host, { interactive = true, alive = true, label = "The
     }
     ctx.setLineDash([]);
 
-    // See-also filaments: a faint line, points of light along it, and a light travelling along it
+    // See-also filaments: batched curves, points of light along visible ones, and travelling embers
     const curve = (a, b, bend, seed) => {
-      const [x1, y1] = P(a), [x2, y2] = P(b), mx = (x1 + x2) / 2, my = (y1 + y2) / 2, dx = x2 - x1, dy = y2 - y1, s = (seed % 2 ? 1 : -1) * bend;
-      return [x1, y1, mx - dy * s, my + dx * s, x2, y2];
+      const x1 = vx + k * a.x, y1 = vy + k * a.y, x2 = vx + k * b.x, y2 = vy + k * b.y, dx = x2 - x1, dy = y2 - y1, s = (seed % 2 ? 1 : -1) * bend;
+      return [x1, y1, (x1 + x2) * .5 - dy * s, (y1 + y2) * .5 + dx * s, x2, y2];
     };
     const at = (c, u) => { const v = 1 - u; return [v * v * c[0] + 2 * v * u * c[2] + u * u * c[4], v * v * c[1] + 2 * v * u * c[3] + u * u * c[5]]; };
     const seen = (c) => on(c[0], c[1]) || on(c[4], c[5]) || on(c[2], c[3]);
-    for (const l of G.see || []) {
-      const hot = hl.has(l.source.id) && hl.has(l.target.id), fade = hot ? 1 : dim ? .18 : 1;
-      const c = curve(l.source, l.target, .14, hash(l.source.id + l.target.id));
-      if (!seen(c)) continue;
-      ctx.strokeStyle = `rgba(255,90,60,${(hot ? .5 : .1) * fade})`; ctx.lineWidth = hot ? 1.2 : .6;
-      ctx.beginPath(); ctx.moveTo(c[0], c[1]); ctx.quadraticCurveTo(c[2], c[3], c[4], c[5]); ctx.stroke();
-      const th = threads.get(l); if (!th) continue;
-      // points along it by its length on screen, fewer on the dimmed ones; the curve inlined, nothing allocated per point
-      const len = Math.hypot(c[4] - c[0], c[5] - c[1]), share = Math.min(1, len / 2.4 / 520) * q * (hot || !dim ? 1 : .3);
-      const [x0, y0, x1, y1, x2, y2] = c;
+    const mid = smooth(1.2, 3.0, rel) * (1 - smooth(96, 104, raw) * .3);
+    const see = G.see || [], visSee = [], hotSee = [], emberSpr = sprite(EMBER);
+    const baseFade = dim ? .18 : 1, baseCol = dim ? FIL_DIM : FIL_COL;
+    ctx.strokeStyle = `rgba(255,90,60,${(.1 + .15 * mid) * baseFade})`; ctx.lineWidth = .6 + .45 * mid;
+    ctx.beginPath();
+    for (let li = 0; li < see.length; li++) {
+      const l = see[li], x0 = vx + k * l.source.x, y0 = vy + k * l.source.y, x2 = vx + k * l.target.x, y2 = vy + k * l.target.y;
+      const dx = x2 - x0, dy = y2 - y0, s = l._sign, x1 = (x0 + x2) * .5 - dy * s, y1 = (y0 + y2) * .5 + dx * s;
+      if (!(x0 > 0 && y0 > 0 && x0 < W && y0 < H) && !(x2 > 0 && y2 > 0 && x2 < W && y2 < H) && !(x1 > 0 && y1 > 0 && x1 < W && y1 < H)) continue;
+      const hot = hl.size > 0 && hl.has(l.source.id) && hl.has(l.target.id);
+      if (hot) hotSee.push(l, x0, y0, x1, y1, x2, y2);
+      else { ctx.moveTo(x0, y0); ctx.quadraticCurveTo(x1, y1, x2, y2); visSee.push(l, x0, y0, x1, y1, x2, y2); }
+    }
+    ctx.stroke();
+    if (hotSee.length) {
+      ctx.strokeStyle = "rgba(255,90,60,.5)"; ctx.lineWidth = 1.2; ctx.beginPath();
+      for (let i = 0; i < hotSee.length; i += 7) { ctx.moveTo(hotSee[i + 1], hotSee[i + 2]); ctx.quadraticCurveTo(hotSee[i + 3], hotSee[i + 4], hotSee[i + 5], hotSee[i + 6]); }
+      ctx.stroke();
+    }
+    const drawFil = (list, cols, hot) => {
+      if (!list.length) return;
+      const shareScale = q * (hot || !dim ? 1 : .3), bs = hot ? 16 : 11, hbs = bs * .5;
       for (let b = 0; b < 8; b++) {
-        const arr = th.groups[b], n = Math.floor(arr.length / 3 * share) * 3;
-        if (!n) continue;
-        ctx.fillStyle = b < 4 ? `rgba(255,140,100,${(.18 + (b % 4) * .16) * fade})` : `rgba(243,234,216,${(.15 + (b % 4) * .14) * fade})`;
-        for (let i = 0; i < n; i += 3) {
-          const u = arr[i], v = 1 - u, j = arr[i + 1] * .7, x = v * v * x0 + 2 * v * u * x1 + u * u * x2 + j, y = v * v * y0 + 2 * v * u * y1 + u * u * y2 - j;
-          if (x > -4 && y > -4 && x < W + 4 && y < H + 4) ctx.fillRect(x, y, arr[i + 2], arr[i + 2]);
+        ctx.fillStyle = cols[b];
+        for (let i = 0; i < list.length; i += 7) {
+          const th = list[i]._th; if (!th) continue;
+          const x0 = list[i + 1], y0 = list[i + 2], x1 = list[i + 3], y1 = list[i + 4], x2 = list[i + 5], y2 = list[i + 6];
+          const len = Math.hypot(x2 - x0, y2 - y0); if (len < 4) continue;
+          const arr = th.groups[b], n = Math.floor(arr.length / 3 * Math.min(1, len / 1248) * shareScale) * 3;
+          for (let j = 0; j < n; j += 3) {
+            const u = arr[j], v = 1 - u, of = arr[j + 1] * .7, px = v * v * x0 + 2 * v * u * x1 + u * u * x2 + of, py = v * v * y0 + 2 * v * u * y1 + u * u * y2 - of;
+            if (px > -4 && py > -4 && px < W + 4 && py < H + 4) ctx.fillRect(px, py, arr[j + 2], arr[j + 2]);
+          }
         }
       }
-      const [bx, by] = at(c, live ? frac(time * th.speed + th.phase) : .2 + th.phase * .6), bs = hot ? 16 : 11;
-      ctx.globalAlpha = (hot ? 1 : .7) * fade; ctx.drawImage(sprite(EMBER), bx - bs / 2, by - bs / 2, bs, bs); ctx.globalAlpha = 1;
-    }
+      ctx.globalAlpha = hot ? 1 : .7 * baseFade;
+      for (let i = 0; i < list.length; i += 7) {
+        const th = list[i]._th; if (!th) continue;
+        const x0 = list[i + 1], y0 = list[i + 2], x1 = list[i + 3], y1 = list[i + 4], x2 = list[i + 5], y2 = list[i + 6];
+        if ((x2 - x0) ** 2 + (y2 - y0) ** 2 < 16) continue;
+        const u = live ? frac(time * th.speed + th.phase) : .2 + th.phase * .6, v = 1 - u;
+        ctx.drawImage(emberSpr, v * v * x0 + 2 * v * u * x1 + u * u * x2 - hbs, v * v * y0 + 2 * v * u * y1 + u * u * y2 - hbs, bs, bs);
+      }
+      ctx.globalAlpha = 1;
+    };
+    drawFil(visSee, baseCol, false);
+    drawFil(hotSee, FIL_COL, true);
 
     // update arcs: bright chains from the old note to the new one, lights running that way, an arrowhead into the new note
     const labels = [];
@@ -441,60 +530,86 @@ export function deepField(host, { interactive = true, alive = true, label = "The
       const [ax, ay] = at(c, .93), [ex, ey] = at(c, .985);
       ctx.save(); ctx.translate(ex, ey); ctx.rotate(Math.atan2(ey - ay, ex - ax)); ctx.fillStyle = `rgba(255,236,214,${.95 * w})`;
       ctx.beginPath(); ctx.moveTo(2, 0); ctx.lineTo(-8, -4.5); ctx.lineTo(-6, 0); ctx.lineTo(-8, 4.5); ctx.closePath(); ctx.fill(); ctx.restore();
-      if (hot) labels.push({ key: "arc:" + a.src + ">" + a.dst, type: a.type, c, stressed: Boolean(style.lens || style.arcLabels) });
+      if (hot) labels.push({ key: "arc:" + a.src + ">" + a.dst, type: a.type, c, tw: Math.max(tileW(s.froom, raw, k), tileW(d.froom, raw, k)), stressed: Boolean(style.lens || style.arcLabels) });
     }
     ctx.globalCompositeOperation = "source-over";
 
-    // notes: from far points of light, then paper tiles with the tab of their file type, near readable cards
-    const raw = tileRaw(), [tw, th] = tileSize(), tileA = smooth(4.5, 8.5, raw), cardA = smooth(64, 104, tw);
-    const tiles = [];
-    for (const n of notes) {
-      const [x, y] = P(n);
-      if (heroes.has(n.id) || !on(x, y, th * 2 + 20)) continue;
-      const st = G.state.get(n.id), sup = st === "superseded", amd = st === "amended", h = hash(n.id);
+    // notes: pass 1 draws all glows behind (faded in tile mode); pass 2 draws all points and paper tiles on top
+    const tiles = [], gWant = pr * 4.5 + 5, padM = Math.min(240, raw) * 2.6 + 24;
+    visNotes.length = 0;
+    for (let ni = 0; ni < notes.length; ni++) {
+      const n = notes[ni], x = vx + k * n.x, y = vy + k * n.y;
+      if (x < -padM || y < -padM || x > W + padM || y > H + padM || (heroes.size > 0 && heroes.has(n.id))) continue;
+      const roomPx = n.room * k, nr = Math.max(.8, Math.min(pr, roomPx * .28));
+      const ftw = tileW(n.froom, raw, k), m = tileMorph(ftw), tileA = m > 0 ? smooth(0, .2, m) : 0;
+      const tw = m > 0 ? tileW(n.room, raw, k) : 0, th = tw * 1.3;
+      const dw = m > 0 ? Math.min(tw, nr * 2 + Math.max(0, tw - nr * 2) * m) : nr * 2;
+      const dh = m > 0 ? Math.min(th, nr * 2 + Math.max(0, th - nr * 2) * m) : nr * 2;
       let alpha = 1;
-      if (dim && !hl.has(n.id)) alpha = style.lens && (st || G.arcs.some((a) => a.src === n.id)) ? 1 : .22;
+      if (dim && !hl.has(n.id)) alpha = style.lens && n._hasArc ? 1 : .22;
       if (arcFocus && !arcFocus.has(n.id) && !hl.has(n.id)) alpha = Math.min(alpha, .2);
-      const twinkle = live ? .78 + .22 * Math.sin(time * (.8 + (h % 7) * .17) + h) : 1;
-      const g = Math.max(10, th * 1.7) * (tileA < 1 ? 1.4 : 1);
-      ctx.globalAlpha = alpha * twinkle * (sup ? .5 : .85);
-      ctx.drawImage(sprite(sup ? [150, 150, 160] : CREAM, sup ? .4 : .9), x - g, y - g, 2 * g, 2 * g);
-      if (tileA < 1) { // far: a point with the colour of its kind of file
-        ctx.globalAlpha = alpha * (1 - tileA);
-        ctx.fillStyle = sup ? "#77716b" : n.format ? tabColor(n.format) : "#f1e9da"; ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
-      }
-      ctx.globalAlpha = alpha * tileA;
-      if (tileA > 0) {
-        const px = x - tw / 2, py = y - th / 2;
-        ctx.fillStyle = sup ? "#5b5a5c" : "#f1e9da"; ctx.fillRect(px, py, tw, th);
-        if (tw > 14 && cardA < 1) { ctx.globalAlpha = alpha * tileA * (1 - cardA); ctx.fillStyle = sup ? "rgba(30,30,36,.35)" : "rgba(38,39,43,.28)"; for (let i = 0; i < 5; i++) ctx.fillRect(px + tw * .14, py + th * (.36 + i * .11), tw * (i === 4 ? .45 : .72), Math.max(.6, th * .025)); ctx.globalAlpha = alpha * tileA; }
-        const tabW = cardA > 0 ? tw * (.5 - .22 * cardA) : tw * .5, tabH = cardA > 0 ? th * (.26 - .15 * cardA) : th * .26;
-        ctx.fillStyle = sup ? "#77716b" : n.format ? tabColor(n.format) : "#b9b2a4"; ctx.fillRect(px + tw * .92 - tabW, py, tabW, tabH);
-        if (tw > 22 && n.format) {
-          ctx.fillStyle = "#fbf6ec"; ctx.font = `700 ${Math.round(Math.min(13, tabH * .5))}px "JetBrains Mono", monospace`; ctx.textAlign = "center";
-          ctx.fillText(n.format.toUpperCase(), px + tw * .92 - tabW / 2, py + tabH * .68);
-        }
-        if (cardA > 0) card(n, px, py, tw, th, alpha * tileA * cardA, st);
-        if (sup) { ctx.globalAlpha = alpha * tileA * (1 - cardA * .7); ctx.strokeStyle = "#ff4d2e"; ctx.lineWidth = Math.max(1.2, Math.min(3, tw * .08)); ctx.beginPath(); ctx.moveTo(px - 2, py + th + 2); ctx.lineTo(px + tw + 2, py - 2); ctx.stroke(); }
-        ctx.globalAlpha = alpha * tileA;
-        if (amd) { ctx.strokeStyle = "#f5a524"; ctx.lineWidth = 1.4; ctx.strokeRect(px - 3, py - 3, tw + 6, th + 6); }
-        if (hover === n.id) { ctx.strokeStyle = "#fff3e6"; ctx.lineWidth = 1.5; ctx.strokeRect(px - 5, py - 5, tw + 10, th + 10); }
-        if (tw > 18) tiles.push([px - 4, py - 4, tw + 8, th + 8]);
-      }
-      ctx.globalAlpha = 1;
+      const twinkle = live ? .78 + .22 * Math.sin(time * n._freq + n._h) : 1;
+      const gPoint = Math.min(gWant, Math.max(nr, roomPx * .5));
+      const g = m > 0 ? gPoint * (1 - m) + Math.max(10, dh * 1.7) * m : gPoint;
+      const glowScale = m > 0 ? (gPoint / gWant) * (1 - m) + .35 * m : gPoint / gWant;
+      const glowA = alpha * twinkle * (n._sup ? .5 : .85) * glowScale;
+      if (g > 1.8 && glowA > .04) { ctx.globalAlpha = glowA; ctx.drawImage(n._spr, x - g, y - g, 2 * g, 2 * g); }
+      n._vx = x; n._vy = y; n._nr = nr; n._ftw = ftw; n._m = m; n._ta = tileA; n._dw = dw; n._dh = dh; n._al = alpha; n._twk = twinkle;
+      visNotes.push(n);
     }
+    let lastFill = "";
+    for (let vi = 0; vi < visNotes.length; vi++) {
+      const n = visNotes[vi], x = n._vx, y = n._vy, nr = n._nr, ftw = n._ftw, m = n._m, tileA = n._ta;
+      const dw = n._dw, dh = n._dh, alpha = n._al, twinkle = n._twk, sup = n._sup, amd = n._amd;
+      if (tileA < 1) { // far and mid-zoom: a pulsing point in its area colour, or in its file-format one with that lens
+        const pa = alpha * (1 - tileA);
+        ctx.globalAlpha = pa * (.65 + .35 * twinkle);
+        const dot = style.formats ? n._tab : n._dot;
+        if (dot !== lastFill) ctx.fillStyle = lastFill = dot;
+        if (nr < 2.2) ctx.fillRect(x - nr, y - nr, nr * 2, nr * 2);
+        else { ctx.beginPath(); ctx.arc(x, y, nr, 0, 7); ctx.fill(); }
+        if (sup && nr >= 2.5) { ctx.globalAlpha = pa; ctx.strokeStyle = "#ff4d2e"; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(x - nr - 1, y + nr + 1); ctx.lineTo(x + nr + 1, y - nr - 1); ctx.stroke(); }
+        if (amd) { ctx.globalAlpha = pa; ctx.strokeStyle = "#f5a524"; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(x, y, nr + 2.5, 0, 7); ctx.stroke(); }
+        if (hover === n.id) { ctx.globalAlpha = 1 - tileA; ctx.strokeStyle = "#fff3e6"; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(x, y, nr + 4, 0, 7); ctx.stroke(); }
+      }
+      if (tileA > 0) {
+        const linesA = 1 - smooth(96, 100, ftw), cardA = smooth(100, 104, ftw);
+        const px = x - dw / 2, py = y - dh / 2;
+        ctx.globalAlpha = alpha * tileA;
+        const body = sup ? "#5b5a5c" : "#f1e9da";
+        if (body !== lastFill) ctx.fillStyle = lastFill = body;
+        ctx.fillRect(px, py, dw, dh);
+        if (dw > 14 && linesA > 0) { ctx.globalAlpha = alpha * tileA * linesA; ctx.fillStyle = lastFill = sup ? "rgba(30,30,36,.35)" : "rgba(38,39,43,.28)"; for (let i = 0; i < 5; i++) ctx.fillRect(px + dw * .14, py + dh * (.36 + i * .11), dw * (i === 4 ? .45 : .72), Math.max(.6, dh * .025)); ctx.globalAlpha = alpha * tileA; }
+        const tabW = cardA > 0 ? dw * (.5 - .22 * cardA) : dw * .5, tabH = cardA > 0 ? dh * (.26 - .15 * cardA) : dh * .26;
+        if (n._tab !== lastFill) ctx.fillStyle = lastFill = n._tab;
+        ctx.fillRect(px + dw * .92 - tabW, py, tabW, tabH);
+        if (dw > 22 && n._fmt) {
+          ctx.fillStyle = lastFill = "#fbf6ec"; ctx.font = `700 ${Math.round(Math.min(13, tabH * .5))}px "JetBrains Mono", monospace`; ctx.textAlign = "center";
+          ctx.fillText(n._fmt, px + dw * .92 - tabW / 2, py + tabH * .68);
+        }
+        if (cardA > 0) { card(n, px, py, dw, dh, alpha * tileA * cardA, n._st); lastFill = ""; }
+        if (sup) { ctx.globalAlpha = alpha * tileA * (1 - cardA * .7); ctx.strokeStyle = "#ff4d2e"; ctx.lineWidth = Math.max(1.2, Math.min(3, dw * .08)); ctx.beginPath(); ctx.moveTo(px - 2, py + dh + 2); ctx.lineTo(px + dw + 2, py - 2); ctx.stroke(); }
+        ctx.globalAlpha = alpha * tileA;
+        if (amd) { ctx.strokeStyle = "#f5a524"; ctx.lineWidth = 1.4; ctx.strokeRect(px - 3, py - 3, dw + 6, dh + 6); }
+        if (hover === n.id) { ctx.strokeStyle = "#fff3e6"; ctx.lineWidth = 1.5; ctx.strokeRect(px - 5, py - 5, dw + 10, dh + 10); }
+        if (m > .25 && dw > 18) tiles.push([px - 4, py - 4, dw + 8, dh + 8]);
+      }
+    }
+    ctx.globalAlpha = 1;
 
     // reading rings: the notes a search found, numbered in its order
     (style.rings || []).forEach((id, i) => {
       const n = G.byId.get(id); if (!n) return;
-      const [x, y] = P(n), r = Math.max(15, th * .95) * breathe(i, .05);
+      const m = tileMorph(tileW(n.froom, raw, k)), th = tileW(n.room, raw, k) * 1.3;
+      const nr = Math.max(.8, Math.min(pr, n.room * k * .28)), dh = Math.min(th, nr * 2 + Math.max(0, th - nr * 2) * m);
+      const [x, y] = P(n), r = Math.max(15, nr * 2.2 * (1 - m) + dh * .95 * m) * breathe(i, .05);
       ctx.strokeStyle = "#ff8a6b"; ctx.lineWidth = 1.6; ctx.shadowColor = "rgba(255,77,46,.9)"; ctx.shadowBlur = 14;
       ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.stroke(); ctx.shadowBlur = 0;
       ctx.fillStyle = "#ff8a6b"; ctx.beginPath(); ctx.arc(x + r * .75, y - r * .75, 9, 0, 7); ctx.fill();
       ctx.fillStyle = "#1a0f0c"; ctx.font = '700 10px "JetBrains Mono", monospace'; ctx.textAlign = "center"; ctx.fillText(String(i + 1), x + r * .75, y - r * .75 + 3.5);
     });
 
-    drawLabels(labels, tiles, P, tw, th, rel, dim, hl, live ? dt : 1);
+    drawLabels(labels, tiles, P, k, raw, pr, rel, dim, hl, live ? dt : 1);
     onFrame?.(drift[0], drift[1]);
     const ms = performance.now() - t0;
     perf.frames++; perf.ms += ms; perf.max = Math.max(perf.max, ms);
@@ -506,7 +621,7 @@ export function deepField(host, { interactive = true, alive = true, label = "The
     ctx.globalAlpha = a; ctx.textAlign = "left";
     const pad = tw * .09, fs = Math.max(8, Math.min(17, tw * .082)), folder = n.id.split("/").slice(-2, -1)[0] || "";
     ctx.fillStyle = st === "superseded" ? "#cfc8bd" : "#6b6760"; ctx.font = `500 ${Math.max(6.5, fs * .55)}px "JetBrains Mono", monospace`;
-    ctx.fillText(folder.toUpperCase().slice(0, Math.floor(tw * .62 / (fs * .36))), px + pad, py + th * .085);
+    ctx.fillText(folder.toUpperCase().slice(0, Math.floor(tw * .54 / (Math.max(6.5, fs * .55) * .6))), px + pad, py + th * .085);
     const key = n.id + "@" + Math.round(fs * 2);
     if (!wrapCache.has(key)) {
       ctx.font = `600 ${fs}px Georgia, "Times New Roman", serif`;
@@ -544,13 +659,12 @@ export function deepField(host, { interactive = true, alive = true, label = "The
     }
     return avoidRects;
   }
-  function drawLabels(arcLabels, tiles, P, tw, th, rel, dim, hl, dt) {
+  function drawLabels(arcLabels, tiles, P, k, raw, pr, rel, dim, hl, dt) {
     const taken = [...obstacles()], want = [];
     const hit = (r) => r[0] < 0 || r[1] < 0 || r[0] + r[2] > W || r[1] + r[3] > H || taken.some((b) => r[0] < b[0] + b[2] && b[0] < r[0] + r[2] && r[1] < b[1] + b[3] && b[1] < r[1] + r[3]);
     ctx.font = '600 10px "JetBrains Mono", monospace';
-    const arcShow = smooth(40, 80, tw);
     for (const L of arcLabels) {
-      const target = L.stressed ? 1 : arcShow;
+      const target = L.stressed ? 1 : smooth(54, 64, L.tw);
       if (target < .02) { want.push({ key: L.key, target: 0 }); continue; }
       const text = ARC_LABEL[L.type], w = ctx.measureText(text).width + 14, at = (u) => { const v = 1 - u, c = L.c; return [v * v * c[0] + 2 * v * u * c[2] + u * u * c[4], v * v * c[1] + 2 * v * u * c[3] + u * u * c[5]]; };
       let spot = null;
@@ -567,23 +681,26 @@ export function deepField(host, { interactive = true, alive = true, label = "The
     }
     if (!style.hideFolders) {
       taken.push(...tiles);
-      const order = [...folders].filter((f) => kids.get(f.id).length || f.depth === 1).sort((a, b) => a.depth - b.depth);
+      const order = [...folders].filter((f) => f._all?.length && (kids.get(f.id).length || f.depth === 1)).sort((a, b) => a.depth - b.depth);
+      const noteH = (n) => {
+        const m = tileMorph(tileW(n.froom, raw, k)), th = tileW(n.room, raw, k) * 1.3, nr = Math.max(.8, Math.min(pr, n.room * k * .28));
+        return Math.min(th, nr * 2 + Math.max(0, th - nr * 2) * m);
+      };
       for (const f of order) {
-        const list = kids.get(f.id), all = list.length ? list : notes.filter((n) => n.id.startsWith(f.id.slice(1) + "/"));
-        if (!all.length) continue;
-        const show = (f.depth === 1 ? smooth(.3, .6, rel) : smooth(1.2, 2.2, rel)) * (1 - smooth(140, 220, tw)); // areas named once the brain has room
+        const maxTw = tileW(f._maxRoom, raw, k);
+        const show = (f.depth === 1 ? smooth(.3, .6, rel) : smooth(1.2, 2.2, rel)) * (1 - smooth(140, 220, maxTw)); // areas named once the brain has room
         if (show < .02) { want.push({ key: f.id, target: 0 }); continue; }
-        const lit = !dim || all.some((n) => hl.has(n.id)), size = f.depth > 1 ? 10 : 11.5;
+        const lit = !dim || f._all.some((n) => hl.has(n.id)), size = f.depth > 1 ? 10 : 11.5;
         ctx.font = `500 ${size}px "JetBrains Mono", monospace`; ctx.letterSpacing = f.depth > 1 ? "2px" : "3px";
-        const text = f.label.toUpperCase(), w = ctx.measureText(text).width;
-        const cx = all.reduce((s, n) => s + n.x, 0) / all.length, top = Math.min(...all.map((n) => n.y)), bottom = Math.max(...all.map((n) => n.y));
+        const text = f._txt, w = ctx.measureText(text).width;
+        const topH = noteH(f._topN), botH = noteH(f._botN);
         let spot = null;
-        for (const [wy, oy] of [[top, -th * .6 - 14], [bottom, th * .6 + 18], [top, -th * .6 - 32]]) {
-          const [x, y] = P({ x: cx, y: wy }), r = [x - w / 2 - 4, y + oy - 11, w + 8, 15];
+        for (const [wy, oy] of [[f._topN.y, -topH * .6 - 14], [f._botN.y, botH * .6 + 18], [f._topN.y, -topH * .6 - 32]]) {
+          const [x, y] = P({ x: f._cx, y: wy }), r = [x - w / 2 - 4, y + oy - 11, w + 8, 15];
           if (!hit(r)) { spot = { x, y: y + oy, r }; break; }
         }
         if (spot) taken.push(spot.r);
-        const color = rgb(areaColor(G.areas, f.area).map((v) => Math.round(v * .5 + 243 * .5)), lit ? .85 : .35);
+        const color = lit ? f._colLit : f._colDim;
         want.push({ key: f.id, target: spot ? show : 0, spot, draw: (a, s) => {
           ctx.globalAlpha = a; ctx.font = `500 ${size}px "JetBrains Mono", monospace`; ctx.letterSpacing = f.depth > 1 ? "2px" : "3px"; ctx.textAlign = "center";
           ctx.fillStyle = color; ctx.shadowColor = "rgba(3,5,12,.95)"; ctx.shadowBlur = 6; ctx.fillText(text, s.x, s.y); ctx.shadowBlur = 0; ctx.letterSpacing = "0px";
@@ -604,11 +721,16 @@ export function deepField(host, { interactive = true, alive = true, label = "The
 
   // -- pointer and keys ----------------------------------------------------------------------------------------------------
   function hit(x, y) { // the note under a point, else the folder whose cluster holds it
-    const [tw, th] = tileSize(), V = view(), r = Math.max(6, tw / 2 + 4);
+    const V = view(), k = V.k, raw = tileRaw(k), pr = pointR(k);
     let best = null, bd = Infinity;
     for (const n of notes) {
-      const dx = Math.abs(V.x + V.k * n.x - x), dy = Math.abs(V.y + V.k * n.y - y);
-      if (dx < r && dy < Math.max(6, th / 2 + 4) && dx + dy < bd) { best = n; bd = dx + dy; }
+      const dx = Math.abs(V.x + k * n.x - x), dy = Math.abs(V.y + k * n.y - y);
+      if (dx > 124 || dy > 160) continue;
+      const m = tileMorph(tileW(n.froom, raw, k)), tw = tileW(n.room, raw, k), th = tw * 1.3;
+      const nr = Math.max(.8, Math.min(pr, n.room * k * .28));
+      const rx = Math.max(6, Math.min(tw, nr * 2 + Math.max(0, tw - nr * 2) * m) / 2 + 4);
+      const ry = Math.max(6, Math.min(th, nr * 2 + Math.max(0, th - nr * 2) * m) / 2 + 4);
+      if (dx < rx && dy < ry && dx + dy < bd) { best = n; bd = dx + dy; }
     }
     if (best) return best;
     for (const f of folders) {
@@ -633,7 +755,7 @@ export function deepField(host, { interactive = true, alive = true, label = "The
   const point = (e) => { const r = canvas.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
   function zoomInto(n, x, y) { // a cluster fills the view, a note comes close enough to read, the sky zooms in where it was clicked
     if (n?.kind === "folder") return go(kids.get(n.id).map((m) => m.id), { ms: 750, pad: 90, maxK: 4.2 }).then(() => onUser?.());
-    if (n?.kind === "note") return go([n.id], { ms: 750, maxK: 6.2 }).then(() => onUser?.());
+    if (n?.kind === "note") return go([n.id], { ms: 750, maxK: Math.max(6.6, Math.ceil(115 / (.58 * Math.min(n.room || 32, n.froom || 32)))) }).then(() => onUser?.());
     if (reducedMotion()) return zoomBy(2, [x, y]);
     sel.transition().duration(400).call(zoom.scaleBy, 2, [x, y]); onUser?.();
   }
@@ -662,8 +784,22 @@ export function deepField(host, { interactive = true, alive = true, label = "The
     });
   }
 
+  function tileBoxes() { // on-screen rectangles [x, y, w, h] of notes drawn as tiles at the current view
+    const V = view(), k = V.k, raw = tileRaw(k), pr = pointR(k), heroes = new Set(style.heroes || []), out = [];
+    for (const n of notes) {
+      if (heroes.has(n.id)) continue;
+      const m = tileMorph(tileW(n.froom, raw, k));
+      if (smooth(0, .2, m) <= 0) continue;
+      const tw = tileW(n.room, raw, k), th = tw * 1.3, nr = Math.max(.8, Math.min(pr, n.room * k * .28));
+      const dw = Math.min(tw, nr * 2 + Math.max(0, tw - nr * 2) * m), dh = Math.min(th, nr * 2 + Math.max(0, th - nr * 2) * m);
+      const x = V.x + k * n.x, y = V.y + k * n.y;
+      if (x + dw / 2 > 0 && y + dh / 2 > 0 && x - dw / 2 < W && y - dh / 2 < H) out.push([x - dw / 2, y - dh / 2, dw, dh]);
+    }
+    return out;
+  }
+
   return {
-    canvas, setGraph, go, zoomBy, viewFor, toScreen, toWorld,
+    canvas, setGraph, go, zoomBy, viewFor, toScreen, toWorld, tileBoxes,
     get graph() { return G; }, get notes() { return notes; }, get folders() { return folders; },
     get transform() { return t; }, get width() { return W; }, get height() { return H; }, get drift() { return drift; },
     set(next) { style = next || {}; draw(); },

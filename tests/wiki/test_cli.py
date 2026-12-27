@@ -12,10 +12,13 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from llmw2 import Wiki, WikiConfig, cli
+from llmw2.cli import ollama_models  # the real one: `no_ollama_window` takes it out of the module
 from llmw2.errors import ModelError
+from llmw2.settings import Settings
 from tests.wiki.fakes import FakeClassifier, FakeLLM
 from tests.wiki.problems import errors
 from tests.wiki.test_files import make_pdf
@@ -621,6 +624,37 @@ def test_ingest_when_a_file_has_a_title_then_the_title_names_the_source(
     assert f"resource: {source}" in raw.read_text(encoding="utf-8")
 
 
+def test_ingest_external_marks_the_source_on_all_three_paths(
+    made: list[dict[str, Any]], bundle: Path, llm: FakeLLM, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "memo.txt"
+    source.write_text("Revenue is booked on delivery.", encoding="utf-8")
+    cases = [
+        ("stdin", ["-"]),
+        ("file-title", [str(source), "--title", "Q3 memo"]),
+        ("file", [str(source)]),
+    ]
+
+    for name, argv in cases:
+        for external in (False, True):
+            target = bundle / f"{name}-{'ext' if external else 'own'}"
+            if argv[0] == "-":
+                monkeypatch.setattr(sys, "stdin", io.StringIO("Revenue is booked on delivery."))
+            script_ingest(llm)
+            flags = ["--external"] if external else []
+
+            assert run(target, "ingest", *argv, *flags) == 0
+
+            wiki = Wiki(WikiConfig(bundle=target, mode="classic"), llm=llm)
+            note = wiki.read_note(NOTE)
+            src = note.frontmatter["sources"][0]
+            raw = wiki.read_note(src["resource"]).frontmatter
+            if external:
+                assert note.external is True and src["external"] is True and raw["external"] is True
+            else:
+                assert not note.external and "external" not in src and "external" not in raw
+
+
 # -- setup as the memory of an agentic CLI, and `llmwiki2 mcp` ---------------------------------------------------
 
 
@@ -726,8 +760,8 @@ def test_mcp_serves_the_memory_over_stdio_with_the_files_of_this_computer(
     served: list[tuple[bool, str]] = []
 
     class Spy(memory.Memory):
-        def __init__(self, wiki: Any, *, local_files: bool = False) -> None:
-            super().__init__(wiki, local_files=local_files)
+        def __init__(self, wiki: Any, *, local_files: bool = False, tools: str = "") -> None:
+            super().__init__(wiki, local_files=local_files, tools=tools)
             self.server.run = lambda transport: served.append((wiki().cfg.mcp, transport))  # type: ignore[method-assign]
             served.append((local_files, "made"))
 
@@ -1060,6 +1094,168 @@ def test_setup_leaves_the_instructions_of_a_cli_alone_when_the_user_says_no(
     assert not (home / ".claude" / "CLAUDE.md").exists() and "Written in" not in capsys.readouterr().out
 
 
+GEMMA = {
+    "provider": "ollama", "model": cli.EMBEDDER,
+    "query_prefix": "task: search result | query: ", "document_prefix": "title: none | text: ",  # the space at the end is part of them
+}
+
+
+class Ollama:
+    """The Ollama of this computer: the models it has, the commands it is given, and whether the embedder answers."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, models: list[str] | None, *, code: int = 0, fails: str = "") -> None:
+        self.ran: list[list[str]] = []
+        self.recipe = ""
+        self.tested: list[str] = []
+
+        def run(cmd: list[str]) -> int:
+            self.ran.append(cmd)
+            if "-f" in cmd:
+                self.recipe = Path(cmd[cmd.index("-f") + 1]).read_text("utf-8")
+            return code
+
+        class Embedder:
+            def __init__(self, cfg: WikiConfig) -> None:
+                self.model = cfg.embedder.model
+
+            def __call__(inner, texts: list[str]) -> list[list[float]]:
+                self.tested.append(inner.model or "")
+                if fails:
+                    raise ModelError(fails)
+                return [[1.0] for _ in texts]
+
+            def close(self) -> None: ...
+
+        monkeypatch.setattr(cli, "ollama_models", lambda: models)
+        monkeypatch.setattr(cli, "show_command", run)
+        monkeypatch.setattr(cli, "build_embedder", Embedder)
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+
+def test_setup_proposes_a_small_model_downloads_it_and_asks_once(
+    monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    ollama = Ollama(monkeypatch, ["gemma4:e4b"])
+    answers(monkeypatch, "2", "1", "")  # Enter takes what is recommended
+
+    assert cli.main(["setup"]) == 0
+
+    said = capsys.readouterr().out
+    assert ollama.ran == [["ollama", "pull", cli.EMBEDDER]] and ollama.tested == [cli.EMBEDDER]
+    assert "(304 MB to download)" in said and cli.INDEX_ONCE in said
+    assert saved_settings(home)["embedder"] == GEMMA and Settings().config().embedder.query_prefix.endswith("query: ")
+
+    asked = answers(monkeypatch, "2", "1")  # already on: not asked again
+    assert cli.main(["setup"]) == 0 and len(asked) == 2 and saved_settings(home)["embedder"] == GEMMA
+
+
+def test_setup_downloads_nothing_that_is_here_and_no_leaves_the_search_by_words(
+    monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    ollama = Ollama(monkeypatch, [cli.EMBEDDER, "bge-m3:latest"])
+    answers(monkeypatch, "2", "1", "3")
+    assert cli.main(["setup"]) == 0
+    assert "(already here)" in capsys.readouterr().out and "embedder" not in saved_settings(home) and not ollama.tested
+
+    answers(monkeypatch, "2", "1", "2", "bge-m3")
+    assert cli.main(["setup"]) == 0
+    assert saved_settings(home)["embedder"] == {"provider": "ollama", "model": "bge-m3"} and not ollama.ran
+
+
+def test_setup_takes_a_gguf_file_of_the_user(monkeypatch: pytest.MonkeyPatch, home: Path, tmp_path: Path) -> None:
+    clis(monkeypatch)
+    ollama = Ollama(monkeypatch, [])
+    (file := tmp_path / "my models" / "Qwen3-Embedding-0.6B-Q8_0.gguf").parent.mkdir()
+    file.write_bytes(b"GGUF")
+    answers(monkeypatch, "2", "1", "2", f'"{file}"')  # as Windows copies a path
+
+    assert cli.main(["setup"]) == 0
+
+    kept = saved_settings(home)["embedder"]
+    assert ollama.ran[0][:3] == ["ollama", "create", kept["model"]] and kept["model"].startswith("llmwiki2-qwen3-embedding-0")
+    assert ollama.recipe == f"FROM {file.resolve()}\nPARAMETER num_ctx 8192\nPARAMETER num_batch 8192\n"
+    assert kept["query_prefix"].endswith("\nQuery:") and "document_prefix" not in kept
+
+
+def test_setup_takes_the_address_of_a_server(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    clis(monkeypatch)
+    ollama = Ollama(monkeypatch, [])
+    answers(monkeypatch, "2", "1", "2", "http://localhost:1234/v1/", "my-embedder")
+
+    assert cli.main(["setup"]) == 0
+    assert saved_settings(home)["embedder"] == {"provider": "openai", "base_url": "http://localhost:1234/v1", "model": "my-embedder"}
+    assert not ollama.ran and ollama.tested == ["my-embedder"]
+
+
+@pytest.mark.parametrize(
+    ("code", "fails", "picked"),
+    [(1, "", ["1"]), (0, "refused", ["1"]), (0, "", ["2", ""]), (0, "", ["2", "nowhere/x.gguf"]), (0, "", ["2", "http://x/v1", ""])],
+)
+def test_setup_leaves_the_search_by_words_when_the_model_cannot_be_had(
+    code: int, fails: str, picked: list[str], monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    Ollama(monkeypatch, [], code=code, fails=fails)
+    answers(monkeypatch, "2", "1", *picked)
+
+    assert cli.main(["setup"]) == 0
+    assert saved_settings(home) == {"mcp": "true", "mcp_models": "client"}
+    said = capsys.readouterr().out
+    assert cli.WORDS_ONLY in said and cli.INDEX_ONCE not in said
+
+
+def test_setup_says_what_to_run_where_the_command_of_ollama_is_not(
+    monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    Ollama(monkeypatch, [])
+
+    def none(cmd: list[str]) -> int:
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(cli, "show_command", none)
+    answers(monkeypatch, "2", "1", "1")
+
+    assert cli.main(["setup"]) == 0
+    assert f"ollama pull {cli.EMBEDDER}" in capsys.readouterr().out and "embedder" not in saved_settings(home)
+
+
+def test_setup_asks_nothing_of_a_script_nor_without_ollama(
+    monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    Ollama(monkeypatch, None)
+    asked = answers(monkeypatch, "2", "1")
+    assert cli.main(["setup"]) == 0
+    assert len(asked) == 2 and "With Ollama running" in capsys.readouterr().out and "embedder" not in saved_settings(home)
+
+    monkeypatch.setattr(cli, "ollama_models", lambda: [cli.EMBEDDER])
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    asked = answers(monkeypatch, "2", "1")
+    assert cli.main(["setup"]) == 0
+    assert len(asked) == 2 and "meaning" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [({"models": [{"name": "bge-m3:latest"}, {"name": "gemma4:e4b"}]}, ["bge-m3:latest", "gemma4:e4b"]), ({"models": []}, []),
+     ({"error": "no"}, None), (None, None)],
+)
+def test_the_models_of_ollama_are_none_when_it_does_not_answer(
+    reply: Any, expected: list[str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def get(url: str, timeout: float) -> httpx.Response:
+        if reply is None:
+            raise httpx.ConnectError("refused")
+        return httpx.Response(200, json=reply)
+
+    monkeypatch.setattr(cli.httpx, "get", get)
+
+    assert ollama_models() == expected
+
+
 def test_the_memory_over_stdio_says_what_to_install_when_the_mcp_extra_is_not_there(
     made: list[dict[str, Any]], bundle: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1161,6 +1357,24 @@ def test_purge_exits_3_while_some_of_the_text_is_still_in_a_file_that_a_later_lo
     assert "purge not complete yet, some of the text is still in: index, undo" in capsys.readouterr().err
 
 
+def test_a_purge_that_cannot_write_yet_exits_3_and_says_what_to_do(
+    made: list[dict[str, Any]], bundle: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from llmw2.bundle import txn
+    from llmw2.models.usage import UsageTracker
+
+    with Wiki(WikiConfig(bundle=bundle, mode="classic"), llm=FakeLLM(UsageTracker())) as wiki:
+        wiki._stop_filer()
+        wiki.remember("Revenue is booked on delivery.", key="k:revenue")
+    (bundle / txn.UNDO_FILE).write_bytes(txn._encode({"t": "swap", "p": "red"}))  # an undo log that this version cannot undo
+
+    assert run(bundle, "purge", "k:revenue", "--yes") == 3
+
+    out = capsys.readouterr()
+    assert "1 entry(ies) of the journal forgotten" in out.out
+    assert "still in: files, undo" in out.err and "It waits for this: /.llmw2/journal/undo was written by a newer version" in out.err
+
+
 def test_a_purge_of_a_key_no_raw_copy_has_exits_1(made: list[dict[str, Any]], bundle: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert run(bundle, "purge", "src:acct:none") == 1
 
@@ -1189,3 +1403,77 @@ def test_sync_estimate_with_no_history_advises_a_cap_and_with_one_gives_a_cost(
 
     assert run(bundle, "sync", str(folder), "--estimate") == 0
     assert "1 document(s) to file, about $0.02 (1 past sync(s): 4 documents" in capsys.readouterr().out
+
+
+def test_search_subprocess_prints_emoji_when_io_encoding_is_cp1252(bundle: Path, llm: FakeLLM) -> None:
+    import subprocess
+
+    llm.add("librarian/summarize", {"title": "Launch 🚀 plan", "summary": "Rocket 🔥 ready.", "body": "Ship 🚀 today."})
+    llm.add("librarian/route", {"action": "new"}).add("librarian/name_folder", FOLDER)
+    Wiki(WikiConfig(bundle=bundle, mode="classic"), llm=llm).ingest("Launch plan ready to ship.")
+
+    src = str(Path(__file__).resolve().parents[2] / "src")
+    path = os.pathsep.join(p for p in (src, os.environ.get("PYTHONPATH")) if p)
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0", "PYTHONPATH": path}
+
+    plain = subprocess.run(
+        [sys.executable, "-m", "llmwiki2", "--bundle", str(bundle), "search", "launch"],
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert plain.returncode == 0, plain.stderr.decode("utf-8", errors="replace")
+    assert "Launch 🚀 plan" in plain.stdout.decode("utf-8") and "Rocket 🔥 ready." in plain.stdout.decode("utf-8")
+
+    as_json = subprocess.run(
+        [sys.executable, "-m", "llmwiki2", "--bundle", str(bundle), "search", "launch", "--json"],
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert as_json.returncode == 0, as_json.stderr.decode("utf-8", errors="replace")
+    hits = json.loads(as_json.stdout.decode("utf-8"))
+    assert hits[0]["title"] == "Launch 🚀 plan"
+
+
+def test_configure_streams_switches_cp1252_pipes_to_utf8_and_replaces_on_ttys() -> None:
+    class TtyWrapper(io.TextIOWrapper):
+        def isatty(self) -> bool:
+            return True
+
+    pipe_buf, tty_buf, utf8_buf = io.BytesIO(), io.BytesIO(), io.BytesIO()
+    pipe = io.TextIOWrapper(pipe_buf, encoding="cp1252", newline="\n")
+    tty = TtyWrapper(tty_buf, encoding="cp1252", newline="\n")
+    utf8 = io.TextIOWrapper(utf8_buf, encoding="utf-8", errors="strict", newline="\n")
+
+    cli._configure_streams(pipe, tty, utf8, io.StringIO(), None)
+
+    assert pipe.encoding.lower() == "utf-8"
+    pipe.write("Launch 🚀\n")
+    pipe.flush()
+    assert pipe_buf.getvalue().decode("utf-8") == "Launch 🚀\n"
+
+    assert tty.encoding.lower() == "cp1252" and tty.errors == "replace"
+    tty.write(json.dumps({"title": "Launch 🚀"}, ensure_ascii=False))
+    tty.flush()
+    assert json.loads(tty_buf.getvalue().decode("cp1252")) == {"title": "Launch ?"}
+
+    assert utf8.encoding.lower() == "utf-8" and utf8.errors == "strict"
+
+
+def test_mcp_command_leaves_cp1252_stdout_untouched(
+    made: list[dict[str, Any]], bundle: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buf = io.BytesIO()
+    wrapper = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+    seen: list[tuple[str, str | None]] = []
+
+    def fake_mcp(wiki: Wiki, settings: Any = None) -> int:
+        seen.append((wrapper.encoding.lower(), wrapper.errors))
+        return 0
+
+    monkeypatch.setattr(sys, "stdout", wrapper)
+    monkeypatch.setattr(cli, "memory_stdio", fake_mcp)
+
+    assert run(bundle, "mcp") == 0
+    assert seen == [("cp1252", "strict")]

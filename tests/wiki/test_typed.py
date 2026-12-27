@@ -164,6 +164,20 @@ def test_a_noul_reply_that_does_not_answer_is_a_value_error(reply: str) -> None:
         answers(reply, NOULS)
 
 
+def test_a_choice_all_at_zero_beside_other_answers_prefers_nothing_and_keeps_them() -> None:
+    # what models reply to "how does it change that note" when they said it does not
+    got = answers('{"answers": {"n0": 0.9, "n1": 0, "q": {"billing": 0, "engineering": 0, "None of these": 0}}}', {**NOULS, **CHOICE})
+
+    assert (got["n0"], got["n1"]) == ({"noul": 0.9}, {"noul": 0.0})
+    assert got["q"]["probabilities"] == pytest.approx(dict.fromkeys(OPTIONS, 1 / 3))
+
+
+@pytest.mark.parametrize("value", [{}, {"sales": 1}, {"sales": 0}, {"billing": 0}, {"billing": 0, "sales": 1}])
+def test_a_choice_beside_other_answers_that_does_not_put_each_option_at_zero_is_a_value_error(value: Any) -> None:
+    with pytest.raises(ValueError):
+        answers(json.dumps({"answers": {"n0": 0.9, "n1": 0, "q": value}}), {**NOULS, **CHOICE})
+
+
 @pytest.mark.parametrize("value", ["0.9", "/eng…", 0.0, {"billing": 0, "engineering": 0}, {"sales": 1}])
 def test_a_choice_with_nothing_usable_is_a_value_error(value: Any) -> None:
     with pytest.raises(ValueError):

@@ -28,7 +28,7 @@ In CROW mode the `Wiki` adds two things around this flow that are not steps: bef
 `ingest_many` (and the server, and `sync`) prepare several documents at once, each on a thread of its own:
 
 - `extract` and `summarize` run in parallel, on different threads, for different documents. They must be thread-safe: no shared state without a lock of yours. They do not receive the tree, so they do not need the wiki's lock.
-- The others (`route`, `name_folder`, `match`, `consolidate`, `merge`, `relate`) run one document at a time, under the wiki's lock, on a tree read just before. They never overlap, and can rely on that. `select` and `answer` belong to a question and take no lock.
+- The others (`route`, `name_folder`, `match`, `consolidate`, `merge`, `relate`) run one document at a time, under the wiki's lock, on a tree read just before. They never overlap, and can rely on that. A memory filed with an MCP client's models may run them more than once: each request to the client is made with the lock let go, then the steps run again from the first with the replies so far, and what the earlier run wrote is undone. A step of yours that writes outside the wiki sees each run. `select` and `answer` belong to a question and take no lock.
 - In CROW mode `ingest_many` takes the documents in windows of 50. Per window it reads them, plans the folders when two or more are to be filed, then runs `summarize` in parallel and files them one at a time. The tree `route` receives can therefore have more folders than the last document left, and after a document filed alone it can change again (a split).
 
 Each document gets its own `StepContext`, so `ctx.decisions` and `ctx.source` are never shared. With `concurrency` 1 everything runs one document after the other, as in a plain loop of `ingest_file`.
@@ -75,7 +75,7 @@ output raises `StepError` naming the step.
 
 What each one is for:
 
-- `extract`: the text of a file. The default reads text, Markdown, PDF, and Word, PowerPoint and OpenDocument text as Markdown (`bundle/formats.py`): a slide is `## Title (slide N)`, so the summary slide of a long deck can count as its own summary; tables of contents and slide numbers are left out, fill-in lines become `___`. Spreadsheets do not reach it: each sheet is a source of its own, a line naming it, a `Caption:` line for the title rows above its header, and its rows as CSV (`bundle/sheets.py`); `summarize`, `merge` and revisions read its first rows only (`sheets.brief`), and the researcher adds the rows a question needs to the sheet's note.
+- `extract`: the text of a file. The default reads text, Markdown, PDF, and Word, PowerPoint and OpenDocument text as Markdown (`bundle/formats.py`), and HTML pages too (`bundle/htmltext.py`, see [HTML pages](#html-pages)): a slide is `## Title (slide N)`, so the summary slide of a long deck can count as its own summary; tables of contents and slide numbers are left out, fill-in lines become `___`. Spreadsheets do not reach it: each sheet is a source of its own, a line naming it, a `Caption:` line for the title rows above its header, and its rows as CSV (`bundle/sheets.py`); `summarize`, `merge` and revisions read its first rows only (`sheets.brief`), and the researcher adds the rows a question needs to the sheet's note.
 - `summarize`: the note an ingest would write. The default asks the LLM once, or, for a source longer than `read_chars` less 6000 characters, takes notes on each block of it and writes the note from them (a call that fails fails the step, and the calls already made are lost). With `summarize=False` in the config it keeps the source as it is.
 - `route`: where the note goes, and which folders to look in for a note to merge with. The default for CROW is one classifier Choice among every folder of the tree (and `None of these`); only an empty tree, `None of these` or a classifier error go on to the per-level routing, which may open a folder. The classic default walks the tree one level at a time.
 - `name_folder`: the name and one-line description of a new folder.
@@ -178,6 +178,46 @@ from functools import partial
 
 def summarize_n(n: int, ctx: StepContext, source: Source) -> Candidate: ...
 steps = replace(CLASSIC, summarize=partial(summarize_n, 150))
+```
+
+### HTML pages
+
+A `.html` or `.htm` file is read by the code, with no model and no package: a line for each block, headings with `#`, lists, table rows with
+`|`, code as it is, in the encoding of the page. A link to the web or to a mail address keeps it, `[text](https://…)`, in a line
+that has other text too; in a heading and in a line of links alone, as a menu is, it keeps its text only, and so does any other link. The
+`alt` of an image is not read, so a link around an image alone goes with its address. A text saved under such a name, with no end tag and
+no `<p>`, `<br>` or the like, stays as it is.
+
+Only what is never text goes: scripts, styles, templates and comments. **The text that the page hides is read too**, by a tag or by a style
+sheet: tabs and answers that open with a click are content. A hidden text is also how a page speaks to a model with no person seeing it, so
+a block with one begins with `[hidden on the page]` when its own tag hides it: the attribute `hidden`, or a `style` with `display:none`,
+`visibility:hidden`, `font-size:0`, `opacity:0` or a place off the screen. What a style sheet hides, or a text in the colour of the page,
+is not marked, and a page written on purpose can end the mark early: it is a help, not a barrier. In a Word document the mark is on what is formatted as hidden text. For pages that others wrote use `external=True`, which
+keeps them apart from the user's own notes.
+
+On the 181 web pages of the [article extraction benchmark](https://github.com/scrapinghub/article-extraction-benchmark) the text has 1.80
+million characters and the source 31.3 million, 17.4 times as many; the median page shrinks 13.4 times. Of the 136,505 words of the articles 2 are
+lost. About half of the words that are read are not the article's: menus, footers, other titles of the page.
+
+Menus and footers stay as well: in doubt no text is lost. To have the article alone, give the job to a package made for it.
+With [trafilatura](https://trafilatura.readthedocs.io) (it is not a dependency: install it yourself):
+
+```python
+from dataclasses import replace
+
+import trafilatura
+from llmw2 import CROW, InputError, StepContext, Wiki, WikiConfig
+from llmw2.bundle.htmltext import decode
+
+def extract(ctx: StepContext, data: bytes, filename: str) -> str:
+    if not filename.lower().endswith((".html", ".htm")):
+        return CROW.extract(ctx, data, filename)
+    text = trafilatura.extract(decode(data), output_format="markdown", include_links=True)
+    if not text:
+        raise InputError(f"{filename}: no article found")
+    return text
+
+wiki = Wiki(WikiConfig(bundle="./wiki"), steps=replace(CROW, name="articles", extract=extract))
 ```
 
 ### Reusing the ready-made steps

@@ -44,6 +44,7 @@ class _Clock(datetime):
 def clock(monkeypatch: pytest.MonkeyPatch) -> type[_Clock]:
     monkeypatch.setattr(store_module, "datetime", _Clock)
     monkeypatch.setattr(_Clock, "at", NOW)
+    monkeypatch.setattr(store_module, "_saved", datetime.min.replace(tzinfo=UTC))  # `saved_at` never goes back: of this test alone
     return _Clock
 
 
@@ -527,7 +528,7 @@ def test_save_raw_writes_a_source_document(store: WikiStore, bundle: Path, clock
         "title": "Q3 Report",
         "resource": "https://example.com/q3",
         "hash": "sha256:debbcd723a6ecc3c43f6b6140e113c1e7d546fb6be0dc9989f7ece129b53872b",
-        "generated": {"by": ACTOR, "at": "2026-09-24T12:00:00+00:00"},
+        "generated": {"by": ACTOR, "at": "2026-09-24T12:00:00.000000+00:00"},
     }
     assert doc.body == "Original text."
 
@@ -538,6 +539,12 @@ def test_save_raw_never_overwrites_a_copy(store: WikiStore, bundle: Path, clock:
     assert second == first.replace(".md", "-2.md")
     assert "resource" not in _read(bundle / first.lstrip("/")).frontmatter
     assert _read(bundle / first.lstrip("/")).body == "one"
+
+
+def test_the_time_of_a_raw_copy_grows_with_a_clock_that_stands_still_or_goes_back(clock: type[_Clock]) -> None:
+    first, second = store_module.saved_at(), store_module.saved_at()
+    clock.at = NOW - timedelta(hours=1)  # `generated.at` only: the second in the name of a copy follows the clock
+    assert first < second < store_module.saved_at()
 
 
 def test_append_log_starts_today_at_the_end(store: WikiStore, bundle: Path, clock: type[_Clock]) -> None:
@@ -693,3 +700,56 @@ def test_lock_when_two_stores_on_one_folder_lock_from_two_threads_then_they_take
         with second.lock():
             waited.set()
         held.result(5)
+
+
+def test_what_somebody_else_put_in_the_root_index_and_in_generated_stays(store: WikiStore, bundle: Path) -> None:
+    # ARRANGE
+    note = _existing_note(store)
+    text = note.path.read_text(encoding="utf-8")
+    note.path.write_text(text.replace("generated:\n", "generated:\n  reviewed_by: anna\n"), encoding="utf-8")
+    index = bundle / "index.md"
+    head = '---\nokf_version: "0.2"\n# ours\ntitle: Our wiki\nauthors:\n- Anna\n- Bruno\n---\n'
+    index.write_text(index.read_text(encoding="utf-8").replace('---\nokf_version: "0.2"\n---\n', head), encoding="utf-8")
+
+    # ACT
+    doc = _update(store, store.load().find("finance").note("revenue"))
+    store.create_folder(store.load(), "legal", "Contracts.")
+
+    # ASSERT
+    assert doc.frontmatter["generated"]["reviewed_by"] == "anna" and doc.frontmatter["generated"]["by"] == ACTOR
+    assert doc.frontmatter["generated"]["body_hash"] == body_hash("# Overview\n\nNew body.")
+    assert index.read_text(encoding="utf-8").startswith(head) and "legal/index.md" in index.read_text(encoding="utf-8")
+    assert [str(p) for p in check(bundle) if p.path == "index.md"] == []
+
+
+def test_a_comment_alone_in_the_root_index_stays(store: WikiStore, bundle: Path) -> None:
+    index = bundle / "index.md"
+    head = '---\nokf_version: "0.2"\n# licence: CC0, do not remove\n---\n'
+    index.write_text(index.read_text(encoding="utf-8").replace('---\nokf_version: "0.2"\n---\n', head), encoding="utf-8")
+    for name in ("legal", "ops"):
+        store.create_folder(store.load(), name, "X.")
+        assert index.read_text(encoding="utf-8").startswith(head)
+    assert [str(p) for p in check(bundle) if p.path == "index.md"] == []
+
+
+@pytest.mark.parametrize("head", ["---\ntitle: [broken\n---\n", "---\ntitle: never closed\n", ""])
+def test_a_root_index_whose_frontmatter_cannot_be_read_is_written_again_as_ever(store: WikiStore, bundle: Path, head: str) -> None:
+    (bundle / "index.md").write_text(head + "\n# Notes\n", encoding="utf-8")
+    store.create_folder(store.load(), "legal", "Contracts.")
+    assert (bundle / "index.md").read_text(encoding="utf-8").startswith('---\nokf_version: "0.2"\n---\n\n# Subdirectories\n')
+
+
+@pytest.mark.parametrize("version", [b'okf_version: "0.1"', b'"okf_version": "0.1"', b"okf_version : 0.1"])
+def test_the_root_index_keeps_its_keys_with_other_line_ends_and_another_order(store: WikiStore, bundle: Path, version: bytes) -> None:
+    (bundle / "index.md").write_bytes(b"---\r\ntitle: Caf\xc3\xa9\r\n" + version + b"\r\n---\r\n\r\n# Notes\r\n")
+    store.create_folder(store.load(), "legal", "Contracts.")
+    assert (bundle / "index.md").read_text(encoding="utf-8").startswith('---\nokf_version: "0.2"\ntitle: Café\n---\n\n# Sub')
+
+
+@pytest.mark.parametrize("head", ['{okf_version: "0.1", title: Mine}', "{title: Mine}", '{\nokf_version: "0.1",\ntitle: Mine}'])
+def test_the_root_index_keeps_its_keys_when_they_are_written_on_one_line(store: WikiStore, bundle: Path, head: str) -> None:
+    (bundle / "index.md").write_text(f"---\n{head}\n---\n\n# Notes\n", encoding="utf-8")
+    for name in ("legal", "ops"):
+        store.create_folder(store.load(), name, "X.")
+        assert (bundle / "index.md").read_text(encoding="utf-8").startswith('---\nokf_version: "0.2"\ntitle: Mine\n---\n\n# Sub')
+    assert [str(p) for p in check(bundle) if p.path == "index.md"] == []

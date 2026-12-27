@@ -25,8 +25,10 @@ def read(path: Path) -> OKFDocument:
 
 def snapshot(bundle: Path) -> dict[str, bytes]:
     """Every file of the bundle, to prove a failed operation wrote nothing. Not the undo log: a segment (POSIX) takes a new salt at
-    each section, one rolled back too."""
-    files = [p for p in sorted(bundle.rglob("*")) if p.is_file() and p.relative_to(bundle).as_posix() not in (LOCK_FILE, UNDO_FILE)]
+    each section, one rolled back too. Nor the empty lock file of the first place to read the wiki outside its lock
+    (`.llmw2/read-0.lock`)."""
+    rels = [(p, p.relative_to(bundle).as_posix()) for p in sorted(bundle.rglob("*")) if p.is_file()]
+    files = [p for p, rel in rels if rel not in (LOCK_FILE, UNDO_FILE, ".llmw2/read-0.lock")]
     return {str(p.relative_to(bundle)): p.read_bytes() for p in files}
 
 

@@ -39,7 +39,7 @@ from llmw2.models.classifier import Classifier
 from llmw2.models.llm import LLM
 from llmw2.models.usage import UsageReport
 from llmw2.passageindex import MAKING_S, Making, Sources, latest_raws
-from llmw2.search import Found, NoteSearch, Pending
+from llmw2.search import WORDS_ALONE, Found, NoteSearch, Pending
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +51,8 @@ WINDOW_TRIES = 8  # how many times the notes of an answer are composed again whe
 REASONING_ONLY = "The notes were read, but no answer was written after the reasoning."
 # the last line of an answer whose search was answered while the index was being built (`Answer.partial`)
 PARTIAL_HINT = "(The search index is being built: the notes read may be incomplete.)"
+# the last line of an answer that cites external notes, or gives a value only they have (`Answer.external`)
+EXTERNAL_CITED = "(External, not written or confirmed by the user: [{notes}])"
 _BRACKET = re.compile(r"\[([^\[\]]+)\]")
 _UNSET: Any = object()
 _NOTE_PATH = re.compile(r"[^\s\[\];,]+\.md|" + re.escape(PENDING) + r"[\w-]+")  # a note, or an entry not filed yet (`Wiki.search`)
@@ -67,6 +69,10 @@ class Answer:
     # the search the notes were found by ran while the index was being built (`Partial.sentence`): the sources may be incomplete, and
     # the text ends with `PARTIAL_HINT`; None once the index is built
     partial: str | None = None
+    # the cited notes that are external (`Note.external`), else the external notes read that alone have a value the text gives; the text
+    # says it at its end
+    external: list[str] = field(default_factory=list)
+    message: str = ""  # `WORDS_ALONE` when the embedder did not answer the search of the notes, else ""
 
     def to_dict(self) -> dict[str, Any]:
         return {**asdict(self), "usage": self.usage.to_dict()}
@@ -119,13 +125,14 @@ class Researcher:
         self.ctx.window = cfg.window_tokens  # an answer's prompt over it is not sent (`PromptOverWindow`, see `ask`)
         self._shrink = 0  # characters less the answer's notes get, after a prompt that was over the window
         self._partial: str | None = None  # a search of this answer ran while the index was being built (`Found.partial`)
+        self._words_alone = False  # ... or without the embedder there is (`Found.words_alone`)
         self._found: list[Note] = []  # the notes the searches of this answer found, in their order (`answer_sources`)
         self._wiki: list[Note] | None = None  # the notes of the wiki whose sources this answer reads (`answer_sources`), once loaded
         self._citers: dict[str, tuple[Stamp, str, list[str]]] | Any | None = _UNSET  # `SearchIndex.raw_citers()` for this answer
         self._there: dict[str, bool] = {}  # whether a note an update arc names is in the wiki, for this answer (`_with_status`)
         # the conflict question asked on the notes the search found, beside their reordering (`_conflict_ahead`); None: not asked yet
         self._ahead: Future[float] | None = None
-        self._question = ""
+        self._question = self._words = self._translation = ""
         self._where: dict[str, Any] | None = None  # the question's `where`, and what its day adds to it, for `_conflict_ahead`
         self._more = 0
 
@@ -136,21 +143,29 @@ class Researcher:
         pending: Sequence[tuple[Pending, Note]] = (),
         *,
         day: date | None = None,
+        translation: str = "",
     ) -> Answer:
         """`where` (field -> value) keeps the notes whose `fields` have all of them: a filter, not an access control. `pending`: entries
         not filed yet (already kept by `where`), each as the search takes it and as a note with no folder (`pending:<id>`): the search
         finds them as it does in `Wiki.search`, and the answer may read and cite them; a navigation of the folders does not see them.
-        `day`: the day the question is asked, which the answer reads with it (`reading.asked_on`); the search reads the question as it
-        is. With `answer_sources`, passages of the sources of the wiki's notes (of those `where` keeps) are read too
+        `day`: the day the question is asked, which the answer reads with it (`reading.asked_on`); the search does not read
+        it. `translation`: the question in the other language of a wiki in two, by which the notes are found and chosen too, a note
+        read in part is cut around both, and the passages of the sources and the rows of a sheet are ranked by both; the model that
+        answers is given the question alone.
+        With `answer_sources`, passages of the sources of the wiki's notes (of those `where` keeps) are read too
         (`reading.with_passages`), after the notes (`reading.stable_order`), and the notes they are read under count as read."""
         ctx = self.ctx
         self._partial = None
+        self._words_alone = False
         self._found = []
         self._wiki = None
         self._citers = _UNSET
         self._there = {}
         self._ahead = None
         self._question = question
+        self._translation = translation.strip()
+        # what `select` finds the notes with, and what a note read in part is cut around
+        words = self._words = f"{question}\n{translation}" if self._translation else question
         self._where = where
         self._more = len(reading.asked_on(question, day)) - len(question) if day is not None else 0
         self._layout.hints = ()  # no hint of a question asked before
@@ -171,7 +186,7 @@ class Researcher:
                     # found are read from their files, and the tree is loaded only if the step looks at it
                     tree = _Tree(self.store)
                     ctx.search = self._reader(pending, known)
-                    out = self.steps.select(ctx, cast(Folder, tree), question)  # it stands for the root, see `_Tree`
+                    out = self.steps.select(ctx, cast(Folder, tree), words)  # it stands for the root, see `_Tree`
                     root = tree.loaded
                 else:
                     root = self.store.load()
@@ -179,12 +194,12 @@ class Researcher:
                         ctx.search = self._finder(root, where, pending)
                     if where:
                         root = matching(root, where)
-                    out = self.steps.select(ctx, root, question)
+                    out = self.steps.select(ctx, root, words)
             finally:
                 ctx.found_hook = None  # this question's only: no select after it calls it
             notes = check_select(out, root, known)
             notes = self._with_updates(notes, where)
-            notes, past = self._with_history(question, notes)
+            notes, past = self._with_history(question, notes, where)
             notes = self._with_status(notes)
             shown = reading.asked_on(question, day) if day is not None else question
             # a prompt over the model's window is not sent (`PromptOverWindow`): the room of the notes is made smaller and the notes
@@ -207,9 +222,12 @@ class Researcher:
                 try:
                     if self.cfg.answer_sources:
                         notes = self._with_sources(question, found, root, len(shown) - len(question), where)
+                    if any(n.external for n in notes):
+                        hints.append(reading.EXTERNAL_HINT)
+                        asked = "\n\n".join([shown, *hints])
                     given = self._with_rows(question, notes, asked)
                     library = self.steps.answer is steps_classic.answer  # a custom step gets the notes as they were ranked, as before
-                    order = reading.stable_order(given, sources_last=self.cfg.answer_sources) if library else given
+                    order = reading.fenced(reading.stable_order(given, sources_last=self.cfg.answer_sources)) if library else given
                     text = check_answer(self.steps.answer(ctx, self._laid_out(shown, hints), order))
                     break
                 except PromptOverWindow as over:
@@ -230,10 +248,26 @@ class Researcher:
         read = {n.rel for n in notes}
         citations = [c for c in dict.fromkeys(_cited(text)) if c in read]
         titles = {n.rel: n.title for n in notes if n.rel in citations}
+        external = [c for c in citations if any(n.rel == c and n.external for n in notes)] or self._only_external(text, given)
+        if external:  # said by the code, whatever the model made of it
+            text = f"{text}\n\n{EXTERNAL_CITED.format(notes=', '.join(external))}"
         if self._partial is not None:  # said in the answer itself, for whoever reads only its text (an MCP client's model)
             text = f"{text}\n\n{PARTIAL_HINT}"
         cited = {c: titles[c] for c in citations}
-        return Answer(text, citations, [n.rel for n in notes], ctx.decisions, used, titles=cited, partial=self._partial)
+        return Answer(
+            text, citations, [n.rel for n in notes], ctx.decisions, used, titles=cited, partial=self._partial, external=external,
+            message=WORDS_ALONE if self._words_alone else "",
+        )
+
+    def _only_external(self, text: str, given: Sequence[Note]) -> list[str]:
+        """The external notes among those read that have a value of the answer (`note_checks.values`) no other note read has: an answer
+        that is the value alone cites nothing. A note is looked at whole, also when it was read in part. No model call; a value the
+        answer writes in another form is not found."""
+        if not any(n.external for n in given):
+            return []
+        whole = {n.rel: note_checks.plain(f"{n.full_text()}\n{(self.store.note_at(n.rel) or n).full_text()}") for n in given}
+        found = [v for v in note_checks.values(text) if not any(note_checks.has(whole[n.rel], v) for n in given if not n.external)]
+        return [n.rel for n in given if n.external and any(note_checks.has(whole[n.rel], v) for v in found)]
 
     def _finder(
         self, root: Folder, where: dict[str, Any] | None, pending: Sequence[tuple[Pending, Note]] = ()
@@ -257,6 +291,7 @@ class Researcher:
         if found.partial is not None:
             self._partial = found.partial.sentence()
             self.ctx.partial = True
+        self._words_alone |= found.words_alone
 
     def _reader(self, pending: Sequence[tuple[Pending, Note]], known: list[Note]) -> Callable[[str, int], list[Note]]:
         """`_finder` with no `where` and no tree: each note found is taken as a load would take it (`WikiStore.note_at`), once; one gone
@@ -288,7 +323,7 @@ class Researcher:
         refused everywhere: Ollama cuts its start, where the notes ranked first are, and says nothing. The decision is traced when a note
         is cut or left out."""
         room = self._room(question, more)
-        given = reading.within(question, notes, room)
+        given = reading.within(self._words, notes, room)
         whole = {id(n) for n in notes}
         cut = sum(id(n) not in whole for n in given)
         if cut or len(given) < len(notes):
@@ -347,11 +382,12 @@ class Researcher:
     ) -> list[Note]:
         """`answer_sources`: the notes the answer reads (`notes`, as found) with passages of the sources of the wiki's notes
         (`reading.with_passages`): the latest raw copy of each origin they cite, a copy removed or of a spreadsheet left out (its rows have
-        their own way in, `_with_rows`), ranked by BM25 on the question alone over the passages of all of them (the index on disk,
-        `passageindex.PassageIndex`), each read under the first note that cites it: the notes read, then the others the search found, then
-        those of the wiki (`root`, the tree `where` keeps; validated against `SearchIndex` without loading every note when complete, else
-        loaded), so that a fact a note left out is read even when the note is not found. The passages are ranked on what the question asks
-        (`reading.focus`); the sources of a set it names by a date, or a single source it names (`subset.named`), get a passage each first.
+        their own way in, `_with_rows`), ranked by BM25 on the question and its `translation` (when given) over the passages of all of them
+        (the index on disk, `passageindex.PassageIndex`), each read under the first note that cites it: the notes read, then the others the
+        search found, then those of the wiki (`root`, the tree `where` keeps; validated against `SearchIndex` without loading every note
+        when complete, else loaded), so that a fact a note left out is read even when the note is not found. The passages are ranked on what
+        the question asks (`reading.focus`, on `translation` by itself too when given); the sources of a set `question` names by a date, or
+        a single source it names (`subset.named`), get a passage each first.
         Each passage goes through the wiki's `redact`. A copy that cannot be read is left out (traced). No more characters than the notes
         alone, and no more pieces than the notes as found less the instructions the options add to the answer's template; the decision is
         traced when a passage is read. A note read only for its passages brings the notes of the later documents that changed it
@@ -422,6 +458,8 @@ class Researcher:
             self.ctx.decide("answer_sources", "code", f"{unread} sources could not be read: left out", fallback=True)
         room = self._room(question, more)
         asked = reading.focus(question)  # what it asks, without the instructions around it; the model reads it whole
+        # `focus` on each language by itself: on the two joined, a question mark or colon in one would drop the other
+        ranked = f"{asked}\n{reading.focus(self._translation)}" if self._translation else asked
         first: list[reading.Copy] = []
         if indexed:
             attributes = self.sources.passages.attributes(c.raw for c in copies)
@@ -433,7 +471,7 @@ class Researcher:
 
         def compose(read: list[Note]) -> tuple[list[Note], int]:
             return reading.with_passages(
-                question,
+                self._words,
                 read,
                 room,
                 copies,
@@ -441,10 +479,11 @@ class Researcher:
                 instructions=self._added,
                 best=best,
                 redact=self.redact,
-                ranked=asked,
+                ranked=ranked,
                 first=first,
                 head=self.sources.passages.head if indexed else None,
                 version_of_raw=self.store.raw_version_at,
+                for_answer=self._with_status,
             )
 
         given, count = compose(notes)
@@ -483,7 +522,7 @@ class Researcher:
                     continue
                 if raw.frontmatter.get("removed"):
                     continue
-                if block := rows_for(question, raw.body, min(SHEET_CHARS, room - 2)):
+                if block := rows_for(question, raw.body, min(SHEET_CHARS, room - 2), self._translation):
                     blocks.append(block)
                     room -= len(block) + 2  # and the blank line before it
             out.append(replace(note, body=note.main_body() + "\n\n" + "\n\n".join(blocks)) if blocks else note)
@@ -504,7 +543,7 @@ class Researcher:
             return
         question = self._question
         read = self._with_status(self._with_updates(found[:k], self._where, trace=False))
-        read = reading.within(question, read, self._room(question, self._more))
+        read = reading.within(self._words, read, self._room(question, self._more))
         if len(read) < 2:  # not asked on the notes read either
             return
         state = conflicts.conflict_state(question, read, conflicts.ahead_chars(question, found, len(read)))
@@ -569,10 +608,11 @@ class Researcher:
                 self._there[rel] = self.store.is_note_path(rel) and ".." not in rel.split("/") and (self.store.root / rel).is_file()
             return self._there[rel]
 
-        return arcs.with_status(notes, there)
+        return arcs.with_status(notes, there, arcs.shown_by(self._where, self.store.note_at))
 
-    def _with_history(self, question: str, notes: list[Note]) -> tuple[list[Note], bool]:
-        """Each note that was revised in place is followed by its archived version, if the question asks about the past (True)."""
+    def _with_history(self, question: str, notes: list[Note], where: dict[str, Any] | None = None) -> tuple[list[Note], bool]:
+        """Each note that was revised in place is followed by its archived version (with `where`, if it keeps that one too), if the
+        question asks about the past (True)."""
         ctx = self.ctx
         if self.cfg.revisions != "replace" or ctx.classifier is None or not any(n.frontmatter.get("previous_version") for n in notes):
             return notes, False
@@ -593,7 +633,7 @@ class Researcher:
                 continue
             try:
                 old = self.store.read(str(previous))
-                if all(old.rel != n.rel for n in notes):
+                if all(old.rel != n.rel for n in notes) and (not where or fields_match(old.frontmatter.get("fields"), where)):
                     out.append(old)
             except (FileNotFoundError, InputError, OKFDocumentError):
                 log.warning("the archived version of %s is missing: %s", note.rel, previous)

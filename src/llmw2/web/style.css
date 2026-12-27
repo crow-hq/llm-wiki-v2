@@ -250,6 +250,7 @@ details.advanced[open] summary { margin-bottom: 18px; }
   body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   aside { max-height: 40vh; border-right: 0; border-bottom: 1px solid var(--rule); }
   header { flex-wrap: wrap; padding: 12px 16px; }
+  header form { flex: 1 0 100%; }
   #view { padding: 24px 16px 100px; }
   .hero { flex-direction: column; } .hero .art { min-height: 200px; }
   .cards { grid-template-columns: 1fr; }
@@ -260,6 +261,9 @@ details.advanced[open] summary { margin-bottom: 18px; }
 .arcs .state { font: 700 11px var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--amber); margin-bottom: 4px; }
 .arcs ul, .arcs-from { list-style: none; margin: 0; padding: 0; }
 .arcs li, .arcs-from li { padding: 2px 0; }
+:is(.arcs, .arcs-from) .btn { margin-left: 6px; }
+.note-link[data-state="superseded"] { color: var(--muted); text-decoration: line-through; }
+.note-link[data-state]:not([data-state="superseded"]) { box-shadow: inset 2px 0 var(--amber); border-radius: 0; }
 .arcs .on { white-space: nowrap; font: 11px var(--mono); color: var(--muted); margin-left: 6px; }
 .arcs.superseded { border-color: var(--ember); border-left-width: 5px; background: var(--ember-bg); }
 .arcs.superseded .state { color: var(--ember-soft); }
@@ -723,7 +727,6 @@ details.advanced[open] summary { margin-bottom: 18px; }
 .vy-choice .go { margin-top: auto; font: 600 12px/1 var(--mono); color: #ff8a6b; }
 
 /* a question: the steps, the notes found, then the answer */
-.vy-live { width: min(560px, 46%); }
 .vy-live h2.question { font: 600 19px/1.3 var(--text); }
 .vy-steps { margin: 0; padding: 0; list-style: none; display: grid; gap: 9px; }
 .vy-steps li { display: grid; grid-template-columns: 22px 1fr; gap: 8px; font: 13.5px/1.4 var(--text); color: var(--cream); }
@@ -737,6 +740,7 @@ details.advanced[open] summary { margin-bottom: 18px; }
 .vy-found a:hover { background: rgba(255, 77, 46, .08); color: #fff; }
 .vy-found a i { font: 700 10px/18px var(--mono); font-style: normal; color: #1a0f0c; background: #ff8a6b; border-radius: 50%; width: 18px; text-align: center; flex: none; }
 .vy-found a span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vy-found a em { flex: none; margin-left: auto; font: 500 11px var(--mono); color: #f5c04a; }
 .vy-live .md { font: 14px/1.6 var(--text); color: #e3dfd4; }
 .vy-live .read { font: 11px/1.6 var(--mono); color: #929cb0; border-top: 1px solid rgba(243, 234, 216, .08); padding-top: 8px; margin-top: 10px; word-break: break-word; }
 
@@ -829,6 +833,8 @@ details.advanced[open] summary { margin-bottom: 18px; }
 .vy-ui .vy-panel { left: 0; top: 0; bottom: auto; max-height: calc(100% - 110px); width: auto; opacity: 0; transition: opacity .35s ease; z-index: 2; }
 .vy-ui .vy-panel.in { opacity: 1; }
 .vy-ui .vy-panel h2 { font-size: 19px; }
+.vy-ui .vy-live { left: 24px; top: 16px; bottom: 20px; max-height: none; width: min(560px, 46%); opacity: 1; } /* a question's answer: there at once */
+@media (max-width: 900px) { .vy-ui .vy-live { left: 12px; right: 12px; width: auto; } }
 .vy-cards .vy-card { left: 0; top: 0; }
 
 .vy-bar { left: 24px; right: 24px; bottom: 16px; height: 52px; display: flex; align-items: center; gap: 14px; padding: 0 12px 0 16px; border-radius: 12px; z-index: 3; }

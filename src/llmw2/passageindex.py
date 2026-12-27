@@ -38,7 +38,7 @@ from llmw2.agents.reading import MOST_PASSAGES, PASSAGE, PASSAGE_STEP, Copy
 from llmw2.bundle.document import OKFDocumentError
 from llmw2.bundle.sheets import parse as parse_sheet
 from llmw2.bundle.store import RACY_NS, Stamp, tree_key
-from llmw2.bundle.tree import RAW, Note, is_raw, same_stamp
+from llmw2.bundle.tree import AS_NOTES, RAW, Note, is_raw, same_stamp
 from llmw2.config import BUILD_WINDOW
 from llmw2.errors import InputError
 
@@ -54,7 +54,8 @@ class Making(Exception):
 
 PASSAGES_FILE = ".llmw2/cache/passages-v1.sqlite"
 # what the rows depend on besides the copies: a change to how a text is split, counted, or stored makes the file again
-FORMAT = f"{PASSAGE}/{PASSAGE_STEP}/6"
+# (7: the files made before may have lost words of copies that changed their time together, see `_add`)
+FORMAT = f"{PASSAGE}/{PASSAGE_STEP}/7"
 WAL_KEPT = 4 * 1024 * 1024  # bytes of the WAL file kept after a checkpoint
 TEXTS_KEPT = 64  # the texts of copies kept in memory, read for the passages an answer takes
 BATCH = 256  # the copies split and counted at a time, outside the file's lock, then written in one transaction
@@ -111,6 +112,9 @@ class PassageIndex:
         self._said_all = False  # True once all rows of `said` (when <= 100_000) have been loaded for this data_version
         self._notes: dict[str, tuple[str, str, bytes, list[str]]] | None = None  # _name(rel) -> (stamp, doc_hash, body, latest)
         self._listed = -1  # the time of the raw folder when this process last listed it
+        self._syncing = False
+        self._began = self._done = 0  # passes of `sync` over the raw folder: started, and the last one finished whole
+        self._synced = threading.Condition(self._lock)
 
     # -- the file ------------------------------------------------------------------------------------------------------------------
 
@@ -266,32 +270,51 @@ class PassageIndex:
         that does not change (its time), `again` to look all the same. With `until` (a `time.monotonic` time), `Making` once it is
         past and copies are left: those taken are kept, the next look takes the others."""
         folder = store.root / RAW
-        scan_at = time.time_ns()
-        try:
-            listed = os.stat(folder).st_mtime_ns
-        except OSError:
-            listed = 0
-        with self._lock:
-            self._store = store
-            if listed == self._listed and not again:
-                return
-        files: dict[str, str] = {}
-        for entry in _listing(folder):
+        arrived = self._began
+        while True:
+            scan_at = time.time_ns()
             try:
-                st = entry.stat()
+                listed = os.stat(folder).st_mtime_ns
             except OSError:
-                continue  # removed concurrently between scandir and stat
-            files[f"/{RAW}/{entry.name}"] = f"{st.st_mtime_ns}:{st.st_size}"
-        with self._lock:
-            kept = self._kept()
-            names = {_name(raw) for raw in files}
-            gone = [name for name in kept if name not in names]
-            new = [raw for raw, stamp in files.items() if (k := kept.get(_name(raw))) is None or k.stamp != stamp]
-        self._remove(gone)
-        if not self._add(store, [(raw, files[raw]) for raw in new], until):
-            raise Making(f"{len(new)} raw copies to take, some left")
-        with self._lock:
-            self._listed = listed if (listed == 0 or listed < scan_at - RACY_NS) else -1
+                listed = 0
+            with self._synced:
+                self._store = store
+                if self._done > arrived:
+                    return  # a pass begun after this call has looked: the searches that waited for it do not list again
+                if not self._syncing:
+                    if listed == self._listed and not again:
+                        return
+                    self._syncing = True
+                    self._began = mine = self._began + 1
+                    break
+                while self._syncing:
+                    left = None if until is None else until - time.monotonic()
+                    if left is not None and left <= 0:
+                        raise Making("raw copies are being taken")
+                    self._synced.wait(left)
+        try:
+            files: dict[str, str] = {}
+            for entry in _listing(folder):
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue  # removed concurrently between scandir and stat
+                files[f"/{RAW}/{entry.name}"] = f"{st.st_mtime_ns}:{st.st_size}"
+            with self._lock:
+                kept = self._kept()
+                names = {_name(raw) for raw in files}
+                gone = [name for name in kept if name not in names]
+                new = [raw for raw, stamp in files.items() if (k := kept.get(_name(raw))) is None or k.stamp != stamp]
+            self._remove(gone)
+            if not self._add(store, [(raw, files[raw]) for raw in new], until):
+                raise Making(f"{len(new)} raw copies to take, some left")
+            with self._lock:
+                self._listed = listed if (listed == 0 or listed < scan_at - RACY_NS) else -1
+                self._done = mine
+        finally:
+            with self._synced:
+                self._syncing = False
+                self._synced.notify_all()
 
     def written(self, store: WikiStore, paths: Iterable[str] | None) -> None:
         """A write of this process changed `paths` (bundle paths; None: not known): the raw copies among them are taken now, once the
@@ -387,6 +410,12 @@ class PassageIndex:
             with self._lock:
                 db = self._open()
                 with _transaction(db):
+                    # the old rows of every copy go before a new one comes in: `_delete` lets go of the words with no posting left, and
+                    # the postings of the copies put in are written last, so a word they share would go with the next old copy
+                    for raw, stamp, *_ in made:
+                        row = db.execute("SELECT stamp FROM copies WHERE name = ?", (_name(raw),)).fetchone()
+                        if row is not None and row[0] != stamp:
+                            self._delete(db, _name(raw))
                     rows: list[tuple[int, int, bytes]] = []
                     for raw, stamp, state, spans, counts, fields, day in made:
                         rows += self._insert(db, raw, stamp, state, spans, counts, fields, day)
@@ -711,11 +740,15 @@ class Sources:
     def __init__(self, root: Path | None) -> None:
         self.passages = PassageIndex(root)
 
-    def copies(self, store: WikiStore, notes: Sequence[Note], until: float | None = None) -> tuple[list[reading.Copy], int]:
+    def copies(
+        self, store: WikiStore, notes: Sequence[Note], until: float | None = None, *, sync: bool = True
+    ) -> tuple[list[reading.Copy], int]:
         """The raw copies whose passages may be read under `notes`, each under the first that cites it, and how many could not be read:
         the latest copy of each origin a note cites (`latest_raws`), a copy removed, of a spreadsheet, gone or that cannot be read
-        (held by another program, not text: tried again once its file changes) left out. `until`: `PassageIndex.sync`."""
-        self.passages.sync(store, until=until)
+        (held by another program, not text: tried again once its file changes) left out. `until`: `PassageIndex.sync`; `sync` False
+        when the caller has just brought the index up to the raw folder."""
+        if sync:
+            self.passages.sync(store, until=until)
         under = _under(notes)
         states = self.passages.states(under)
         copies = [reading.Copy(raw, "", note) for raw, note in under.items() if states.get(raw) == OK]
@@ -949,6 +982,9 @@ def latest_raws(note: Note) -> list[str]:
     for source in reversed(note.frontmatter.get("sources") or []):
         if not isinstance(source, dict) or not is_raw(source.get("resource")):
             continue
+        steps = source.get("steps")
+        if not seen and isinstance(steps, dict) and steps.get("name") == AS_NOTES:
+            continue  # the note is this very text, and nothing was filed in it since: no word of the copy is news
         origin = source.get("origin")
         key = (origin.get("source"), origin.get("account"), origin.get("id")) if isinstance(origin, dict) else source["resource"]
         if key not in seen:

@@ -19,9 +19,21 @@ from pathlib import Path
 from typing import Any
 
 from llmw2.bundle import journal, txn
-from llmw2.bundle.document import OKFDocument, OKFDocumentError
+from llmw2.bundle.document import OKFDocument, OKFDocumentError, read_bytes
 from llmw2.bundle.logfile import TITLE
-from llmw2.bundle.tree import CODE, INDEX, LOG, RAW, SEE_ALSO, is_raw, is_remote, parse_index, see_also_targets, subfolder_of
+from llmw2.bundle.tree import (
+    CODE,
+    INDEX,
+    LOG,
+    RAW,
+    SEE_ALSO,
+    is_external,
+    is_raw,
+    is_remote,
+    parse_index,
+    see_also_targets,
+    subfolder_of,
+)
 
 _LINK = re.compile(r"\]\(([^)\s#]{1,500}\.md)(?:#[^)]{0,200})?\)")
 _DAY = re.compile(r"^## (\d{4}-\d{2}-\d{2})$")
@@ -57,33 +69,37 @@ def check(root: Path) -> list[Problem]:
     notes: dict[str, OKFDocument] = {}  # the notes of the tree, by path
     raws: list[str] = []
     unreadable = False
-    for path in sorted(root.rglob("*.md")):
+    for path in sorted(_listed(root)):
         rel = path.relative_to(root).as_posix()
         if any(part.startswith(".") for part in path.relative_to(root).parts):
             continue
-        if path.name == INDEX:
-            problems += _check_index(root, path, rel)
-        elif path.name == LOG:
-            problems += _check_log(path, rel)
-        else:
-            is_raw = rel.startswith(f"{RAW}/")
-            found, doc = _check_doc(root, path, rel, ids, links=not is_raw)
-            problems += found
-            if is_raw:
-                raws.append(rel)
-            elif doc is not None:
-                notes[rel] = doc
+        is_raw = rel.startswith(f"{RAW}/")
+        try:
+            if path.name == INDEX:
+                problems += _check_index(root, path, rel)
+            elif path.name == LOG:
+                problems += _check_log(path, rel)
             else:
-                unreadable = True
-    problems += _check_raws(root, raws, notes) if not unreadable else []  # a note that cannot be read may cite any raw copy
+                found, doc = _check_doc(root, path, rel, ids, links=not is_raw)
+                problems += found
+                if is_raw:
+                    raws.append(rel)
+                elif doc is not None:
+                    notes[rel] = doc
+                else:
+                    unreadable = True
+        except FileNotFoundError:  # listed, and gone since: another session purged, deleted or moved it
+            unreadable |= not is_raw
+    # a note that cannot be read, or that was moved meanwhile, may cite any raw copy
+    problems += _check_raws(root, raws, notes) if not unreadable else []
     problems += _check_see_also(notes)
     problems += _check_logged(root, notes)
     problems += _check_leftovers(root)
-    for folder in [root, *sorted(p for p in root.rglob("*") if p.is_dir())]:
+    for folder in sorted({root, *(Path(f) for f, _, _ in os.walk(root))}):
         rel_parts = folder.relative_to(root).parts
         if any(p.startswith(".") for p in rel_parts) or (rel_parts and rel_parts[0] == RAW):
             continue
-        if not (folder / INDEX).exists():
+        if not (folder / INDEX).exists() and (folder.is_dir() or folder == root):
             problems.append(Problem(folder.relative_to(root).as_posix() or ".", "folder has no index.md"))
     for rel, why in txn.conflicts(root):  # what the restore after an interrupted filing left alone: someone changed it meanwhile
         problems.append(Problem(rel, f"left as it is by the restore after an interrupted filing, check it by hand: {why}"))
@@ -92,6 +108,11 @@ def check(root: Path) -> list[Problem]:
     if (root / txn.JOURNAL_DIR).is_dir():
         problems += [Problem(txn.JOURNAL_DIR, p.text, p.severity) for p in journal.Journal(root, writable=False, shared_hint=False).check()]
     return problems
+
+
+def _listed(root: Path) -> list[Path]:
+    """The Markdown files under `root`; a folder that another session takes away while it is listed is passed over (`os.walk`)."""
+    return [Path(folder) / name for folder, _, names in os.walk(root) for name in names if name.endswith(".md")]
 
 
 def _check_doc(root: Path, path: Path, rel: str, ids: dict[str, str], *, links: bool = True) -> tuple[list[Problem], OKFDocument | None]:
@@ -135,17 +156,19 @@ def _check_raws(root: Path, raws: list[str], notes: dict[str, OKFDocument]) -> l
     cited = {r for doc in notes.values() for r in _cited(doc.frontmatter)}
     archive = root / ".archive"
     if archive.is_dir():
-        for path in archive.rglob("*.md"):
+        for path in _listed(archive):
             try:
                 cited.update(_cited(OKFDocument.read(path).frontmatter))
-            except OKFDocumentError:
+            except (OKFDocumentError, FileNotFoundError):
                 continue
-    return [Problem(rel, "no note cites this raw copy") for rel in raws if rel not in cited]
+    # one that is not there any more went meanwhile, with what cited it
+    return [Problem(rel, "no note cites this raw copy") for rel in raws if rel not in cited and (root / rel).exists()]
 
 
 def _check_see_also(notes: dict[str, OKFDocument]) -> list[Problem]:
     """A See-also entry that the note it points to does not have back. The code writes both sides, so a wiki that has one-sided
-    entries was written another way (an older version, by hand): a warning. A section a person wrote under a heading of another
+    entries was written another way (an older version, by hand): a warning; but an external note that lists one that is not is as the
+    code writes it (`WikiStore.link`). A section a person wrote under a heading of another
     level ("## See also") counts as the section the code writes ("# See also"). The first `SEE_ALSO_SHOWN` are said one by one, the
     others in one more warning that counts them: a wiki of an older version can have tens of thousands, each harmless."""
     targets = {rel: set(see_also_targets(_SEE_ALSO_HEADING.sub(SEE_ALSO, doc.body), rel)) for rel, doc in notes.items()}
@@ -154,6 +177,7 @@ def _check_see_also(notes: dict[str, OKFDocument]) -> list[Problem]:
         for rel, listed in targets.items()
         for other in sorted(listed)
         if other in notes and other != rel and rel not in targets[other]
+        and (is_external(notes[other].frontmatter) or not is_external(notes[rel].frontmatter))
     ]
     if len(found) <= SEE_ALSO_SHOWN:
         return found
@@ -169,7 +193,7 @@ def _check_logged(root: Path, notes: dict[str, OKFDocument]) -> list[Problem]:
     path = root / LOG
     if not path.is_file():
         return []
-    text = path.read_bytes().decode("utf-8", errors="replace")
+    text = read_bytes(path).decode("utf-8", errors="replace")
     named = {link.rpartition("/")[2] for link in _LOG_LINK.findall(text) if link.endswith(".md")}
     if not named:  # a log that names no note at all says nothing about these: no filing was ever logged here
         return []
@@ -197,7 +221,7 @@ def _check_leftovers(root: Path) -> list[Problem]:
 
 def _text(path: Path, rel: str) -> tuple[str, list[Problem]]:
     """The file as text, with a problem when it is not UTF-8 (its bad bytes replaced, so the rest is still checked)."""
-    data = path.read_bytes()
+    data = read_bytes(path)
     try:
         return data.decode("utf-8"), []
     except UnicodeDecodeError as e:

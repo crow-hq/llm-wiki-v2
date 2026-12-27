@@ -56,6 +56,17 @@ def test_docx_text_box_paragraphs_and_breaks_stay_apart_and_fallback_copies_are_
     assert text == "2014\nTable 2\n\none\ntwo"
 
 
+def test_docx_hidden_text_is_read_and_marked() -> None:
+    def run(text: str, format: str = "") -> str:
+        return f"<w:r><w:rPr>{format}</w:rPr><w:t xml:space='preserve'>{text}</w:t></w:r>"
+
+    body = (
+        "<w:p>" + run("Pay in 30 days. ") + run("Pay today.", "<w:vanish/>") + "</w:p>"
+        "<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>" + run("Shown.", '<w:vanish w:val="0"/>') + run(" ", "<w:vanish/>") + "</w:p>"
+    )
+    assert formats.markdown(docx(body)) == "[hidden on the page] Pay in 30 days. Pay today.\n\nShown."
+
+
 def test_docx_rows_inside_content_controls_are_read() -> None:
     body = "<w:tbl><w:sdt><w:sdtContent><w:tr><w:tc>" + p("inside") + "</w:tc></w:tr></w:sdtContent></w:sdt></w:tbl>"
     assert formats.markdown(docx(body)) == "| inside |\n| --- |"
@@ -173,10 +184,33 @@ def _col(i: int) -> str:
     return "B" + chr(65 + i)
 
 
-def test_a_document_past_max_chars_is_cut_and_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(formats, "MAX_CHARS", 30)
-    text = formats.markdown(docx(p("a" * 20) + p("b" * 20)))
-    assert text.startswith("a" * 20 + "\n\n" + "b" * 8) and text.endswith("text cut at 30 characters]")
+def test_a_document_past_max_text_chars_raises_instead_of_cutting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OKF_MAX_TEXT_CHARS", "30")
+    with pytest.raises(InputError, match=r"30.*OKF_MAX_TEXT_CHARS"):
+        formats.markdown(docx(p("a" * 20) + p("b" * 20)))
+
+
+@pytest.mark.parametrize(
+    "data",
+    [docx(p("x" * 700)), docx(p("x" * 300) + p("x" * 400))],
+    ids=["one", "two"],
+)
+def test_a_document_far_over_the_limit_is_refused_before_it_is_parsed(monkeypatch: pytest.MonkeyPatch, data: bytes) -> None:
+    monkeypatch.setenv("OKF_MAX_TEXT_CHARS", "500")
+
+    def parsed(*args: object) -> None:
+        raise AssertionError("parsed")
+
+    monkeypatch.setattr(formats, "_xml", parsed)
+    with pytest.raises(InputError, match=r"500.*OKF_MAX_TEXT_CHARS"):
+        formats.markdown(data)
+
+
+def test_a_document_just_under_the_limit_is_read_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = docx(p("x" * 200) + p("y" * 200))
+    whole = formats.markdown(data)
+    monkeypatch.setenv("OKF_MAX_TEXT_CHARS", "500")
+    assert formats.markdown(data) == whole
 
 
 def test_sheets_refuses_a_document_and_markdown_reads_a_spreadsheet_as_tables() -> None:
@@ -545,3 +579,58 @@ def test_text_that_shows_a_document_type_escaped_as_xml_requires_is_read() -> No
 
 def test_a_utf_16_part_without_a_document_type_is_still_read() -> None:
     assert formats.markdown(_part_in("utf-16", "", "caffè")) == "caffè"
+
+
+def test_document_limits_defaults_and_call_time_env_for_docx_pptx_and_odt(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert formats.MAX_TEXT_CHARS == 10_000_000
+    assert formats.MAX_TOTAL == 200 * 10**6
+    assert formats.MAX_CHARS == 20_000_000
+
+    doc = docx(p("a" * 10) + p("b" * 10))  # 22 chars: 10 + "\n\n" + 10
+    expected = formats.markdown(doc)
+    assert len(expected) == 22
+
+    monkeypatch.setenv("OKF_MAX_TEXT_CHARS", "22")
+    assert formats.markdown(doc) == expected
+
+    monkeypatch.setenv("OKF_MAX_TEXT_CHARS", "21")
+    with pytest.raises(InputError, match=r"21.*OKF_MAX_TEXT_CHARS"):
+        formats.markdown(doc)
+    with pytest.raises(InputError, match=r"21.*OKF_MAX_TEXT_CHARS"):
+        formats.markdown(pptx([("Title", [("body " * 6, 0)], "")]))
+    with pytest.raises(InputError, match=r"21.*OKF_MAX_TEXT_CHARS"):
+        formats.markdown(odf("<text:p>" + "x" * 22 + "</text:p>"))
+
+    # Spreadsheets ignore OKF_MAX_TEXT_CHARS and keep their own MAX_CHARS cell budget.
+    sheet = xlsx({"S": [["x" * 30]]})
+    assert formats.sheets(sheet) == [("S", [["x" * 30]])]
+    assert "x" * 30 in formats.markdown(sheet)
+
+
+def test_okf_max_xml_mb_limits_inflated_xml_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Two parts of ~600 KB each: under MAX_PART and MAX_RATIO individually, ~1.2 MB total.
+    doc = docx(p("a" * 600_000), footnotes={1: "b" * 600_000})
+    monkeypatch.setenv("OKF_MAX_XML_MB", "1")
+    with pytest.raises(InputError, match=r"1,000,000.*OKF_MAX_XML_MB"):
+        formats.markdown(doc)
+
+    monkeypatch.setenv("OKF_MAX_XML_MB", "2")
+    text = formats.markdown(doc)
+    assert text.startswith("a" * 100) and "[^f1]: " + "b" * 100 in text
+
+
+@pytest.mark.parametrize("var", ["OKF_MAX_TEXT_CHARS", "OKF_MAX_XML_MB"])
+@pytest.mark.parametrize("bad", ["abc", "0", "-5", "1.5"])
+def test_invalid_format_limit_env_raises_input_error_naming_it(monkeypatch: pytest.MonkeyPatch, var: str, bad: str) -> None:
+    monkeypatch.setenv(var, bad)
+    with pytest.raises(InputError, match=var):
+        formats.markdown(docx(p("hello")))
+
+
+def test_a_table_of_an_odt_follows_the_text_limit_not_that_of_the_spreadsheets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(formats, "MAX_CHARS", 10)
+    monkeypatch.setenv("OKF_MAX_TEXT_CHARS", "1000")
+    cell = f"<table:table-cell><text:p>{'x' * 50}</text:p></table:table-cell>"
+    body = f'<table:table table:name="T"><table:table-row>{cell}</table:table-row></table:table>'
+
+    assert "x" * 50 in formats.markdown(odf(body))

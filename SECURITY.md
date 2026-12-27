@@ -6,7 +6,7 @@ Fixes go into the latest release only.
 
 | Version | Supported |
 |---|---|
-| 2.1.x | yes |
+| 2.2.x | yes |
 | older | no |
 
 ## Reporting a vulnerability

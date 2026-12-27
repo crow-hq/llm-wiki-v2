@@ -19,6 +19,7 @@ __copyright__ = (
 import contextlib
 import hashlib
 import importlib
+import itertools
 import logging
 import os
 import re
@@ -38,7 +39,7 @@ from llmw2.bundle.document import OKFDocument, OKFDocumentError
 from llmw2.bundle.store import RACY_NS, WikiStore
 from llmw2.bundle.tree import Note, fields_match
 from llmw2.config import DEFAULT_FUSION
-from llmw2.errors import ConfigError
+from llmw2.errors import ConfigError, ModelError
 
 if TYPE_CHECKING:
     from llmw2.searchindex import Build, SearchIndex
@@ -48,6 +49,8 @@ Pending = tuple[str, str, str, Counter[str]]  # a text that is not a note yet, f
 VECTORS_FILE = ".llmw2/cache/embeddings.sqlite"  # the vectors of the embedder, by the hash of a note's text
 EMBED_BODY_CHARS = 3000
 EMBED_BATCH = 64
+EMBEDDER_REST = 60.0  # seconds after the embedder failed in which the searches go by words alone, without asking it
+WORDS_ALONE = "the embedder does not answer: found by words alone"
 log = logging.getLogger(__name__)
 _KEYS_PER_QUERY = 500
 EXACT_POOL = 16  # candidates the exact expressions of a query are looked for in
@@ -79,6 +82,9 @@ class Hit:
     summary: str
     rank: int
     passages: tuple[str, ...] = ()  # `search_passages`: the passages of the note's sources that match the query best, best first
+    external: bool = False  # `Note.external`: text the user did not write or confirm
+    day: str = ""  # latest source's event day ("YYYY-MM-DD"); "" when not known
+    status: str = ""  # update-arc status line without "Status: " (superseded / partly superseded / in force, amended); "" otherwise
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
@@ -86,6 +92,12 @@ class Hit:
             out["passages"] = list(self.passages)
         else:  # none: the keys of before
             del out["passages"]
+        if not self.external:
+            del out["external"]
+        if not self.day:
+            del out["day"]
+        if not self.status:
+            del out["status"]
         return out
 
 
@@ -106,15 +118,25 @@ class Partial:
 
 
 class Found(list[tuple[str, str, str]]):
-    """What `NoteSearch.find` gives: (path, title, summary) of each note, and `partial` while the index is being built."""
+    """What `NoteSearch.find` gives: (path, title, summary) of each note, `partial` while the index is being built, and `words_alone`
+    when there is an embedder and it did not answer."""
 
     partial: Partial | None = None
+    words_alone: bool = False
 
 
 class Hits(list[Hit]):
-    """What `Wiki.search` gives: a list of `Hit`, and `partial` (a `Partial`) while the index is being built, else None."""
+    """What `Wiki.search` gives: a list of `Hit`, and `partial` (a `Partial`) while the index is being built, else None. `unmet`: with no
+    hit, a line when no note has the fields `where` asks for, else "". `words_alone`: the embedder did not answer, so the notes were found
+    by their words alone. `message`: the last two in one line, "" when there is nothing to say."""
 
     partial: Partial | None = None
+    unmet: str = ""
+    words_alone: bool = False
+
+    @property
+    def message(self) -> str:
+        return "; ".join(x for x in (self.unmet, WORDS_ALONE if self.words_alone else "") if x)
 
 
 def _text_of(note: Note) -> str:
@@ -486,6 +508,8 @@ class NoteSearch:
         self._known_keys: tuple[tuple[str, str], dict[str, str]] = (("", ""), {})  # (model, document prefix): text hash -> key
         self._kept: dict[str, str] = {}  # hash of a text -> the text in lower case, for the exact expressions; the latest used last
         self._lock = threading.Lock()
+        self.embedder_error = ""  # why the last call of a search to the embedder failed, "" when it did not
+        self._rest_until = 0.0  # `time.monotonic` before which no search asks it
         self._root = Path()
         self._build: Build | None = None  # the build of the file this process runs in the background, if any
         self._background = True  # False once a build in the background failed here: the searches build the file as before
@@ -500,15 +524,12 @@ class NoteSearch:
         with self._lock:
             synced = self._sync(everything if len(everything) >= len(notes) else notes)
             by_rel = {n.rel: n for n in notes}
-            hashes = {rel: synced[rel] for rel in by_rel}
-            order_of_notes = list(by_rel)
-            scores = self._index.scores(query, order_of_notes)
-            by_words = sorted((rel for rel in order_of_notes if scores[rel] > 0), key=lambda rel: -scores[rel])
+            by_words = self._index.top_positive(query, self._want(k), list(by_rel))
             by_meaning = (
                 self._by_meaning(
                     query,
                     list(by_rel),
-                    hashes,
+                    {rel: synced[rel] for rel in by_rel},
                     lambda rel: _embedded_with_hash(by_rel[rel]),
                     set(self._seen_hashes(everything)),
                     self._want(k),
@@ -521,13 +542,16 @@ class NoteSearch:
             exact = exact_expressions(query)
             if exact:  # the notes that hold what the query quotes come first, in the order they had
                 wide = self._order_of(max(k, EXACT_POOL), by_words, by_meaning)
-                pool = picked + [rel for rel in wide if rel not in picked]
-                held = {rel: _text_of(by_rel[rel]).lower() for rel in pool[: max(k, EXACT_POOL)]}
-                exact = [e for e in exact if sum(e.lower() in t for t in held.values()) <= EXACT_COMMON]
-                if exact:
-                    pool = pool[: max(k, EXACT_POOL)]
-                    hit = [rel for rel in pool if any(e.lower() in held[rel] for e in exact)]
-                    picked = hit + [rel for rel in pool if rel not in hit]
+                pool = (picked + [rel for rel in wide if rel not in picked])[: max(k, EXACT_POOL)]
+                held = {rel: self._kept_note_text(by_rel[rel], synced[rel]) for rel in pool}
+                hits: set[str] = set()
+                for e in exact:
+                    el = e.lower()
+                    matched = [rel for rel in pool if el in held[rel]]
+                    if len(matched) <= EXACT_COMMON:
+                        hits.update(matched)
+                if hits:
+                    picked = [rel for rel in pool if rel in hits] + [rel for rel in pool if rel not in hits]
             return [by_rel[rel] for rel in picked[:k]]
 
     def find(
@@ -538,6 +562,7 @@ class NoteSearch:
         where: dict[str, Any] | None = None,
         pending: Sequence[Pending] | Callable[[bool], Sequence[Pending]] = (),
         began: int | None = None,
+        allow: Callable[[str], bool] | None = None,
     ) -> Found:
         """The best `k` notes of the wiki (those `where` keeps, if given: a filter on `fields`) as (path, title, summary), from the
         index on disk. While the index is being built (`_building`) they come from what its lots committed so far, with the notes this
@@ -553,10 +578,14 @@ class NoteSearch:
         themselves; then the first `k`. Or a function that gives them from whether the index is being built, called once the wait on a
         build is over (`_building`) and the index synced, so that what it asks the index (which of the entries' notes it has) is said by
         the file this search reads. `began`
-        (`time.monotonic_ns`): when the search began, for the wait on a build (`_building`); None: now."""
+        (`time.monotonic_ns`): when the search began, for the wait on a build (`_building`); None: now.
+
+        `allow`: of a note's path, whether it may be a hit (read from the note's file, so asked only of the notes the ranking comes
+        to). The hits are then those of the same search over the allowed notes: the others leave each list before the lists are
+        joined and cut to `k`; their words still count in the scores."""
         began = time.monotonic_ns() if began is None else began
         with self._lock, self.index.looked():  # one look at the index's file for the whole search
-            return self._find(store, query, k, where, pending, began)
+            return self._find(store, query, k, where, pending, began, allow)
 
     def indexed(self, rels: Sequence[str]) -> set[str]:
         """Which of `rels` the index file holds (none while there is no index file); while the file is being built, also those this
@@ -743,6 +772,7 @@ class NoteSearch:
         where: dict[str, Any] | None,
         pending: Sequence[Pending] | Callable[[bool], Sequence[Pending]],
         began: int,
+        allow: Callable[[str], bool] | None,
     ) -> Found:
         self._root = store.root
         exact = exact_expressions(query)
@@ -752,6 +782,12 @@ class NoteSearch:
         building = self._building(store, began + int(BUILD_WINDOW * 1e9))
         with self._recent_lock:
             recent = dict(self._recent or {}) if building else {}
+
+        pool = max(k, EXACT_POOL)
+        if self.embedder is not None and self.fusion == "rrf":  # the fusion reads further down the list by words
+            pool = max(pool, RRF_DEPTH)
+        # with `allow`, the notes wanted of the list by words: the pool only when an embedder or an exact expression reads that far
+        wanted = pool if self.embedder is not None or exact else k
 
         # one run: a damaged file found by a step starts them all again
         def words() -> tuple[list[tuple[str, float]], list[float], dict[str, str], list[str], list[Pending]]:
@@ -764,14 +800,24 @@ class NoteSearch:
                 for rel, entry in recent.items():
                     if entry is None or held.get(rel) != entry[1]:
                         shadow.add(rel)
-                        if entry is not None and (not where or fields_match(entry[2], where)):
+                        if entry is not None and (not where or fields_match(entry[2], where)) and (allow is None or allow(rel)):
                             mine.append(entry[0])
             extra = [*mine, *queue]
-            pool = max(k, EXACT_POOL)
-            if self.embedder is not None and self.fusion == "rrf":  # the fusion reads further down the list by words
-                pool = max(pool, RRF_DEPTH)
-            ranked, others = index.scored(query, pool + len(shadow), where, [p[3] for p in extra])
-            ranked = [(rel, s) for rel, s in ranked if rel not in shadow][:pool]
+            # with `allow`, a deeper list, and deeper again while too many of its notes are left out: asking for the whole ranking
+            # at once would sort every match at every search
+            depth = pool if allow is None else 4 * pool
+            while True:
+                ranked, others = index.scored(query, depth + len(shadow), where, [p[3] for p in extra])
+                whole = len(ranked) < depth + len(shadow)
+                ranked = [(rel, s) for rel, s in ranked if rel not in shadow]
+                if allow is None:
+                    ranked = ranked[:pool]
+                    break
+                kept = list(itertools.islice((pair for pair in ranked if allow(pair[0])), wanted))
+                if len(kept) >= wanted or whole:
+                    ranked = kept
+                    break
+                depth *= 8
             if self.embedder is None:
                 return ranked, others, index.hashes([rel for rel, _ in ranked]) if exact else {}, [], extra
             hashes = index.hashes()
@@ -782,25 +828,27 @@ class NoteSearch:
         ranked, others, hashes, rels, extra = index.run(words, reading=True)
         by_words = [rel for rel, _ in ranked]
         by_meaning: list[str] = []
-        if self.embedder is not None:  # out of the index's lock: a writer does not wait for the embedder
+        if self.embedder is not None and rels:  # out of the index's lock: a writer does not wait for the embedder
             by_meaning = self._by_meaning(
                 query,
                 rels,
                 hashes,
                 lambda rel: _embedded_with_hash(self._read(rel)),
                 set(hashes.values()),
-                self._want(k),
+                self._want(k) if allow is None else len(rels),  # the whole order: `allow` may leave out any of the nearest
             )
+            if allow is not None:
+                by_meaning = list(itertools.islice(filter(allow, by_meaning), self._want(k)))
         picked = self._order_of(k, by_words, by_meaning)
         if exact:  # the notes that hold what the query quotes come first, in the order they had
             wide = self._order_of(max(k, EXACT_POOL), by_words, by_meaning)
-            pool = picked + [rel for rel in wide if rel not in picked]
-            texts = {rel: text for rel in pool[: max(k, EXACT_POOL)] if (text := self._text_for(rel, hashes.get(rel))) is not None}
+            read = picked + [rel for rel in wide if rel not in picked]
+            texts = {rel: text for rel in read[: max(k, EXACT_POOL)] if (text := self._text_for(rel, hashes.get(rel))) is not None}
             exact = [e for e in exact if sum(e.lower() in t for t in texts.values()) <= EXACT_COMMON]
             if exact:
-                pool = pool[: max(k, EXACT_POOL)]
-                hit = [rel for rel in pool if any(e.lower() in texts.get(rel, "") for e in exact)]
-                picked = hit + [rel for rel in pool if rel not in hit]
+                read = read[: max(k, EXACT_POOL)]
+                hit = [rel for rel in read if any(e.lower() in texts.get(rel, "") for e in exact)]
+                picked = hit + [rel for rel in read if rel not in hit]
         picked = picked[:k]
         meta = index.meta(picked)
         found = [(rel, *meta[rel]) for rel in picked if rel in meta]  # a note taken away since is left out
@@ -822,10 +870,11 @@ class NoteSearch:
             from llmw2.searchindex import progress
 
             out.partial = Partial(len(index), progress(index.path)[1] if index.path is not None else 0)
+        out.words_alone = bool(rels and self.embedder_error)  # with no note to rank it was not asked
         return out
 
     def _order_of(self, n: int, by_words: list[str], by_meaning: list[str]) -> list[str]:
-        if self.embedder is None:
+        if not by_meaning:  # no embedder, or one that does not answer
             return by_words[:n]
         if self.fusion == "rrf":
             fused = _fused(by_words, by_meaning, max(RRF_DEPTH, n))  # a search of more than RRF_DEPTH reads as far as it asks
@@ -835,6 +884,13 @@ class NoteSearch:
             picked.append(by_words[0])
         picked += [rel for rel in by_meaning if rel not in picked][: n - len(picked)]
         return picked[:n]
+
+    def _kept_note_text(self, note: Note, text_hash: str) -> str:
+        text = self._kept.pop(text_hash, None) or _text_of(note).lower()
+        self._kept[text_hash] = text
+        if len(self._kept) > EXACT_KEPT:
+            del self._kept[next(iter(self._kept))]
+        return text
 
     def _text_for(self, rel: str, text_hash: str | None) -> str | None:
         """The text of a candidate in lower case: kept from an earlier search when the index holds the hash of a text kept (the
@@ -937,6 +993,28 @@ class NoteSearch:
         keep: set[str],
         want: int,
     ) -> list[str]:
+        """`_nearest`, or no note when the embedder fails: the search goes on by words alone, and so do those of the next
+        `EMBEDDER_REST` seconds, which do not wait for it. The notes that have no vector meanwhile get it at the first search it answers."""
+        if time.monotonic() < self._rest_until:
+            return []
+        try:
+            near = self._nearest(query, rels, hashes, embed_text, keep, want)
+        except ModelError as e:
+            log.warning("%s: %s", WORDS_ALONE, e)
+            self.embedder_error, self._rest_until = str(e), time.monotonic() + EMBEDDER_REST
+            return []
+        self.embedder_error = ""
+        return near
+
+    def _nearest(
+        self,
+        query: str,
+        rels: list[str],
+        hashes: dict[str, str],
+        embed_text: Callable[[str], tuple[str, str]],
+        keep: set[str],
+        want: int,
+    ) -> list[str]:
         """The `want` notes of `rels` nearest to the query by meaning, the nearest first (at the same cosine, in the order of
         `rels`). `hashes`: the hash of each note's text; `embed_text`: for a note without a vector, the text to embed and the hash
         of the note's text, both from one read (a file that changed since the index was synced is stored under the hash of what was
@@ -1026,6 +1104,7 @@ class NoteSearch:
                 vectors = self._embed([self.document_prefix + text for text, _ in texts])
                 fresh = {self._key(digest): _unit(v) for (_, digest), v in zip(texts, vectors, strict=True)}
                 self.vectors.put(fresh, None)  # each batch kept as it is made: a stop loses only the batch being embedded
+                self.embedder_error, self._rest_until = "", 0.0
                 done += len(texts)
         return done
 

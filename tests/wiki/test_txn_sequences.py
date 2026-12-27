@@ -175,10 +175,49 @@ def test_a_tree_that_is_not_there_is_refused_unless_errors_are_ignored(base: Pat
     section.finish()
 
 
-def test_a_folder_cannot_be_moved_inside_a_section(base: Path) -> None:
+@pytest.mark.parametrize("prealloc", FORMATS)
+def test_a_folder_moved_goes_back_with_what_was_written_in_it_before_and_after(
+    base: Path, monkeypatch: pytest.MonkeyPatch, prealloc: bool
+) -> None:
+    monkeypatch.setattr(txn, "PREALLOCATED", prealloc)
+    before = digest(base)
+
+    def work() -> None:
+        for n, op in enumerate(OPS.values(), 1):
+            op(base / f"a/note-{n}.md")
+        txn.replace_dir(base / "a", base / "z")
+        for n, op in enumerate(OPS.values(), 2):  # note-1 stays as it was before the move, the others are written again, or a second time
+            if (base / f"z/note-{n}.md").exists():
+                op(base / f"z/note-{n}.md")
+        txn.mkdir(base / "z/deep")
+        txn.replace_dir(base / "z/deep", base / "z/lower")
+        _write(base / "z/lower/new.md")
+
+    done = rolled_back(base, work)
+
+    assert done.rolled_back and done.conflicts == [] and digest(base) == before and not (base / "z").exists()
+
+
+def test_a_name_is_not_used_again_after_a_move_in_the_same_section(base: Path) -> None:
+    before = digest(base)
+
+    def work() -> None:
+        _write(base / "b/one.md")
+        with pytest.raises(txn.TxnUnsupported):
+            txn.replace_dir(base / "a", base / "b")  # not free
+        txn.replace_dir(base / "a", base / "z")
+        for again in (lambda: _write(base / "a/note-1.md"), lambda: txn.mkdir(base / "a"), lambda: txn.replace_dir(base / "b", base / "a")):
+            with pytest.raises(txn.TxnUnsupported):
+                again()
+
+    (base / "b").mkdir()
+    assert rolled_back(base, work).conflicts == [] and digest(base) == before
+
+
+def test_a_folder_does_not_leave_the_wiki_inside_a_section(base: Path, tmp_path: Path) -> None:
     section = txn.Txn(base, id=None)
     with txn.active(section), pytest.raises(txn.TxnUnsupported):
-        txn.replace_dir(base / "a", base / "z")
+        txn.replace_dir(base / "a", tmp_path / "z")
     section.finish()
     assert (base / "a").is_dir()
 

@@ -333,3 +333,20 @@ def test_the_rebuild_tool_runs_as_a_job_with_the_clients_models(bundle: Path, ll
     assert refused.is_error and not done.is_error and done.structured_content["status"] == "done"
     assert done.structured_content["created"] == 1 and [n.rel for n in wiki.store.load().all_notes()] == [NOTE]
     assert requests and (llm.ops, classifier.ops) == ([], [])
+
+
+def test_a_rebuild_does_not_say_that_the_limit_was_reached(
+    bundle: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # ARRANGE: two folders of ten, so there is room, but a rebuild opens none
+    wiki, _ = make(bundle, max_top_folders=10)
+    own(wiki, "red", "blue")
+    monkeypatch.setattr(cli, "make_wiki", lambda **_: wiki)
+
+    # ACT
+    assert cli.main(["--bundle", str(bundle), "rebuild", str(docs(tmp_path / "docs")), "--yes"]) == 0
+
+    # ASSERT
+    out, log = capsys.readouterr().out, (bundle / LOG).read_text(encoding="utf-8")
+    assert "deviated: blue/" in out and "a rebuild opens no folder" in out and "limit" not in out
+    assert "Deviated note" in log and "a text filed again opens none" in log and "limit of" not in log

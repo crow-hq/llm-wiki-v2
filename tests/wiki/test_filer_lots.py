@@ -44,13 +44,14 @@ def aged(root: Path) -> None:
         os.utime(p, ns=(old, old))
 
 
-def listings(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+def listings(monkeypatch: pytest.MonkeyPatch, wiki: Path) -> dict[str, int]:
     """How many times each folder of the wiki is listed."""
     seen: dict[str, int] = {}
     real = os.scandir
 
     def counted(path: Any = ".") -> Any:
-        seen[Path(path).name] = seen.get(Path(path).name, 0) + 1
+        if not isinstance(path, int) and Path(path).is_relative_to(wiki):  # tmp_path's removal lists by descriptor on POSIX
+            seen[Path(path).name] = seen.get(Path(path).name, 0) + 1
         return real(path)
 
     monkeypatch.setattr(S.os, "scandir", counted)
@@ -66,7 +67,7 @@ def test_a_lot_lists_the_folders_it_does_not_touch_once(bundle: Path, monkeypatc
     aged(bundle)
     for i in range(1, 11):  # ten entries, all for the folder alpha
         w.remember(f"topic: alpha-{i}\nAnother alpha memory number {i}.", key=f"alpha-{i}")
-    seen = listings(monkeypatch)
+    seen = listings(monkeypatch, bundle)
     w._filer_stopped = False
     w.drain(60)
     assert all(seen.get(g, 0) <= 1 for g in GROUPS[1:]), str(sorted(seen.items()))  # untouched folders: listed once a lot

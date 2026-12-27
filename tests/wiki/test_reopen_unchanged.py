@@ -4,10 +4,11 @@
 """A wiki written before the defaults changed (`rrf` fusion, question-last layout, the guard of the answer's prompt, the passages of
 the sources) is opened with the new ones and redoes nothing: the same documents give "unchanged" with no model call and no file changes.
 None of those defaults enters the decision hash that goes in the notes' provenance (`answer_sources` only when off): with the answer's
-prompt of before, it is the one the code before wrote (`27469780` for CLASSIC, `5794070a` for CROW with the default configuration). The
-text of every prompt enters it, the answer's too: its new point (combine, count, compute dates) gives the new values (`dfbda000`,
-`ac46d239`), which only the provenance records: a wiki written before is not filed again for it. CROW's `match` also asks about the
-update arcs (`agents.arcs`): its code and those questions enter CROW's hash alone; the classic hash stays the one above."""
+prompt of before, it is the one the code before wrote (`29e2e36f` for CLASSIC, `cd2c922d` for CROW with the default configuration). The
+text of every prompt enters it, the answer's too: its new point (combine, count, compute dates) gives the new values (`90022edf`,
+`48174dcf`), which only the provenance records: a wiki written before is not filed again for it. CROW's `match` also asks about the
+update arcs (`agents.arcs`): its code and those questions enter CROW's hash alone. The merge tells the writer when a text is older than
+the note (`steps_classic.merge`): its code enters both, with the same effect, the provenance alone."""
 
 from __future__ import annotations
 
@@ -26,8 +27,8 @@ from llmw2.models.usage import UsageTracker
 from tests.wiki.fakes import ContentLLM
 
 DOCS = [(f"doc-{n}", f"topic: red-{n}\nline of document {n}.") for n in range(5)] + [("doc-x", "topic: red-1\nA second source on red-1.")]
-HASH_BEFORE = {"classic": "27469780", "crow": "5794070a"}  # decision_hash of the default configuration before these defaults changed
-HASH_NOW = {"classic": "dfbda000", "crow": "ac46d239"}  # and now, the answer's prompt with its new point (CROW: with the update arcs)
+HASH_BEFORE = {"classic": "29e2e36f", "crow": "cd2c922d"}  # decision_hash of the default configuration before these defaults changed
+HASH_NOW = {"classic": "90022edf", "crow": "48174dcf"}  # and now, the answer's prompt with its new point (CROW: with the update arcs)
 ANSWER = "researcher/answer"
 NEW_POINT = "- Work out what follows from the notes: combine facts from several notes, count, and compute dates and durations;"
 

@@ -1,0 +1,32 @@
+{
+ ".llmw2/format": "2\n",
+ ".llmw2/journal/.gitignore": "# written by llmw2: transient files of the bundle, never kept in git\n*\n!.gitignore\n",
+ ".llmw2/journal/000001.wal": {
+  "base64": "TExNV0pSTjEBAAAAAQAAAAAAAADsm/G/36AN4zU1MmJjYzQ5MDkzOGIzZWJKKV6XAAAAAAAAAAAAAAAAAAAAADwBAAB8/IyvAQAAAAAAAABAAAAAAAAAAEUAAAAAAAAAGAEAAHsiaWQiOiJjMjllZDc4YzdlMjExNjIyIiwia2V5IjoibGFtcCIsImhhc2giOiJzaGEyNTY6YmQ0NzZiYTgzZjAwODY5NzZlY2M2ZWRjY2YxOGRkYWRkNGQ4ZjA2YjM3NDU0ZmUwYmZkOGM1OGU0ZTlmMDE4OSIsInRpdGxlIjoiIiwib3JpZ2luIjp7InNvdXJjZSI6InJlbWVtYmVyIiwiYWNjb3VudCI6IiIsImlkIjoibGFtcCJ9LCJmaWVsZHMiOnt9LCJhdXRob3IiOiIiLCJhdCI6IjIwMjYtMTItMjVUMTU6NDc6MDIuMzc4ODk5KzAwOjAwIiwiYm9vdCI6WyJ3aW46NDciLDExNTE3OTMuNTkzXX10b3BpYzogbGFtcC0xClRoZSBsYW1wIGlzIGdyZWVuLg==",
+  "size": 16777216
+ },
+ ".llmw2/journal/000002.wal": {
+  "base64": "TExNV0pSTjEBAAAAAgAAAAAAAAA24ja2n1e8JjU1MmJjYzQ5MDkzOGIzZWLz6R06",
+  "size": 16777216
+ },
+ ".llmw2/journal/node": "552bcc490938b3eb",
+ ".llmw2/journal/undo": "",
+ ".llmw2/sync/history.jsonl": "{\"documents\": 2, \"cost_usd\": 0.0}\r\n{\"documents\": 1, \"cost_usd\": 0.0}\r\n",
+ ".llmw2/sync/mine-docs-7ad9592074ed.json": "{\"cursor\": \"2\"}",
+ "crane/.filed": "dd30e909bbab0497",
+ "crane/about-crane-1.md": "---\ntype: Note\nid: 3d6c93a43945\ntitle: About crane-1\ndescription: All on crane-1.\ntags:\n- crane\ngenerated:\n  by: llmw2/2.1.1\n  at: '2026-12-25T15:47:02+00:00'\n  body_hash: sha256:d2b73b5b3c5edffa7370fcd0ff18a8320ebe99b156d02ecf17ebb0e78b6f6bcb\nsources:\n- id: s1\n  resource: /raw/20261225-154702-crane-m-04.md\n  title: Crane M-04\n  hash: sha256:d2b73b5b3c5edffa7370fcd0ff18a8320ebe99b156d02ecf17ebb0e78b6f6bcb\n  steps:\n    name: classic\n    hash: dfbda000\n---\n\ntopic: crane-1\nThe crane lifts ten tons.\n",
+ "crane/index.md": "# Notes\n\n* [About crane-1](about-crane-1.md) - All on crane-1.\n",
+ "index.md": "---\nokf_version: \"0.2\"\n---\n\n# Subdirectories\n\n* [pump](pump/index.md) - Notes on pump.\n* [quay](quay/index.md) - Notes on quay.\n* [crane](crane/index.md) - Notes on crane.\n",
+ "log.md": "# Wiki log (oldest first)\n\n## 2026-12-25\n\n* **Created folder**: [/pump](pump/index.md) - Notes on pump.\n* **Created**: [About pump-1](pump/about-pump-1.md) - from /raw/20261225-154701-pump.md (classic dfbda000, deepseek/deepseek-v4.1-flash)\n* **Created folder**: [/quay](quay/index.md) - Notes on quay.\n* **Created**: [About quay-1](quay/about-quay-1.md) - from /raw/20261225-154701-quay.md (classic dfbda000, deepseek/deepseek-v4.1-flash)\n* **Merged**: [About pump-1](pump/about-pump-1.md) - from /raw/20261225-154702-pump.md (classic dfbda000, deepseek/deepseek-v4.1-flash)\n* **Created folder**: [/crane](crane/index.md) - Notes on crane.\n* **Created**: [About crane-1](crane/about-crane-1.md) - from /raw/20261225-154702-crane-m-04.md (classic dfbda000, deepseek/deepseek-v4.1-flash)\n",
+ "pump/.filed": "e4bab729dfdfb494",
+ "pump/about-pump-1.md": "---\ntype: Note\nid: f1bf8bed71c5\ntitle: About pump-1\ndescription: All on pump-1.\ntags:\n- pump\ngenerated:\n  by: llmw2/2.1.1\n  at: '2026-12-25T15:47:02+00:00'\n  body_hash: sha256:8558a7f76a5f56a49e68bb6e9b3a52989f94de2268bd43c0a24e79bf0b3200b3\nsources:\n- id: s1\n  resource: /raw/20261225-154701-pump.md\n  title: pump\n  hash: sha256:11d9496537d6bda858e6be8a36e1397d6caa7f07c2799c608d63b702769481ef\n  origin:\n    source: mine\n    account: docs\n    id: pump.md\n    version: '1'\n  steps:\n    name: classic\n    hash: dfbda000\n- id: s2\n  resource: /raw/20261225-154702-pump.md\n  title: pump\n  hash: sha256:26a019516530ec8bc26a370f54b09822d9878611c2cf9cdff2d184f07895fdec\n  origin:\n    source: mine\n    account: docs\n    id: pump.md\n    version: '2'\n  steps:\n    name: classic\n    hash: dfbda000\n---\n\ntopic: pump-1\nThe pump is red.\n\ntopic: pump-1\nThe pump is red. Then blue.\n",
+ "pump/index.md": "# Notes\n\n* [About pump-1](about-pump-1.md) - All on pump-1.\n",
+ "quay/.filed": "8b23d69310e179f1",
+ "quay/about-quay-1.md": "---\ntype: Note\nid: a344df85cd93\ntitle: About quay-1\ndescription: All on quay-1.\ntags:\n- quay\ngenerated:\n  by: llmw2/2.1.1\n  at: '2026-12-25T15:47:01+00:00'\n  body_hash: sha256:6e0ef791cc1609c937dce865754038a4dae7092e82fc565bdf424021343402c1\nsources:\n- id: s1\n  resource: /raw/20261225-154701-quay.md\n  title: quay\n  hash: sha256:6e0ef791cc1609c937dce865754038a4dae7092e82fc565bdf424021343402c1\n  origin:\n    source: mine\n    account: docs\n    id: quay.md\n    version: '1'\n  steps:\n    name: classic\n    hash: dfbda000\n---\n\ntopic: quay-1\nThe quay is long.\n",
+ "quay/index.md": "# Notes\n\n* [About quay-1](about-quay-1.md) - All on quay-1.\n",
+ "quay/mine.md": "---\ntype: Note\ntitle: Mine\ndescription: By hand.\n---\n\nWritten by hand.\n",
+ "raw/20261225-154701-pump.md": "---\ntype: Source\ntitle: pump\nresource: pump.md\nhash: sha256:11d9496537d6bda858e6be8a36e1397d6caa7f07c2799c608d63b702769481ef\norigin:\n  source: mine\n  account: docs\n  id: pump.md\n  version: '1'\nseq: 1\ngenerated:\n  by: llmw2/2.1.1\n  at: '2026-12-25T15:47:01+00:00'\n---\n\ntopic: pump-1\nThe pump is red.\n",
+ "raw/20261225-154701-quay.md": "---\ntype: Source\ntitle: quay\nresource: quay.md\nhash: sha256:6e0ef791cc1609c937dce865754038a4dae7092e82fc565bdf424021343402c1\norigin:\n  source: mine\n  account: docs\n  id: quay.md\n  version: '1'\nseq: 1\ngenerated:\n  by: llmw2/2.1.1\n  at: '2026-12-25T15:47:01+00:00'\n---\n\ntopic: quay-1\nThe quay is long.\n",
+ "raw/20261225-154702-crane-m-04.md": "---\ntype: Source\ntitle: Crane M-04\nhash: sha256:d2b73b5b3c5edffa7370fcd0ff18a8320ebe99b156d02ecf17ebb0e78b6f6bcb\ngenerated:\n  by: llmw2/2.1.1\n  at: '2026-12-25T15:47:02+00:00'\n---\n\ntopic: crane-1\nThe crane lifts ten tons.\n",
+ "raw/20261225-154702-pump.md": "---\ntype: Source\ntitle: pump\nresource: pump.md\nhash: sha256:26a019516530ec8bc26a370f54b09822d9878611c2cf9cdff2d184f07895fdec\norigin:\n  source: mine\n  account: docs\n  id: pump.md\n  version: '2'\nseq: 2\ngenerated:\n  by: llmw2/2.1.1\n  at: '2026-12-25T15:47:02+00:00'\n---\n\ntopic: pump-1\nThe pump is red. Then blue.\n"
+}

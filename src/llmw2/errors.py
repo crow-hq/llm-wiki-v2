@@ -15,6 +15,7 @@ __copyright__ = (
 )
 
 import math
+from collections.abc import Collection, Iterable
 
 
 class WikiError(Exception):
@@ -23,6 +24,12 @@ class WikiError(Exception):
 
 class InputError(WikiError, ValueError):
     """The caller's input cannot be used: an empty source or question, a file type we cannot read, invalid settings."""
+
+
+def ignored(given: Iterable[str], known: Collection[str], of: str) -> str:
+    """What an answer of `of` (an MCP tool, an HTTP route) says of the arguments it was given and does not have, which it is served
+    without; "" when it has them all."""
+    return "; ".join(f"{name} is not an argument of {of}: ignored" for name in given if name not in known)
 
 
 class NoteChanged(InputError):
@@ -79,6 +86,11 @@ class ReplyCut(ReplyInvalid):
     def __init__(self, message: str, *, text: str = "", status: int | None = None) -> None:
         super().__init__(message, status=status)
         self.text = text
+
+
+class SecretFound(WikiError):
+    """The model that chose the folder of a memory said that its text holds a secret: nothing is written. Not a `ModelError` on purpose, as
+    `SpendingCap`: no step may fall back. It never says the text."""
 
 
 class StepError(WikiError):
