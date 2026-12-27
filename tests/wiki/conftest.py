@@ -173,7 +173,7 @@ def no_ollama_window(monkeypatch: pytest.MonkeyPatch) -> None:
     from llmw2 import cli, wiki
 
     monkeypatch.setattr(wiki, "ollama_num_ctx", lambda cfg: None)
-    monkeypatch.setattr(cli, "ollama_models", list)
+    monkeypatch.setattr(cli, "ollama_models", lambda: None)
 
 
 @pytest.fixture(autouse=True)

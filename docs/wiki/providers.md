@@ -209,31 +209,39 @@ often, and the earlier one may come first. The hits carry the `day` of each note
 known to be superseded. The MultiHop-RAG figures in the README were measured with one (bge-m3).
 
 **What it costs.** A hosted one is paid per note, and again if you change its model or document prefix. A local one through Ollama
-costs time and memory: bge-m3 takes about 0.7 GB on a graphics card, or 1.2 GB of RAM without one. The notes are embedded once, in
-minutes for a few thousand notes on a graphics card, in about twenty minutes for every thousand without one. Each search then
+costs time and memory: EmbeddingGemma 2 takes about half a GB, bge-m3 0.7 GB on a graphics card or 1.2 GB of RAM without one. The notes are
+embedded once, in minutes for a few thousand notes on a graphics card; for every thousand without one, in about ten minutes with
+EmbeddingGemma 2 and up to twenty with bge-m3. Each search then
 waits for the model to read the query, a few hundredths of a second (about a tenth without a card), and a few seconds when Ollama
 has to load the model again. While Ollama is not running, the searches go by words alone and say so, and the notes saved meanwhile are
 embedded when it is back.
 
-**A recommended start: bge-m3 through Ollama.** Multilingual, it needs no prefixes, and it is the one the README's figures
-use. With [Ollama](https://ollama.com) installed and running:
+**A recommended start: let `setup` do it.** With [Ollama](https://ollama.com) installed and running:
 
 ```bash
-ollama pull bge-m3
-llmwiki2 setup     # asks "Search by meaning too?" when Ollama has the model: answer y
+llmwiki2 setup     # asks "Search by meaning too?": Enter takes the model it proposes
 llmwiki2 index     # once, so that the notes are embedded before the first search instead of during it
 ```
 
-`setup` keeps it in the settings file (`~/.config/llm-wiki/config.json`; it is read by the page, the CLI and the memory an MCP client
-starts), as `"embedder": {"provider": "ollama", "model": "bge-m3"}`: take the line out to turn it off. A server is better set by its
+It proposes EmbeddingGemma 2 (`embeddinggemma-2:270m`, by Google, Apache 2.0): a download of 304 MB, in over 100 languages. In our tests with
+similar contracts, people and manuals in one memory it found the right note among the first eight nearly as often as bge-m3, which is four
+times its size. To use another, answer 2 and give one of these:
+
+- a model's name in Ollama (`bge-m3`, `qwen3-embedding:0.6b`): it is downloaded if it is not there;
+- the path of a `.gguf` file: Ollama keeps a copy of it, under a name that starts with `llmwiki2-`;
+- the address of a server with an OpenAI-style `/embeddings` endpoint (`http://localhost:1234/v1`), then its model. For one that asks for a key,
+  set `OKF_EMBEDDER_API_KEY`.
+
+`setup` tests the model before it saves it, and writes the prefixes that EmbeddingGemma, Qwen3-Embedding and nomic-embed-text want when the
+model's name says it is one of them; for any other, see the table below. If your wiki has an embedder already, it asks nothing and changes nothing.
+
+It keeps the choice in the settings file (`~/.config/llm-wiki/config.json`; it is read by the page, the CLI and the memory an MCP client
+starts), under `"embedder"`: take that out to turn it off, or to have `setup` ask again. A server is better set by its
 environment, which wins over the file:
 
 ```bash
 ollama pull bge-m3 && export OKF_EMBEDDER_PROVIDER=ollama OKF_EMBEDDER_MODEL=bge-m3 && llmwiki2 index && llmwiki2 serve
 ```
-
-On a small machine, EmbeddingGemma (`ollama pull embeddinggemma`) is lighter; give it the prefixes of the table below. Any server with an
-OpenAI-style `/embeddings` endpoint works too, with `provider` `openai`.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -261,7 +269,7 @@ before the texts as they are written, with nothing added, and none by default. F
 | bge-small/base/large-en-v1.5 | `Represent this sentence for searching relevant passages: ` | none |
 | bge-m3 | none | none |
 | Qwen3-Embedding (0.6B, 4B, 8B) | `Instruct: Given a web search query, retrieve relevant passages that answer the query` + a line break + `Query:` | none |
-| EmbeddingGemma | `task: search result \| query: ` | `title: none \| text: ` |
+| EmbeddingGemma, EmbeddingGemma 2 | `task: search result \| query: ` | `title: none \| text: ` |
 | nomic-embed-text (v1, v1.5) | `search_query: ` | `search_document: ` |
 | multilingual-e5, e5-v2 | `query: ` | `passage: ` |
 | multilingual-e5-large-instruct | `Instruct: Given a web search query, retrieve relevant passages that answer the query` + a line break + `Query: ` | none |

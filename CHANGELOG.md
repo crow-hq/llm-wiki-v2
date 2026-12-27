@@ -43,9 +43,11 @@ and with no model call: a few seconds on a large wiki. See [Upgrading](docs/upgr
 - `fields` on the MCP tool `remember`, as on `Wiki.remember`: labels, such as the project, that `where` of `recall` and `search` finds a
   memory by. `GET /search` takes `where=KEY=VALUE` (repeatable), as `llmwiki2 search --where`. See
   [One memory for several projects](docs/wiki/memory.md#one-memory-for-several-projects).
-- `llmwiki2 setup` offers the search by meaning when Ollama runs on this computer and has `bge-m3`; Enter leaves it off, as it is by
-  default. [The embedder](docs/wiki/providers.md#the-embedder-optional) says when it is worth it: in one memory for many projects,
-  customers or people, whose notes look alike.
+- `llmwiki2 setup` offers the search by meaning when Ollama runs on this computer. It proposes a small model, EmbeddingGemma 2 (304 MB,
+  downloaded if you say so), or takes one of yours: its name in Ollama, the path of a `.gguf` file or the address of a server. It tests the
+  model and writes the prefixes it wants. A wiki with an embedder keeps it, and a script is asked nothing.
+  [The embedder](docs/wiki/providers.md#the-embedder-optional) says when it is worth it: in one memory for many projects, customers or
+  people, whose notes look alike.
 - A search, or `recall`, whose `where` asks for a field that no note has says so and names the fields there are, instead of giving nothing
   and no word: `Hits.unmet`, `message` over MCP and HTTP. The same for a value that no note has.
 - `import_notes`, `llmwiki2 sync FOLDER --as-notes` and `as_notes` on the MCP tool `sync_folder` take in a folder whose Markdown files are

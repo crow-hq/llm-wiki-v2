@@ -30,6 +30,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from importlib import resources
 from pathlib import Path
@@ -44,11 +45,13 @@ from llmw2.bundle.document import read_frontmatter
 from llmw2.bundle.files import extract_text
 from llmw2.bundle.origin import parse_at
 from llmw2.bundle.proposals import notes_count
+from llmw2.bundle.tree import slugify
 from llmw2.config import CLASSIFIER_PROVIDERS, EMBEDDER_URLS, NAMES, PROVIDERS, ROUTERS, ClassifierConfig, WikiConfig
 from llmw2.errors import ConfigError, InputError, ModelError
 from llmw2.logo import show_logo
 from llmw2.models.classifier import Classifier, probe_config
 from llmw2.models.classifier import probe as probe_classifier
+from llmw2.models.embedder import HttpEmbedder
 from llmw2.models.llm import probe
 from llmw2.models.usage import UsageTracker
 from llmw2.settings import Settings, default_bundle, mask, ready, tilde
@@ -68,11 +71,13 @@ def settings_wiki(*, bundle: Path | None = None, mode: str | None = None) -> Wik
 make_wiki: Callable[..., Wiki] = settings_wiki
 build_wiki: Callable[[WikiConfig], Wiki] = Wiki  # after a settings change: the server and `setup`
 build_classifier: Callable[[WikiConfig], Classifier] = lambda cfg: Classifier(cfg.classifier, UsageTracker())  # noqa: E731
+build_embedder: Callable[[WikiConfig], HttpEmbedder] = lambda cfg: HttpEmbedder(cfg.embedder, UsageTracker())  # noqa: E731
 prompt: Callable[[str], str] = input
 secret: Callable[[str], str] = getpass.getpass
 run_command: Callable[[list[str], dict[str, str]], subprocess.CompletedProcess[str]] = lambda cmd, env: subprocess.run(  # noqa: E731
     cmd, capture_output=True, text=True, check=False, env=env
 )
+show_command: Callable[[list[str]], int] = subprocess.call  # what the command prints is shown: a download says how far it is
 home: Callable[[], Path] = Path.home
 # what a .env file may set besides OKF_*: the providers' key variables
 KEY_VARIABLES = frozenset(p.key_env for p in (*PROVIDERS.values(), *CLASSIFIER_PROVIDERS.values()) if p.key_env)
@@ -376,7 +381,15 @@ CLIENTS = (
     ("claude", "Claude Code", "CLAUDE_CONFIG_DIR", ".claude", "CLAUDE.md", (".credentials.json", "settings.json", "projects")),
     ("codex", "Codex", "CODEX_HOME", ".codex", "AGENTS.md", ("auth.json", "config.toml", "sessions")),
 )
-EMBEDDER = "bge-m3"  # the embedder setup offers when Ollama has it: the one the guide starts from (docs/wiki/providers.md)
+EMBEDDER, EMBEDDER_SIZE = "embeddinggemma-2:270m", "304 MB"  # the embedder setup proposes: see docs/wiki/providers.md
+# What a model wants before a query and before a note, from its card: setup writes it when the model's name says which it is.
+EMBEDDER_PREFIXES = {
+    "embeddinggemma": ("task: search result | query: ", "title: none | text: "),
+    "qwen3-embedding": ("Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:", ""),
+    "nomic-embed-text": ("search_query: ", "search_document: "),
+}
+EMBEDDER_TOKENS = 8192  # what Ollama reads of a text with a .gguf file given to setup, or less if the model reads less
+WORDS_ONLY = "The search stays by words: run setup again to turn this on later."
 INDEX_ONCE = "Search by meaning is on. Run once, so that no search waits for the notes to be read: llmwiki2 index"
 # The lines an agentic CLI reads at every session, so it calls the memory when the user speaks in plain words.
 HINT_START, HINT_END = "<!-- llm-wiki memory -->", "<!-- /llm-wiki memory -->"
@@ -414,26 +427,96 @@ def choose(question: str, options: tuple[tuple[str, str], ...], default: int = 0
         print(f"Type a number from 1 to {len(options)}.")
 
 
-def ollama_models() -> list[str]:
-    """The models of the Ollama that runs on this computer, without their tags; none when it does not answer."""
+def ollama_models() -> list[str] | None:
+    """The models of the Ollama that runs on this computer, with their tags; None when it does not answer."""
     try:
         listed = httpx.get(EMBEDDER_URLS["ollama"] + "/api/tags", timeout=1).json()["models"]
-        return [str(m["name"]).split(":")[0] for m in listed]
+        return [str(m["name"]) for m in listed]
     except (httpx.HTTPError, ValueError, KeyError, TypeError):
-        return []
+        return None
 
 
 def _embedder(settings: Settings, changes: dict[str, str]) -> bool:
-    """Offer the search by meaning, when Ollama runs here with the model for it and no embedder is set; else ask nothing, nor of a
-    script, whose answers are for the other questions. Whether the user took it."""
-    if settings.config().embedder.enabled or not sys.stdin.isatty() or EMBEDDER not in ollama_models():
+    """Offer the search by meaning, with the model setup proposes or one of the user's, when Ollama runs here and no embedder is set; else
+    ask nothing, nor of a script, whose answers are for the other questions. Whether the user took one, and it answers."""
+    if settings.config().embedder.enabled or not sys.stdin.isatty():
         return False
-    print(f"Ollama runs on this computer and has {EMBEDDER}: with it the search goes by meaning too. Worth it when one memory holds many "
-          "projects, customers or people with notes that look alike. The notes are read by the model once, then every search waits for it.")
-    if prompt("Search by meaning too? [y/N]: ").strip().lower() not in ("y", "yes"):
+    models = ollama_models()
+    if models is None:
+        print("The search goes by words. With Ollama running (https://ollama.com), setup offers a free model to search by meaning too.")
         return False
-    changes.update(embedder_provider="ollama", embedder_model=EMBEDDER)
+    size = "already here" if EMBEDDER in models else f"{EMBEDDER_SIZE} to download"
+    options = (
+        ("proposed", f"Yes, with EmbeddingGemma 2 (recommended): small, free, on this computer, in over 100 languages ({size})"),
+        ("own", "Yes, with a model of yours: its name in Ollama, the path of a .gguf file, or the address of a server"),
+        ("no", "No, by words alone"),
+    )
+    print("By meaning, a search also finds the notes that use other words than yours. It helps most when one memory holds many projects,\n"
+          "customers or people. The model reads each note once, then every search waits for it a moment.")
+    took = choose("Search by meaning too?", options)
+    if took == "no":
+        return False
+    said = EMBEDDER if took == "proposed" else prompt("Name, path or address (http://…/v1): ").strip().strip("\"'")
+    chosen = _embedder_at(said, models) if said else None
+    if chosen is None or not _embedder_answers(settings, {**changes, **chosen}):
+        print(WORDS_ONLY)
+        return False
+    changes.update(chosen)
     return True
+
+
+def _embedder_at(said: str, models: list[str]) -> dict[str, str] | None:
+    """The settings of the embedder the user means: a server's address, a .gguf file (given to Ollama under a name of its own) or a model of
+    Ollama, downloaded when it is not here. None when it cannot be had, and why is printed."""
+    if said.startswith(("http://", "https://")):
+        if not (model := prompt("Its model: ").strip()):
+            return None
+        return _with_prefixes({"embedder_provider": "openai", "embedder_base_url": said.rstrip("/"), "embedder_model": model})
+    if not said.lower().endswith(".gguf"):
+        here = said in models or f"{said}:latest" in models
+        return _with_prefixes({"embedder_provider": "ollama", "embedder_model": said}) if here or _ollama("pull", said) else None
+    path = Path(said).expanduser().resolve()
+    if not path.is_file():
+        print(f"No such file: {path}")
+        return None
+    name = f"llmwiki2-{slugify(path.stem)}"
+    with tempfile.TemporaryDirectory() as folder:
+        recipe = Path(folder) / "Modelfile"
+        recipe.write_text(f"FROM {path}\nPARAMETER num_ctx {EMBEDDER_TOKENS}\n", encoding="utf-8")
+        made = _ollama("create", name, "-f", str(recipe))
+    return _with_prefixes({"embedder_provider": "ollama", "embedder_model": name}) if made else None
+
+
+def _with_prefixes(chosen: dict[str, str]) -> dict[str, str]:
+    for name, (query, document) in EMBEDDER_PREFIXES.items():
+        if name in chosen["embedder_model"].lower():
+            return {**chosen, "embedder_query_prefix": query, "embedder_document_prefix": document}
+    return chosen
+
+
+def _ollama(*args: str) -> bool:
+    """Run a command of Ollama, its progress shown; whether it went well."""
+    try:
+        return show_command(["ollama", *args]) == 0
+    except OSError:
+        print(f"The command `ollama` is not on this computer's path. Where Ollama runs: ollama {' '.join(args)}")
+        return False
+
+
+def _embedder_answers(settings: Settings, changes: dict[str, str]) -> bool:
+    """Test the embedder with a short text and one longer than most models read, as a note may be."""
+    _, cfg = settings.apply(changes)
+    print(f"Testing {cfg.embedder.model} … ", end="", flush=True)
+    ask = build_embedder(cfg)
+    try:
+        ask(["A short note.", "A long note. " * 3000])
+        print("OK")
+        return True
+    except ModelError as e:
+        print(f"failed: {e}")
+        return False
+    finally:
+        ask.close()
 
 
 def setup(settings: Settings, bundle: Path | None = None) -> int:

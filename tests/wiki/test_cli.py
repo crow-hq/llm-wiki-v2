@@ -1094,49 +1094,158 @@ def test_setup_leaves_the_instructions_of_a_cli_alone_when_the_user_says_no(
     assert not (home / ".claude" / "CLAUDE.md").exists() and "Written in" not in capsys.readouterr().out
 
 
-def test_setup_offers_the_search_by_meaning_when_ollama_has_the_model_and_enter_leaves_it_off(
+GEMMA = {
+    "provider": "ollama", "model": cli.EMBEDDER,
+    "query_prefix": "task: search result | query: ", "document_prefix": "title: none | text: ",  # the space at the end is part of them
+}
+
+
+class Ollama:
+    """The Ollama of this computer: the models it has, the commands it is given, and whether the embedder answers."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, models: list[str] | None, *, code: int = 0, fails: str = "") -> None:
+        self.ran: list[list[str]] = []
+        self.recipe = ""
+        self.tested: list[str] = []
+
+        def run(cmd: list[str]) -> int:
+            self.ran.append(cmd)
+            if "-f" in cmd:
+                self.recipe = Path(cmd[cmd.index("-f") + 1]).read_text("utf-8")
+            return code
+
+        class Embedder:
+            def __init__(self, cfg: WikiConfig) -> None:
+                self.model = cfg.embedder.model
+
+            def __call__(inner, texts: list[str]) -> list[list[float]]:
+                self.tested.append(inner.model or "")
+                if fails:
+                    raise ModelError(fails)
+                return [[1.0] for _ in texts]
+
+            def close(self) -> None: ...
+
+        monkeypatch.setattr(cli, "ollama_models", lambda: models)
+        monkeypatch.setattr(cli, "show_command", run)
+        monkeypatch.setattr(cli, "build_embedder", Embedder)
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+
+def test_setup_proposes_a_small_model_downloads_it_and_asks_once(
     monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     clis(monkeypatch)
-    monkeypatch.setattr(cli, "ollama_models", lambda: ["gemma4", "bge-m3"])
-    asked = answers(monkeypatch, "2", "1")  # a script's answers: not asked
-    assert cli.main(["setup"]) == 0 and len(asked) == 2 and "bge-m3" not in capsys.readouterr().out
-
-    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    asked = answers(monkeypatch, "2", "1", "")
+    ollama = Ollama(monkeypatch, ["gemma4:e4b"])
+    answers(monkeypatch, "2", "1", "")  # Enter takes what is recommended
 
     assert cli.main(["setup"]) == 0
-    assert asked[-1] == "Search by meaning too? [y/N]: " and saved_settings(home) == {"mcp": "true", "mcp_models": "client"}
-    assert cli.INDEX_ONCE not in capsys.readouterr().out
 
-    answers(monkeypatch, "2", "1", "y")
-    assert cli.main(["setup"]) == 0
-    assert saved_settings(home)["embedder"] == {"provider": "ollama", "model": "bge-m3"} and Settings().config().embedder.enabled
-    assert cli.INDEX_ONCE in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert ollama.ran == [["ollama", "pull", cli.EMBEDDER]] and ollama.tested == [cli.EMBEDDER]
+    assert "(304 MB to download)" in said and cli.INDEX_ONCE in said
+    assert saved_settings(home)["embedder"] == GEMMA and Settings().config().embedder.query_prefix.endswith("query: ")
 
     asked = answers(monkeypatch, "2", "1")  # already on: not asked again
-    assert cli.main(["setup"]) == 0
-    assert len(asked) == 2 and saved_settings(home)["embedder"] == {"provider": "ollama", "model": "bge-m3"}
+    assert cli.main(["setup"]) == 0 and len(asked) == 2 and saved_settings(home)["embedder"] == GEMMA
 
 
-@pytest.mark.parametrize("models", [[], ["gemma4", "embeddinggemma"]])
-def test_setup_says_nothing_of_the_search_by_meaning_without_ollama_or_without_its_model(
-    models: list[str], monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+def test_setup_downloads_nothing_that_is_here_and_no_leaves_the_search_by_words(
+    monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     clis(monkeypatch)
-    monkeypatch.setattr(cli, "ollama_models", lambda: models)
-    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    asked = answers(monkeypatch, "2", "1")
+    ollama = Ollama(monkeypatch, [cli.EMBEDDER, "bge-m3:latest"])
+    answers(monkeypatch, "2", "1", "3")
+    assert cli.main(["setup"]) == 0
+    assert "(already here)" in capsys.readouterr().out and "embedder" not in saved_settings(home) and not ollama.tested
+
+    answers(monkeypatch, "2", "1", "2", "bge-m3")
+    assert cli.main(["setup"]) == 0
+    assert saved_settings(home)["embedder"] == {"provider": "ollama", "model": "bge-m3"} and not ollama.ran
+
+
+def test_setup_takes_a_gguf_file_of_the_user(monkeypatch: pytest.MonkeyPatch, home: Path, tmp_path: Path) -> None:
+    clis(monkeypatch)
+    ollama = Ollama(monkeypatch, [])
+    (file := tmp_path / "my models" / "Qwen3-Embedding-0.6B-Q8_0.gguf").parent.mkdir()
+    file.write_bytes(b"GGUF")
+    answers(monkeypatch, "2", "1", "2", f'"{file}"')  # as Windows copies a path
 
     assert cli.main(["setup"]) == 0
-    assert len(asked) == 2 and "bge-m3" not in capsys.readouterr().out and "embedder" not in saved_settings(home)
+
+    kept = saved_settings(home)["embedder"]
+    assert ollama.ran[0][:3] == ["ollama", "create", kept["model"]] and kept["model"].startswith("llmwiki2-qwen3-embedding-0")
+    assert ollama.recipe == f"FROM {file.resolve()}\nPARAMETER num_ctx {cli.EMBEDDER_TOKENS}\n"
+    assert kept["query_prefix"].endswith("\nQuery:") and "document_prefix" not in kept
+
+
+def test_setup_takes_the_address_of_a_server(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    clis(monkeypatch)
+    ollama = Ollama(monkeypatch, [])
+    answers(monkeypatch, "2", "1", "2", "http://localhost:1234/v1/", "my-embedder")
+
+    assert cli.main(["setup"]) == 0
+    assert saved_settings(home)["embedder"] == {"provider": "openai", "base_url": "http://localhost:1234/v1", "model": "my-embedder"}
+    assert not ollama.ran and ollama.tested == ["my-embedder"]
+
+
+@pytest.mark.parametrize(
+    ("code", "fails", "picked"),
+    [(1, "", ["1"]), (0, "refused", ["1"]), (0, "", ["2", ""]), (0, "", ["2", "nowhere/x.gguf"]), (0, "", ["2", "http://x/v1", ""])],
+)
+def test_setup_leaves_the_search_by_words_when_the_model_cannot_be_had(
+    code: int, fails: str, picked: list[str], monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    Ollama(monkeypatch, [], code=code, fails=fails)
+    answers(monkeypatch, "2", "1", *picked)
+
+    assert cli.main(["setup"]) == 0
+    assert saved_settings(home) == {"mcp": "true", "mcp_models": "client"}
+    said = capsys.readouterr().out
+    assert cli.WORDS_ONLY in said and cli.INDEX_ONCE not in said
+
+
+def test_setup_says_what_to_run_where_the_command_of_ollama_is_not(
+    monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    Ollama(monkeypatch, [])
+
+    def none(cmd: list[str]) -> int:
+        raise FileNotFoundError(cmd[0])
+
+    monkeypatch.setattr(cli, "show_command", none)
+    answers(monkeypatch, "2", "1", "1")
+
+    assert cli.main(["setup"]) == 0
+    assert f"ollama pull {cli.EMBEDDER}" in capsys.readouterr().out and "embedder" not in saved_settings(home)
+
+
+def test_setup_asks_nothing_of_a_script_nor_without_ollama(
+    monkeypatch: pytest.MonkeyPatch, home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    clis(monkeypatch)
+    Ollama(monkeypatch, None)
+    asked = answers(monkeypatch, "2", "1")
+    assert cli.main(["setup"]) == 0
+    assert len(asked) == 2 and "https://ollama.com" in capsys.readouterr().out and "embedder" not in saved_settings(home)
+
+    monkeypatch.setattr(cli, "ollama_models", lambda: [cli.EMBEDDER])
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    asked = answers(monkeypatch, "2", "1")
+    assert cli.main(["setup"]) == 0
+    assert len(asked) == 2 and "meaning" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
     ("reply", "expected"),
-    [({"models": [{"name": "bge-m3:latest"}, {"name": "gemma4:e4b"}]}, ["bge-m3", "gemma4"]), ({"error": "no"}, []), (None, [])],
+    [({"models": [{"name": "bge-m3:latest"}, {"name": "gemma4:e4b"}]}, ["bge-m3:latest", "gemma4:e4b"]), ({"models": []}, []),
+     ({"error": "no"}, None), (None, None)],
 )
-def test_the_models_of_ollama_are_none_when_it_does_not_answer(reply: Any, expected: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_models_of_ollama_are_none_when_it_does_not_answer(
+    reply: Any, expected: list[str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def get(url: str, timeout: float) -> httpx.Response:
         if reply is None:
             raise httpx.ConnectError("refused")

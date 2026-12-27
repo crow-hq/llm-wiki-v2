@@ -40,8 +40,7 @@ and partial, and answers read the notes alone. It returns, with exit code 0, onc
 2.x needs no embedder, as 1.x did not: search then goes by words (BM25). An embedder helps when questions use other words
 than the notes, and on large wikis; the MultiHop-RAG figures in the README were measured with one (bge-m3). A local one
 through Ollama costs nothing but the time to embed the notes once. If your wiki already has one, `llmwiki2 index` also
-embeds the notes that have no vector yet. To add one (we recommend starting with bge-m3: `ollama pull bge-m3`, then two
-settings), see [The embedder (optional)](wiki/providers.md#the-embedder-optional).
+embeds the notes that have no vector yet. To add one (`llmwiki2 setup` proposes a small one when Ollama runs), see [The embedder (optional)](wiki/providers.md#the-embedder-optional).
 
 **3. Restart the client.** Each Claude Code or Codex session starts its own memory process: sessions already open keep
 running 1.x until you close them.
