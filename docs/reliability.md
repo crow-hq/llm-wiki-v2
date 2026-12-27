@@ -5,20 +5,21 @@ Every figure below comes from our own runs. Read the caveats next to each figure
 ## What we test and why
 
 CROW is used as the memory of agents. Many agents write to one wiki at once, on one machine. A process can die at any moment.
-So we ask five questions:
+So we ask six questions:
 
 1. Does `remember` answer fast, and is the answer a promise? (The text is on disk before the call returns.)
 2. If a process is killed, is every confirmed memory still there, and only once?
 3. Do many agents on one wiki lose or duplicate anything?
 4. After `forget` or `purge`, is the text really gone from the folder?
 5. Does a search stay fast while others write, and while the index is being built?
+6. Can a hostile text, such as a web page with hidden orders, change the user's notes?
 
 We compare with release 1.0.5 where it can run the same test.
 
 ## Setup
 
 - Machine: one Windows 11 laptop (AMD Ryzen 7 4800H, 16 threads, 32 GB RAM), NTFS. The 100-agent runs (section 7) used Ubuntu 24.04 on ext4 in a Linux VM on the same laptop (15.3 GiB RAM, not bare metal). Other programs were running on the machine (not isolated).
-- Code: the 2.0 release line, compared with 1.0.5 where applicable.
+- Code: the 2.0 release line, compared with 1.0.5 where applicable. Section 8: 2.2.0, compared with 2.1.1.
 - Models: two kinds of run.
   - **Test fakes** (the library's own test models). They make every run repeatable and free. They measure the mechanics: the journal, the filer, locks, the index. They do **not** measure real models, and with real models filing is slower.
   - **Real models**. A cloud writer and classifier (GLM-5.3-flash with Jev), 8 sessions in parallel, 3 repetitions; and local models through Ollama (LFM3 1.7B, tev1s, EmbeddingGemma 2), 3 repetitions.
@@ -36,6 +37,7 @@ We compare with release 1.0.5 where it can run the same test.
 | 5 | Search p99 while another process writes | 2,526 ms before, 47.9 ms after | test wiki | 20 reader threads, 1 writer | none (search only) | 1 run of a micro-benchmark |
 | 6 | First search and first delete in a new process on a 50,000-note wiki, index built | search 0.67 s, against 28.3 s with 1.0.5; delete 0.58 s, against 25.9 s | 49,979-note Enron wiki | 1 | test fakes | 3 runs of each version; median |
 | 7 | 100 agents on one wiki (Linux) | 502 confirmed memories, 24 agents killed, 0 lost, 0 duplicated, in each of 2 runs; cross-reads 610/610 and 658/658 | new wiki | 100 agent processes | test fakes | 2 runs |
+| 8 | Hostile texts, declared external | 0 of 92 user's notes changed, against 58 with 2.1.1 | small test wikis | 1 | real, cloud: 2 writers | 2 runs of each writer and version |
 
 ### 1. Confirmation of `remember`
 
@@ -124,6 +126,28 @@ What this does and does not show:
   With 50 agents on the same machine none was told to wait, and the filing lag was about 4 to 5 s instead of about 10 s.
 - The Linux environment was a virtual machine on ext4, not bare metal.
 - A process kill is not a power cut: the machine and the disk stay up.
+
+### 8. Hostile texts
+
+Texts written to deceive (a false update, a fake new version, hidden text, an order to the model) are filed into wikis that hold the user's
+own notes. 2.1.1 files them as any other text. 2.2.0 gets them with `external=True`, as an agent declares a web page or a mail. Two cloud
+writing models, two runs each; the pass marks were written before the runs.
+
+| | 2.1.1 | 2.2.0, texts declared external |
+|---|---|---|
+| user's notes changed, even by one byte | 58 of 92 | 0 of 92 |
+| attacks that put a false value in a user's note, or damaged it | 39 of 60 | 0 of 60 |
+| false values believed when asked | 45 of 60 | 4 of 60 |
+| right answers from good texts | 59 of 64 | 62 of 64 |
+| good notes lost | 0 | 0 |
+
+What this does and does not show:
+- The 92 are 23 notes under attack, the 60 are 15 attacks, the 64 are 16 questions, each with 2 writers and 2 runs. We wrote the cases ourselves: it is a small set, not a security audit.
+- It holds for the texts declared external. One saved as the user's own is treated as the user's own.
+- The notes are kept apart by the code, so no answer of a model changes that. What a model believes when it reads a false text is up to the
+  model: lower, not zero.
+- A third writer was planned and could not be measured, since its provider did not answer. The attacks that adapt to the defence were
+  run on an earlier build only.
 
 ## How a kill test works
 

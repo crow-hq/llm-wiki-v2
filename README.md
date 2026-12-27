@@ -69,6 +69,21 @@ recording of the guided voyage, which plays answers recorded beforehand and call
 </tr>
 </table>
 
+## New in 2.2
+
+- **Other people's texts can't change your notes.** A web page or a mail can hide orders for your AI. Saved as `external`, which
+  the memory's instructions ask of the agent, such a text is kept apart by the code, not by a model: it is never merged into your notes,
+  never revises one and never marks one as replaced. In our test with hostile texts 0 of 92 notes changed, against 58 with 2.1.1.
+  A model can still believe a false text it finds: 4 times out of 60, against 45.
+  [How it was measured](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/reliability.md#8-hostile-texts).
+- **A key pasted by mistake is masked** before it is saved, when its form says what it is (`sk-…`, `ghp_…`, a private key, a password in an
+  address). A password in plain words is not seen.
+- **Your Obsidian vault, in one command.** `llmwiki2 sync ~/Vault --as-notes` takes it in as it is, folders, links, tags and properties, with no
+  model call. The vault is only read, and running it again brings what changed. Images and PDFs stay where they are.
+  [What is kept and what is not](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/library/index.md#taking-in-notes-that-exist-already).
+- **One memory for all your projects.** Label what you save with its project and ask within that project, from any agent.
+  [How to set it up](https://github.com/crow-hq/llm-wiki-v2/blob/main/docs/wiki/memory.md#one-memory-for-several-projects).
+
 ## New in 2.0
 
 <p align="center">
