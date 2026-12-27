@@ -1229,7 +1229,7 @@ def test_setup_asks_nothing_of_a_script_nor_without_ollama(
     Ollama(monkeypatch, None)
     asked = answers(monkeypatch, "2", "1")
     assert cli.main(["setup"]) == 0
-    assert len(asked) == 2 and "https://ollama.com" in capsys.readouterr().out and "embedder" not in saved_settings(home)
+    assert len(asked) == 2 and "With Ollama running" in capsys.readouterr().out and "embedder" not in saved_settings(home)
 
     monkeypatch.setattr(cli, "ollama_models", lambda: [cli.EMBEDDER])
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)

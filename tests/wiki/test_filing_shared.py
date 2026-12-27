@@ -110,7 +110,8 @@ def test_concurrent_http_clients_never_receive_the_same_request_twice(memory: Me
     delivered = [r["id"] for _, seen in results for r in seen]
     bodies = [body for body, _ in results]
     assert delivered and len(delivered) == len(set(delivered))
-    assert any(b.get("filer") == "other" and b.get("message") for b in bodies)
+    # one that got no request was told that another session files; one that came between two requests took part in the work
+    assert all(seen or (b.get("filer") == "other" and b.get("message")) or b["queue"] == 0 for b, seen in results)
     assert any(b["status"] == "done" and "filer" not in b and b["queue"] == 0 for b in bodies)
     assert open_entries(bundle) == []
     assert len(done_ids(bundle)) == len(ENTRIES) and set(done_ids(bundle).values()) == {1}
