@@ -28,6 +28,7 @@ from llmw2.agents import dates, lexical
 from llmw2.agents.prompts import ANSWER_REASON, Prompts, free_tag
 from llmw2.agents.steps_classic import cut_notes
 from llmw2.agents.tokens import token_bound  # noqa: F401  (the bound of the tokens of a text: here with what composes the answer's prompt)
+from llmw2.bundle.origin import content_hash
 from llmw2.bundle.tree import EXTERNAL_ORIGIN, Note, is_raw, latest_source, note_sources
 
 NOTE_LEAST = 800  # characters a note needs to be worth reading in part (`within`): with less room, the last ones found are left out
@@ -369,6 +370,23 @@ def best_passages(question: str, copies: Sequence[Copy], chars: int) -> list[tup
     return out
 
 
+def dated(note: Note, day_of_raw: Callable[[str], str | None], apart: Collection[str] = ()) -> Note:
+    """A copy of a note whose text is that of its only source, opened with the line that says the day of that source, as a
+    passage of it has (PASSAGE_LABEL): no passage of it is read, since the note says it all. Any other note, one of a source
+    with no day, or one of a source in `apart`, which gets a passage of its own, as it is. The text is told by the hash the
+    note records of its source."""
+    sources = note_sources(note.frontmatter)
+    if len(sources) != 1 or sources[0].get("resource") in apart:
+        return note
+    text = note.main_body().strip()
+    windows = text.replace("\n", "\r\n")
+    if sources[0].get("hash") not in {content_hash(t) for t in (text, f"{text}\n", windows, f"{windows}\r\n")}:
+        return note
+    if (day := dates.day_of(day_of_raw(str(sources[0].get("resource"))))) is None:
+        return note
+    return replace(note, body=f"{PASSAGE_LABEL.format(day=day.isoformat())}\n\n{note.body}")
+
+
 def with_passages(
     question: str,
     notes: Sequence[Note],
@@ -410,6 +428,8 @@ def with_passages(
             seen = counted[id(note)] = (note, pieces_of(note))
         return seen[1]
 
+    apart = {c.raw for c in first}  # a passage of each is read, with its day
+    notes = [dated(n, day_of_raw, apart) for n in notes]
     alone = within(question, notes, room)
     limit = sum(room_of(n) for n in alone)
     given = {id(n) for n in notes}

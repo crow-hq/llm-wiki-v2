@@ -19,7 +19,7 @@ from typing import Any, get_args
 import httpx
 import pytest
 
-from llmw2 import Wiki
+from llmw2 import Wiki, config
 from llmw2.agents.prompts import OPTIONAL, Prompts
 from llmw2.agents.steps import CLASSIC, CROW, STEP_NAMES, Steps, decision_hash
 from llmw2.bundle.document import OKFDocument
@@ -231,7 +231,8 @@ def test_decision_hash_is_a_string_and_equal_for_equal_inputs(tmp_path: Path) ->
     assert isinstance(first, str) and first and first == second
 
 
-def test_decision_hash_is_the_same_in_another_process(tmp_path: Path) -> None:
+def test_decision_hash_is_the_same_in_another_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "SHORT_SOURCE", 1_500)  # as the other process has it: `conftest.py` sets it to 0
     code = (
         "from pathlib import Path\n"
         "from llmw2 import WikiConfig\n"

@@ -20,15 +20,18 @@ __copyright__ = (
 import hashlib
 from pathlib import Path
 
-from llmw2 import Origin, Wiki, WikiConfig
+import pytest
+
+from llmw2 import Origin, Wiki, WikiConfig, config
 from llmw2.agents.prompts import Prompts
 from llmw2.agents.steps import CLASSIC, CROW, decision_hash
 from llmw2.models.usage import UsageTracker
 from tests.wiki.fakes import ContentLLM
 
 DOCS = [(f"doc-{n}", f"topic: red-{n}\nline of document {n}.") for n in range(5)] + [("doc-x", "topic: red-1\nA second source on red-1.")]
-HASH_BEFORE = {"classic": "29e2e36f", "crow": "cd2c922d"}  # decision_hash of the default configuration before these defaults changed
-HASH_NOW = {"classic": "90022edf", "crow": "48174dcf"}  # and now, the answer's prompt with its new point (CROW: with the update arcs)
+# decision_hash of the default configuration before these defaults changed; CROW's two also with the size of a short source
+HASH_BEFORE = {"classic": "29e2e36f", "crow": "f5b51929"}
+HASH_NOW = {"classic": "90022edf", "crow": "69d17d6e"}  # and now, the answer's prompt with its new point (CROW: with the update arcs)
 ANSWER = "researcher/answer"
 NEW_POINT = "- Work out what follows from the notes: combine facts from several notes, count, and compute dates and durations;"
 
@@ -41,7 +44,8 @@ def ingest_all(wiki: Wiki) -> list[str]:
     return [wiki.ingest(text, title=key, origin=Origin("test", "acct", key)).action for key, text in DOCS]
 
 
-def test_the_decision_hash_of_the_default_is_the_one_the_code_before_wrote(tmp_path: Path) -> None:
+def test_the_decision_hash_of_the_default_is_the_one_the_code_before_wrote(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(config, "SHORT_SOURCE", 1_500)  # the library's, which `conftest.py` sets to 0
     # ARRANGE: the answer's prompt of before, without its new point
     now = Prompts().load(ANSWER)
     (tmp_path / "researcher").mkdir()

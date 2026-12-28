@@ -18,6 +18,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - With the hint that the notes may disagree (CROW, `answer_conflicts`), the answer also reads the sentences of the notes closest
   to the question, set out by day with who says them, in a second block right before the question. No model call is added; they
   are left out when the prompt has no room for them.
+- In CROW mode a short source with a title of its own is filed as it is, with no call to the writer: its text is the note, its
+  first sentences the summary. When the title is a file name, the Markdown heading the text opens with is used; with no usable
+  title the writer is asked as before. A merge is still written by the writer. `short_source` (`OKF_SHORT_SOURCE`) is the most
+  characters such a source has, 1,500 by default; `0` asks the writer for every source, as before. The decision hash of CROW
+  changes, except with `0`; no note is rewritten.
+- A note whose text is that of its only source is read by an answer with the day of that source, as a passage of it is.
 
 ## [2.2.0] - 2026-12-26
 

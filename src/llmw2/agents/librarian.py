@@ -18,6 +18,7 @@ __copyright__ = (
 
 import contextlib
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from functools import cached_property, partial
@@ -43,6 +44,7 @@ from llmw2.agents.steps import (
 from llmw2.bundle.document import OKFDocumentError
 from llmw2.bundle.origin import content_hash
 from llmw2.bundle.sheets import brief
+from llmw2.bundle.sheets import parse as parse_sheet
 from llmw2.bundle.store import WikiStore, current_author, raw_sources, utc_now
 from llmw2.bundle.tree import Folder, Note, is_imported, is_raw, note_sources, slugify, within_area, within_folder
 from llmw2.config import WikiConfig
@@ -92,6 +94,45 @@ def _unusable_title(title: str, source: Source) -> bool:
         return True
     numbered = any(c.isdigit() for c in slug.split("-", 1)[0])
     return numbered and bool(stem) and slug in {slugify(name, fallback=""), slugify(stem, fallback="")}
+
+
+_SENTENCES = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])")  # noqa: RUF001
+_SUMMARY_CHARS, _TITLE_CHARS = 200, 120
+
+
+def _cut(text: str, limit: int, mark: str = "") -> str:
+    """`text` in at most `limit` characters: cut at the end of a word, when there is one, and then ending in `mark`."""
+    if len(text) <= limit:
+        return text
+    head = text[: limit - len(mark) + 1]
+    return (head.rsplit(None, 1)[0] if len(head.split()) > 1 else head[:-1]).rstrip() + mark
+
+
+def _short_source(read: Source, most: int, state_chars: int) -> Candidate | None:
+    """The note of a source of at most `most` characters with a title of its own, made with no call: the source's text, its title
+    (else, for a title that is a file name, the Markdown heading the text opens with) and its first sentences. None: the writer
+    is asked."""
+    title, text = (read.title or "").strip(), note_checks.without_frontmatter(read.text).strip()
+    if not title or not text or len(read.text.strip()) > most or parse_sheet(read.text) is not None:
+        return None
+
+    def usable(line: str) -> bool:  # `_unusable_title` reads the file's name where the source has the title made from it
+        return not note_checks.file_name_like(line) and not _unusable_title(line, replace(read, title=read.file_name or ""))
+
+    if not usable(title) or note_checks.file_name_like(read.file_name or ""):
+        title = _first_heading(text) if text.startswith("#") else ""
+        if not title or not usable(title):
+            return None
+    lines = [bare for line in text.splitlines() if (bare := line.strip().lstrip("#").strip())]
+    if lines and lines[0].casefold() == title.casefold():
+        del lines[0]
+    summary = ""
+    for sentence in _SENTENCES.split(" ".join(" ".join(lines).split())):
+        if summary and len(summary) + 1 + len(sentence) > _SUMMARY_CHARS:
+            break
+        summary = f"{summary} {sentence}".strip()
+    cand = steps_classic._verbatim(replace(read, title=title), state_chars)
+    return replace(cand, title=_cut(title, _TITLE_CHARS), summary=_cut(summary or title, _SUMMARY_CHARS, "…"))
 
 
 __all__ = ["Candidate", "IngestResult", "Librarian", "NoteDraft", "Prepared", "Route", "Source"]
@@ -192,16 +233,21 @@ class Librarian:
         """The part of an ingest that does not read the tree: summarize. Needs no lock, and may run in parallel."""
         read = _read(source)
         self.ctx.source = read
+        short = None  # in place of CROW's own summarize only: a custom step decides for itself
+        if self.cfg.mode == "crow" and self.cfg.summarize and self.steps.summarize is steps_classic.summarize:
+            short = _short_source(read, self.cfg.short_source, self.cfg.classifier.state_chars)
         with self.ctx.llm.usage.span() as used:
             try:
-                cand = check_summarize(self.steps.summarize(self.ctx, read))
+                if short is not None:
+                    self.ctx.decide("summarize", "code", "a short source: its text is the note")
+                cand = short or check_summarize(self.steps.summarize(self.ctx, read))
             except (ReplyInvalid, StepError) as e:  # a local writer that cannot summarize it: the note keeps the source text
                 if not self.local_writer:
                     raise
                 log.warning("summarize failed (%s): the note keeps the source text", e)
                 self.ctx.decide("summarize", "code", "verbatim")
                 cand = steps_classic._verbatim(read, self.cfg.classifier.state_chars)
-        if self.local_writer and self.cfg.summarize:  # a small writer copies the file name or the reply format
+        if short is None and self.local_writer and self.cfg.summarize:  # a small writer copies the file name or the reply format
             if _unusable_title(cand.title, read):
                 heading = _first_heading(read.text)[:120]
                 if heading and not _unusable_title(heading, read):

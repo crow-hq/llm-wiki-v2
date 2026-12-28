@@ -375,7 +375,7 @@ ask:     select notes (search; CROW reorders them with the classifier) → answe
 
 | Step | Classic mode (`OKF_MODE=classic`) | CROW mode (`OKF_MODE=crow`) |
 |---|---|---|
-| Summarize the source into a note | LLM | LLM (optional, `OKF_SUMMARIZE=false` files it verbatim) |
+| Summarize the source into a note | LLM | LLM; a short source with a title is filed as it is (`OKF_SHORT_SOURCE`), and with `OKF_SUMMARIZE=false` every source is |
 | Route: best folder, or a new one | LLM, one level at a time | one classifier Choice among every folder; per-level Choice and beam for an empty wiki or `None of these`; LLM fallback |
 | Same subject as an existing note? | LLM | classifier Noul per note, at most 24 (the folder's first, then the closest by BM25) |
 | Merge into it, or write a new note? | LLM | classifier Choice, unsure → new note |

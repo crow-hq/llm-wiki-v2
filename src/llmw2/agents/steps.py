@@ -418,6 +418,8 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
         decisive["strict_new_folders"] = False
     if not cfg.answer_sources:
         decisive["answer_sources"] = False
+    if cfg.short_source and cfg.mode == "crow" and cfg.summarize and steps.summarize is classic.summarize:
+        decisive["short_source"] = cfg.short_source  # a source up to this size is its note, with no call
     if cfg.answer_reasoning:
         decisive["answer_reasoning"] = prompts.load(ANSWER_REASON)
     if cfg.mode == "crow":  # the update arcs CROW's match asks about: the questions, the threshold and the start of the document read

@@ -281,7 +281,8 @@ def build(bundle: Path, cache: DictCache) -> Stack:
     tracker = UsageTracker()  # the ledger of the wiki: both clients record into it
     llm, classifier, embedder = MyLLM(tracker), MyClassifier(tracker, cache), HashEmbedder()
     # mode="crow" needs a classifier: given here, so none is built from the settings (and none needs a key).
-    wiki = Wiki(WikiConfig(bundle=bundle, mode="crow"), llm=llm, classifier=classifier, embedder=embedder)
+    # short_source=0: these five texts are short, and the example is about what the writer is asked
+    wiki = Wiki(WikiConfig(bundle=bundle, mode="crow", short_source=0), llm=llm, classifier=classifier, embedder=embedder)
     wiki.init()
     return Stack(wiki, llm, classifier, embedder)
 

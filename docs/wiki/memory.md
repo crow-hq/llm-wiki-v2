@@ -76,7 +76,7 @@ Cursor, VS Code and other clients take the same URL in their `mcp.json`:
 `{"mcpServers": {"llm-wiki": {"type": "http", "url": "http://127.0.0.1:8000/mcp"}}}`.
 The **Memory** page shows all three, with your own address, and a button to copy each.
 
-Filing a memory takes 10 to 60 seconds: one call to summarize, a few classifier decisions, and one call to write or merge.
+Filing a memory takes 10 to 60 seconds: one call to summarize (none for a short text with a title), a few classifier decisions, and one call to write or merge.
 Codex gives up on a tool after 60 seconds by default. If that happens, raise `tool_timeout_sec` under `[mcp_servers.llm-wiki]` in
 `~/.codex/config.toml`. Codex also asks before each `remember` and `reply`, since they write (`recall`, `search` and `read_note` are marked
 read-only). To let it go on without asking, as `codex exec` must, since it can't ask, add this:

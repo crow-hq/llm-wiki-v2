@@ -196,7 +196,7 @@ class PretaskReport:
     hint_in_prompt: bool = False
     read_marks_status: bool = False  # whether read_note of the superseded note says so
     bare_cited: list[str] = field(default_factory=list)  # recall of the task alone: the notes it cites
-    bare_passages: bool = True  # ... and whether its prompt held source passages
+    bare_passages: bool = True  # ... and whether its prompt held source excerpts
     passages_in_prompt: bool = False
     figures: list[str] = field(default_factory=list)  # the passage lines of the audit
     briefing: list[str] = field(default_factory=list)
@@ -239,7 +239,8 @@ def hits_of(result: Any) -> list[dict[str, Any]]:
 
 def file_wiki(bundle: Path, writer: Writer, rules: Rules) -> dict[str, str]:
     notes: dict[str, str] = {}
-    with Wiki(WikiConfig(bundle=bundle, mode="crow", mcp=True), llm=writer, classifier=rules) as wiki:
+    # short_source=0: the notes are the writer's, shorter than their sources, so that the figures left out are read in passages
+    with Wiki(WikiConfig(bundle=bundle, mode="crow", mcp=True, short_source=0), llm=writer, classifier=rules) as wiki:
         wiki.init()
         for name, description in FOLDERS.items():
             wiki.create_folder("/", name, description)
@@ -250,7 +251,7 @@ def file_wiki(bundle: Path, writer: Writer, rules: Rules) -> dict[str, str]:
 
 
 def run_check(bundle: Path, writer: Writer, rules: Rules, report: PretaskReport, passages: bool) -> None:
-    cfg = WikiConfig(bundle=bundle, mode="crow", mcp=True, search_passages=passages)
+    cfg = WikiConfig(bundle=bundle, mode="crow", mcp=True, search_passages=passages, short_source=0)
     with Wiki(cfg, llm=writer, classifier=rules) as wiki:
         if not passages:  # the same three searches, only to measure what the source passages add
             replies = asyncio.run(tools(wiki, [("search", {"query": q, "k": 8}) for q in PHRASINGS]))
@@ -340,7 +341,7 @@ def show(r: PretaskReport) -> None:
     superseded = next(h for hs in r.search_hits.values() for h in hs if "dec-12" in h["path"])
     print(f"   search keeps the superseded note in its word rank, marked in status: {superseded}")
     print(f"   read_note of the superseded note carries its status line: {r.read_marks_status}")
-    print(f"   recall of the task alone: source passages in its prompt: {r.bare_passages} (cited {len(r.bare_cited)} notes)")
+    print(f"   recall of the task alone: source excerpts in its prompt: {r.bare_passages} (cited {len(r.bare_cited)} notes)")
     print("   the answer text above is written by a stand-in; the library's part is the prompt it was given:")
     print(f"     status lines: {r.status_lines}")
     print(f"     conflict hint in the prompt: {r.hint_in_prompt}; source figures in the prompt: {r.passages_in_prompt}")

@@ -86,6 +86,7 @@ PROVIDERS: dict[str, Provider] = {
 # Characters a prompt takes beyond the text it carries (rules, instructions, titles), and the usual longest note body.
 PROMPT_ROOM = 6_000
 NOTE_CAP = 10_000
+SHORT_SOURCE = 1_500  # `short_source` when it is not set
 NOTE_RATIO = 4  # a proportional note is about this many times shorter than its source
 NOTE_MAX = 45_000  # the longest note a proportional length asks for, when a call holds that much
 
@@ -342,7 +343,7 @@ def crow_preset(classifier_provider: str) -> str:
 _TOP_LEVEL_ENV = (
     "bundle", "mode", "summarize", "max_depth", "max_top_folders", "max_steps", "max_links", "max_notes", "upload_mb", "concurrency",
     "usage_log",
-    "prompts_dir", "note_chars", "note_length", "revisions", "plan", "relate_rare_values", "answer_conflicts",
+    "prompts_dir", "note_chars", "note_length", "short_source", "revisions", "plan", "relate_rare_values", "answer_conflicts",
     "answer_sources", "search_passages", "answer_reasoning", "strict_new_folders", "link_scope", "overflow_folder",
     "mcp", "mcp_models", "mcp_tools", "secret_check",
 )
@@ -373,6 +374,9 @@ class WikiConfig(BaseModel):
     max_notes: int = Field(8, gt=0)  # classic researcher: notes read per question (CROW reads crow.k)
     note_chars: int | None = Field(None, ge=1_000)  # about how long a note body may be; None: automatic (see `effective_note_chars`)
     note_length: Literal["fixed", "proportional"] = "proportional"  # in proportion to its source (default), or about `note_chars` long
+    # CROW: a source with a title of its own and at most this many characters is its own note, with no call to the writer
+    # (OKF_SHORT_SOURCE; 0: the writer is asked for every source). See `Librarian.prepare`.
+    short_source: int = Field(default_factory=lambda: SHORT_SOURCE, ge=0)
     # A source that revises the one document a note cites: the note replaced by the new version with the old body archived
     # ("replace", the default; OKF_REVISIONS), or merged into the note ("merge"). See `agents.revisions`.
     revisions: Literal["merge", "replace"] = "replace"

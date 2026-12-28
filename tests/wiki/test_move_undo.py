@@ -17,6 +17,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 import zlib
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -281,8 +282,11 @@ def test_a_file_held_open_makes_the_writers_wait_and_loses_nothing(base: Path, k
             saved.wait(30)
         assert "Boiler" in {h.title for h in wiki.search("boiler")}
         other = Wiki(WikiConfig(bundle=half, mode="crow"), llm=llm, classifier=ContentClassifier(llm.usage))  # as another process
-        for one in (wiki, other):
-            assert any("/money/deep/four.md is held by another program: close it" in w for w in one.status()["warnings"])
+        for one in (wiki, other):  # said only while the lock is free: a filer may be trying again right now
+            end = time.monotonic() + 30
+            while not any("/money/deep/four.md is held by another program: close it" in w for w in one.status()["warnings"]):
+                assert time.monotonic() < end
+                time.sleep(0.05)
 
     assert saved.wait(60)["note"]  # by itself, once the file is let go
     assert txn.blocked(half) is None
