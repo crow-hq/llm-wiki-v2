@@ -1,19 +1,38 @@
 # Copyright 2026 Federico Cesarini, Marco Sassarini
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Blind from spec-conflict-hint-2026-10-09.md: the CROW answer gets CONFLICT_HINT when the notes read may disagree."""
+"""Blind from spec-conflict-hint-2026-10-09.md: the CROW answer gets a hint when the notes read may disagree."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from llmw2 import Wiki, WikiConfig
-from llmw2.agents.conflicts import CONFLICT, CONFLICT_HINT, CONFLICT_MIN, MAX_NOTES, PASSAGE_CHARS, conflict_state
+from llmw2.agents import reading
+from llmw2.agents.conflicts import (
+    CONFLICT,
+    CONFLICT_MIN,
+    CONTRADICTED,
+    CONTRADICTED_MIN,
+    EXCLUDED_HINT,
+    MAX_NOTES,
+    OPEN_HINT,
+    OPEN_MARGIN,
+    PASSAGE_CHARS,
+    conflict_state,
+    contrast,
+    voices,
+)
+from llmw2.agents.prompts import ANSWER_REASON, ANSWER_WEIGH, Prompts
 from llmw2.agents.reading import HINTS_LEAD
+from llmw2.agents.researcher import REASONING_ONLY
 from llmw2.agents.revisions import HISTORY_HINT
+from llmw2.agents.steps import CLASSIC, CROW, decision_hash
+from llmw2.bundle.origin import content_hash
 from llmw2.bundle.tree import Note
 from llmw2.errors import ModelError
 from tests.wiki.fakes import FakeClassifier, FakeLLM
@@ -23,6 +42,7 @@ from tests.wiki.test_revisions_replace import HISTORY_OP, NOTE_TITLE, QUESTION, 
 
 CONFLICT_OP = "ask/conflict"
 ASKED = "How is revenue booked?"
+WEIGH = Prompts().load(ANSWER_WEIGH).strip()
 
 
 def make_note(title: str, body: str) -> Note:
@@ -37,6 +57,14 @@ def constant(p: float) -> Callable[[str], float]:
     return lambda text: p
 
 
+def both(disagree: float, contradicted: float) -> Callable[[str], float]:
+    return lambda text: disagree if text == CONFLICT else contradicted
+
+
+def hinted(text: str) -> bool:
+    return OPEN_HINT in text or EXCLUDED_HINT in text
+
+
 def two_notes(classifier: FakeClassifier, check: Callable[[str], float]) -> None:
     """The search finds Overview and Revenue policy; the conflict check answers with `check`."""
     classifier.noul_scores["retrieve_note"] = {'note titled "Revenue policy"': 0.9}
@@ -49,9 +77,22 @@ def two_notes(classifier: FakeClassifier, check: Callable[[str], float]) -> None
 def test_constants() -> None:
     assert CONFLICT == "The notes do not all agree on the answer to the question: at least one gives a value that another contradicts."
     assert CONFLICT_MIN == 0.4
-    assert CONFLICT_HINT == (
-        "(The notes may disagree on this. If two notes give different values for what the question asks, "
-        "report every value, say which note gives which and which source is more recent, and do not pick one silently.)"
+    assert CONTRADICTED == (
+        "One note, while speaking of another matter, tells something that makes the direct answer of another note impossible."
+    )
+    assert CONTRADICTED_MIN == 0.3
+    assert OPEN_MARGIN == 0.35
+    assert OPEN_HINT == (
+        "(People or offices give different accounts of this, and no note settles it. Report every value or view, say "
+        "who gives it, in which note, and which source is more recent, and do not declare one right, even if it is "
+        "later or more precise. But if a later note tells that the thing itself has changed since, say what holds now "
+        "and what it was before.)"
+    )
+    assert EXCLUDED_HINT == (
+        "(One of the notes may tell something, while speaking of another matter or under another name, that rules out "
+        "what another states about the same thing and the same time. Then the later, more concrete account holds: "
+        "begin the answer with what holds, say from which fact it follows, and that the other note says otherwise. If "
+        "all the notes can be true together, just answer the question.)"
     )
     assert PASSAGE_CHARS == 900
     assert MAX_NOTES == 8
@@ -160,8 +201,9 @@ def test_the_hint_goes_before_the_notes_when_the_notes_may_disagree(bundle: Path
 
     prompt = crow_answer_prompt(llm)
     assert len(answer.notes) == 2
-    assert prompt.count(CONFLICT_HINT) == 1 and prompt.endswith(f"Question: {ASKED}") and f"{HINTS_LEAD} {CONFLICT_HINT}" in prompt
-    assert prompt.index("clearer.") < prompt.index(CONFLICT_HINT) < prompt.index("<notes>")  # after the instructions, before the notes
+    assert prompt.count(EXCLUDED_HINT) == 1 and f"{HINTS_LEAD} {EXCLUDED_HINT}" in prompt
+    assert prompt.endswith(f"Question: {ASKED}\n\n{WEIGH}")
+    assert prompt.index("clearer.") < prompt.index(EXCLUDED_HINT) < prompt.index("<notes>")  # after the instructions, before the notes
 
 
 @pytest.mark.parametrize("reasoning", [False, True])
@@ -185,13 +227,12 @@ def test_the_answer_options_wrap_in_one_order_whatever_is_on(
     # ACT
     answer = wiki.ask(ASKED)
 
-    # ASSERT: the instruction to reason after the notes, the question last, one hint before the notes, the passages under a note read
+    # ASSERT: one hint before the notes, the question and then the instruction to weigh the notes (in place of that of
+    # `answer_reasoning`), the passages under a note read
     prompt = crow_answer_prompt(llm)
-    assert prompt.count(CONFLICT_HINT) == 1
-    assert ("<reasoning>" in prompt) == reasoning
-    assert prompt.endswith(f"Question: {ASKED}") and prompt.index(f"{HINTS_LEAD} {CONFLICT_HINT}") < prompt.index("<notes>")
-    if reasoning:
-        assert prompt.index("</notes>") < prompt.index("<reasoning>")
+    assert prompt.count(EXCLUDED_HINT) == 1
+    assert Prompts().load(ANSWER_REASON).strip() not in prompt
+    assert prompt.endswith(f"Question: {ASKED}\n\n{WEIGH}") and prompt.index(f"{HINTS_LEAD} {EXCLUDED_HINT}") < prompt.index("<notes>")
     label = "Source excerpt (2022-01-24):"
     assert (label in prompt) == sources
     if sources:
@@ -211,7 +252,7 @@ def test_one_call_with_the_op_the_statement_and_the_state(bundle: Path, llm: Fak
     _, state, questions = calls[0]
     assert state.startswith(f"Question: {ASKED}\n\n### Note: ")
     assert state.count("### Note: ") == 2
-    assert [q["instructions"] for q in questions.values()] == [CONFLICT]
+    assert [q["instructions"] for q in questions.values()] == [CONFLICT, CONTRADICTED]
 
 
 def test_hint_present_just_above_conflict_min(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
@@ -221,19 +262,19 @@ def test_hint_present_just_above_conflict_min(bundle: Path, llm: FakeLLM, classi
 
     wiki.ask(ASKED)
 
-    assert CONFLICT_HINT in crow_answer_prompt(llm)
+    assert EXCLUDED_HINT in crow_answer_prompt(llm)
 
 
 @pytest.mark.parametrize("p", [CONFLICT_MIN, 0.3, 0.0])
 def test_hint_absent_when_not_above_conflict_min(bundle: Path, llm: FakeLLM, classifier: FakeClassifier, p: float) -> None:
     wiki = make_wiki(bundle, llm, classifier)
-    two_notes(classifier, constant(p))
+    two_notes(classifier, both(p, min(p, CONTRADICTED_MIN)))
     llm.add(ANSWER, "Answer.")
 
     answer = wiki.ask(ASKED)
 
     prompt = crow_answer_prompt(llm)
-    assert CONFLICT_HINT not in prompt
+    assert not hinted(prompt) and "<reasoning>" not in prompt
     assert ASKED in prompt
     decision = next(d for d in answer.decisions if d.step == "conflict")
     assert decision.choice == "none"
@@ -250,7 +291,7 @@ def test_conflict_decision_is_recorded_with_the_probability(bundle: Path, llm: F
     decisions = [d for d in answer.decisions if d.step == "conflict"]
     assert len(decisions) == 1
     assert decisions[0].decider == "classifier"
-    assert decisions[0].choice == "hint"
+    assert decisions[0].choice == "excluded"
     assert decisions[0].confidence == 0.8
     assert not decisions[0].fallback
 
@@ -264,7 +305,7 @@ def test_hint_absent_with_one_note_read(bundle: Path, llm: FakeLLM, classifier: 
 
     assert len(answer.notes) == 1
     assert CONFLICT_OP not in classifier.ops
-    assert CONFLICT_HINT not in crow_answer_prompt(llm)
+    assert not hinted(crow_answer_prompt(llm))
     assert not any(d.step == "conflict" for d in answer.decisions)
 
 
@@ -276,7 +317,7 @@ def test_hint_absent_when_the_classifier_fails(bundle: Path, llm: FakeLLM, class
     answer = wiki.ask(ASKED)
 
     prompt = crow_answer_prompt(llm)
-    assert CONFLICT_HINT not in prompt
+    assert not hinted(prompt)
     assert ASKED in prompt
     decision = next(d for d in answer.decisions if d.step == "conflict")
     assert decision.decider == "classifier"
@@ -291,8 +332,8 @@ def test_the_question_is_unchanged_outside_the_answer_step(bundle: Path, llm: Fa
 
     wiki.ask(ASKED)
 
-    assert all(CONFLICT_HINT not in state for op, state, _ in classifier.calls if op.startswith("retrieve"))
-    assert all(CONFLICT_HINT not in m["content"] for op, msgs in llm.calls if op != ANSWER for m in msgs)
+    assert all(not hinted(state) for op, state, _ in classifier.calls if op.startswith("retrieve"))
+    assert all(not hinted(m["content"]) for op, msgs in llm.calls if op != ANSWER for m in msgs)
 
 
 def test_hint_goes_after_the_history_hint_when_both_apply(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
@@ -307,7 +348,7 @@ def test_hint_goes_after_the_history_hint_when_both_apply(bundle: Path, llm: Fak
     assert archived.lstrip("/") in answer.notes
     assert HISTORY_OP in classifier.ops
     prompt = answer_prompt(llm)
-    assert f"{HINTS_LEAD} {HISTORY_HINT} {CONFLICT_HINT}" in prompt and prompt.endswith(f"Question: {QUESTION}")
+    assert f"{HINTS_LEAD} {HISTORY_HINT} {EXCLUDED_HINT}" in prompt and prompt.endswith(f"Question: {QUESTION}")
 
 
 def test_history_hint_alone_when_there_is_no_conflict(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
@@ -321,7 +362,173 @@ def test_history_hint_alone_when_there_is_no_conflict(bundle: Path, llm: FakeLLM
 
     prompt = answer_prompt(llm)
     assert f"{HINTS_LEAD} {HISTORY_HINT}\n\n" in prompt and prompt.endswith(f"Question: {QUESTION}")
-    assert CONFLICT_HINT not in prompt
+    assert not hinted(prompt)
+
+
+# -- the two questions, and weighing before the answer ------------------------------------------------------------
+
+REASONED = "<reasoning>One says monthly, one weekly: open.</reasoning>\n\nIt is open."
+
+
+def answer_prompts(llm: FakeLLM) -> list[str]:
+    return [messages[-1]["content"] for op, messages in llm.calls if op == ANSWER]
+
+
+@pytest.mark.parametrize(
+    ("disagree", "contradicted", "expected"),
+    [
+        (CONFLICT_MIN, CONTRADICTED_MIN, "none"),
+        (0.41, 0.0, "open"),
+        (0.9, 0.5, "open"),
+        (0.45, 0.1, "excluded"),  # the difference is the margin, not above it
+        (0.41, 0.3, "excluded"),
+        (0.0, 0.31, "excluded"),
+        (0.2, 0.9, "excluded"),
+    ],
+)
+def test_the_contrast_of_two_probabilities(disagree: float, contradicted: float, expected: str) -> None:
+    assert contrast(disagree, contradicted) == expected
+
+
+@pytest.mark.parametrize(
+    ("disagree", "contradicted", "choice", "hint"),
+    [(0.9, 0.0, "open", OPEN_HINT), (0.0, 0.31, "excluded", EXCLUDED_HINT), (CONFLICT_MIN, CONTRADICTED_MIN, "none", "")],
+)
+def test_one_request_gives_the_hint_of_the_case(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, disagree: float, contradicted: float, choice: str, hint: str
+) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    two_notes(classifier, both(disagree, contradicted))
+    llm.add(ANSWER, "Answer.")
+
+    answer = wiki.ask(ASKED)
+
+    prompt = crow_answer_prompt(llm)
+    assert [h for h in (OPEN_HINT, EXCLUDED_HINT) if h in prompt] == ([hint] if hint else [])
+    assert (WEIGH in prompt) == (choice == "excluded")
+    assert classifier.ops.count(CONFLICT_OP) == 1
+    decision = next(d for d in answer.decisions if d.step == "conflict")
+    assert decision.choice == choice and decision.confidence == disagree
+    assert decision.scores == {"disagree": disagree, "contradicted": contradicted}
+
+
+@pytest.mark.parametrize("reasoning", [False, True])
+def test_an_open_contrast_is_answered_without_the_instruction(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, reasoning: bool
+) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    wiki.cfg.answer_reasoning = reasoning
+    two_notes(classifier, both(0.9, 0.0))
+    llm.add(ANSWER, REASONED)
+
+    answer = wiki.ask(ASKED)
+
+    (prompt,) = answer_prompts(llm)
+    assert WEIGH not in prompt
+    assert (Prompts().load(ANSWER_REASON).strip() in prompt) == reasoning
+    if not reasoning:  # as with no hint: the question ends the prompt and the reply is not cut
+        assert prompt.endswith(f"Question: {ASKED}") and answer.text == REASONED
+    else:
+        assert answer.text == "It is open."
+
+
+def test_without_a_hint_the_prompt_is_that_of_no_question(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    two_notes(classifier, constant(0.0))
+    llm.add(ANSWER, "Answer.", "Answer.")
+
+    wiki.ask(ASKED)
+    wiki.cfg.answer_conflicts = False
+    wiki.ask(ASKED)
+
+    asked, not_asked = answer_prompts(llm)
+    assert asked == not_asked
+
+
+def test_with_the_hint_the_reasoning_is_not_given(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    two_notes(classifier, constant(0.9))
+    llm.add(ANSWER, REASONED)
+
+    answer = wiki.ask(ASKED)
+
+    assert answer.text == "It is open."
+    assert crow_answer_prompt(llm).endswith(f"\n\n{WEIGH}")
+    assert not any(d.step == "answer_reasoning" for d in answer.decisions)
+
+
+def test_a_reply_that_is_all_reasoning_is_asked_again_without_the_instruction(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier
+) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    two_notes(classifier, constant(0.9))
+    llm.add(ANSWER, "<reasoning>cut before it closed", "Monthly or weekly.")
+
+    answer = wiki.ask(ASKED)
+
+    first, second = answer_prompts(llm)
+    assert first == f"{second}\n\n{WEIGH}" and EXCLUDED_HINT in second
+    assert answer.text == "Monthly or weekly."
+    assert [d.fallback for d in answer.decisions if d.step == "answer_reasoning"] == [True]
+
+
+def test_with_answer_reasoning_the_instruction_takes_its_place_and_is_not_asked_again(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier
+) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    wiki.cfg.answer_reasoning = True
+    two_notes(classifier, constant(0.9))
+    llm.add(ANSWER, "<reasoning>cut before it closed")
+
+    answer = wiki.ask(ASKED)
+
+    (prompt,) = answer_prompts(llm)
+    assert prompt.endswith(f"\n\n{WEIGH}") and Prompts().load(ANSWER_REASON).strip() not in prompt
+    assert answer.text == REASONING_ONLY
+
+
+def test_a_custom_answer_step_gets_no_instruction(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    asked: list[str] = []
+    wiki.steps = replace(wiki.steps, answer=lambda ctx, question, notes: asked.append(question) or "<reasoning>mine")
+    two_notes(classifier, constant(0.9))
+
+    answer = wiki.ask(ASKED)
+
+    assert asked == [f"{ASKED}\n\n{EXCLUDED_HINT}"] and answer.text == "<reasoning>mine"
+
+
+def test_the_instruction_enters_the_hash_of_crow_with_the_hints_on(tmp_path: Path) -> None:
+    (tmp_path / "researcher").mkdir()
+    (tmp_path / "researcher" / "answer_weigh.md").write_text("Weigh.\n", encoding="utf-8")
+
+    def changes(mode: str, **cfg: object) -> bool:
+        config = WikiConfig(bundle=tmp_path / "wiki", mode=mode, **cfg)
+        steps = CROW if mode == "crow" else CLASSIC
+        return decision_hash(steps, config, Prompts(tmp_path)) != decision_hash(steps, config, Prompts())
+
+    assert changes("crow")
+    assert not changes("classic") and not changes("crow", answer_conflicts=False)
+
+
+def test_a_note_that_is_its_only_source_names_its_author_and_drops_a_summary_it_says() -> None:
+    text = "Revenue is booked weekly."
+    source = {"resource": "/raw/a.md", "hash": content_hash(text), "author": 'Dr. A. "Ann"  <Ruiz>'}
+    frontmatter = {"title": "A", "description": "Revenue is  booked weekly.", "sources": [source]}
+    said = Note(path=Path("a.md"), rel="a.md", frontmatter=frontmatter, body=text)
+    other = replace(said, frontmatter={**frontmatter, "description": "About revenue."})
+
+    read = reading.dated(said, lambda raw: "2024-03-01")
+    (short, kept) = reading.unrepeated([read, reading.dated(other, lambda raw: "2024-03-01")])
+
+    label = "Source excerpt (2024-03-01, Dr. A. 'Ann' ‹Ruiz>):"  # noqa: RUF001
+    assert short.full_text() == f"Title: A\n\n{label}\n\n{text}"
+    assert kept.full_text() == f"Title: A\nSummary: About revenue.\n\n{label}\n\n{text}"
+    assert said.full_text() == f"Title: A\nSummary: Revenue is  booked weekly.\n\n{text}"  # the note is untouched
+    longer = replace(said, body="Revenue is booked weekly, as agreed.")  # the full stop of the summary does not count
+    assert "Summary:" not in reading.unrepeated([longer])[0].full_text()
+    two = [read, make_note("B", "Revenue is booked monthly.")]
+    assert f"- 2024-03-01, Dr. A. 'Ann' ‹Ruiz>: [a.md] says \"{text}\"" in voices("How is revenue booked?", two)  # noqa: RUF001
 
 
 # -- classic ------------------------------------------------------------------------------------------------------
@@ -343,6 +550,6 @@ def test_classic_mode_makes_no_call_and_adds_no_hint(bundle: Path, llm: FakeLLM)
 
     assert len(answer.notes) == 2
     prompt = crow_answer_prompt(llm)
-    assert CONFLICT_HINT not in prompt
+    assert not hinted(prompt) and "<reasoning>" not in prompt
     assert ASKED in prompt
     assert not any(d.step == "conflict" for d in answer.decisions)

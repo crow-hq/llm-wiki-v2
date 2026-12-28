@@ -130,7 +130,7 @@ class Writer(LLM):
 
     @staticmethod
     def _answer(prompt: str) -> str:
-        """What a model follows from the prompt: the status lines say what is in force, the hint says to report every value."""
+        """What a model follows from the prompt: the status lines say what is in force, the hint says to report every account."""
         blocks = re.findall(r"^### (\S+\.md)\n(.*?)(?=^### |\Z)", prompt.split("<notes>", 1)[1], re.M | re.S)
         lines, figures = [], {}
         for path, block in blocks:
@@ -142,7 +142,7 @@ class Writer(LLM):
                 lines.append(f"In force: [{path}]")
             for name, value in BUDGET.findall(block):
                 figures.setdefault(name.lower(), []).append((value, path))
-        if "The notes may disagree" in prompt:  # the conflict hint of the library
+        if "different accounts of this" in prompt:  # the conflict hint of the library
             for name, found in figures.items():
                 lines.append(f"The notes disagree on the {name}: " + "; ".join(f"{v} KB [{p}]" for v, p in found))
         return "\n".join(lines)
@@ -322,7 +322,7 @@ def main(bundle: Path | None = None) -> PretaskReport:
     run_check(bundle, writer, rules, report, passages=True)
     run_check(bundle, writer, rules, report, passages=False)
     report.status_lines = [ln for ln in report.prompt.splitlines() if ln.startswith(("Status:", "Changes:"))]
-    report.hint_in_prompt = "The notes may disagree" in report.prompt
+    report.hint_in_prompt = "different accounts of this" in report.prompt
     report.passages_in_prompt = "612 KB" in report.prompt
     report.briefing = brief(report)
     show(report)

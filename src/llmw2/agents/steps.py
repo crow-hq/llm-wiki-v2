@@ -43,7 +43,7 @@ from llmw2.agents import steps_classic as classic
 from llmw2.agents import steps_crow as crow
 from llmw2.agents.base import Decision
 from llmw2.agents.data import Candidate, NoteDraft, Route, Source
-from llmw2.agents.prompts import ANSWER_REASON, UPDATE, Prompts
+from llmw2.agents.prompts import ANSWER_REASON, ANSWER_WEIGH, UPDATE, Prompts
 from llmw2.agents.state import STATE_VERSION, source_state
 from llmw2.agents.tokens import token_bound
 from llmw2.bundle.tree import Folder, Note, slugify
@@ -379,7 +379,8 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
     `summarize`, the size of the state routing reads (`state_chars`, `STATE_VERSION`), how much one
     call reads and how long a note may be (`effective_read_chars`, `effective_note_chars`, and `note_length` unless fixed),
     `SUMMARY_VERSION`, and `relate_rare_values`, `answer_conflicts`, `strict_new_folders` and `answer_sources` when switched off,
-    the template `answer_reasoning` reads when on, in CROW the questions about update arcs with their threshold (`agents.arcs`),
+    the template `answer_reasoning` reads when on, in CROW that of `answer_conflicts`
+    when on and the questions about update arcs with their threshold (`agents.arcs`),
     `link_scope` and `overflow_folder` when set. Keys, addresses, timeouts,
     `crow.joint_match_relate`, output caps (`crow.fallback_reply_tokens`), attempts, other sizes, concurrency and logs do not change the
     decisions: not in it.
@@ -422,6 +423,8 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
         decisive["short_source"] = cfg.short_source  # a source up to this size is its note, with no call
     if cfg.answer_reasoning:
         decisive["answer_reasoning"] = prompts.load(ANSWER_REASON)
+    if cfg.mode == "crow" and cfg.answer_conflicts:
+        decisive["answer_weigh"] = prompts.load(ANSWER_WEIGH)
     if cfg.mode == "crow":  # the update arcs CROW's match asks about: the questions, the threshold and the start of the document read
         decisive["updates"] = {"prompt": prompts.load(UPDATE), "tau": arcs.TAU, "source_chars": arcs.SOURCE_CHARS}
     if cfg.link_scope != "wiki":

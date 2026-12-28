@@ -8,7 +8,8 @@ prompt of before, it is the one the code before wrote (`29e2e36f` for CLASSIC, `
 text of every prompt enters it, the answer's too: its new point (combine, count, compute dates) gives the new values (`90022edf`,
 `48174dcf`), which only the provenance records: a wiki written before is not filed again for it. CROW's `match` also asks about the
 update arcs (`agents.arcs`): its code and those questions enter CROW's hash alone. The merge tells the writer when a text is older than
-the note (`steps_classic.merge`): its code enters both, with the same effect, the provenance alone."""
+the note (`steps_classic.merge`): its code enters both, with the same effect, the provenance alone. With `answer_conflicts`, the instruction
+an answer gets when the notes may disagree (`researcher/answer_weigh`) enters CROW's hash, again the provenance alone."""
 
 from __future__ import annotations
 
@@ -30,8 +31,8 @@ from tests.wiki.fakes import ContentLLM
 
 DOCS = [(f"doc-{n}", f"topic: red-{n}\nline of document {n}.") for n in range(5)] + [("doc-x", "topic: red-1\nA second source on red-1.")]
 # decision_hash of the default configuration before these defaults changed; CROW's two also with the size of a short source
-HASH_BEFORE = {"classic": "29e2e36f", "crow": "f5b51929"}
-HASH_NOW = {"classic": "90022edf", "crow": "69d17d6e"}  # and now, the answer's prompt with its new point (CROW: with the update arcs)
+HASH_BEFORE = {"classic": "29e2e36f", "crow": "45877117"}
+HASH_NOW = {"classic": "90022edf", "crow": "a78d65a0"}  # and now, the answer's prompt with its new point (CROW: with the update arcs)
 ANSWER = "researcher/answer"
 NEW_POINT = "- Work out what follows from the notes: combine facts from several notes, count, and compute dates and durations;"
 

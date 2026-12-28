@@ -200,6 +200,8 @@ MOST_PASSAGES: int = 2 * PASSAGES  # and they are no more than this many, howeve
 _SENTENCE_END = re.compile(r"[.?!][\"')\]]*\s")
 PASSAGE_LABEL = "Source excerpt ({day}):"  # the line before a passage, read under the note that cites its source: the day of it
 PASSAGE_UNDATED = "Source excerpt:"  # the line before a passage of a source with no day
+AUTHORED_LABEL = "Source excerpt ({day}, {author}):"  # before the text of a note that is its only source (`dated`), with its author
+PLAIN = str.maketrans({**dict.fromkeys('"“”„«»', "'"), "<": "‹"})  # noqa: RUF001  # no quotation or tag ends early
 # added to a question when an external note (`Note.external`) is among those read
 EXTERNAL_HINT = (
     f'(A note marked "{EXTERNAL_ORIGIN}" holds text the user did not write or confirm. Where it disagrees with a note without that mark, '
@@ -370,9 +372,15 @@ def best_passages(question: str, copies: Sequence[Copy], chars: int) -> list[tup
     return out
 
 
+def author_of(source: dict[str, Any] | None) -> str:
+    """The author of a source as a line of the answer's prompt names it: on one line, and ending no quotation or tag; "" with none."""
+    return " ".join(str((source or {}).get("author") or "").split()).translate(PLAIN)
+
+
 def dated(note: Note, day_of_raw: Callable[[str], str | None], apart: Collection[str] = ()) -> Note:
     """A copy of a note whose text is that of its only source, opened with the line that says the day of that source, as a
-    passage of it has (PASSAGE_LABEL): no passage of it is read, since the note says it all. Any other note, one of a source
+    passage of it has (PASSAGE_LABEL), and its author when it has one
+    (AUTHORED_LABEL): no passage of it is read, since the note says it all. Any other note, one of a source
     with no day, or one of a source in `apart`, which gets a passage of its own, as it is. The text is told by the hash the
     note records of its source."""
     sources = note_sources(note.frontmatter)
@@ -384,7 +392,9 @@ def dated(note: Note, day_of_raw: Callable[[str], str | None], apart: Collection
         return note
     if (day := dates.day_of(day_of_raw(str(sources[0].get("resource"))))) is None:
         return note
-    return replace(note, body=f"{PASSAGE_LABEL.format(day=day.isoformat())}\n\n{note.body}")
+    author = author_of(latest_source(note.frontmatter))
+    label = AUTHORED_LABEL if author else PASSAGE_LABEL
+    return replace(note, body=f"{label.format(day=day.isoformat(), author=author)}\n\n{note.body}")
 
 
 def with_passages(
@@ -658,6 +668,18 @@ def fenced(notes: list[Note]) -> list[Note]:
     return [_as(_Fenced, n, text=f"<{tag}>\n{t}\n</{tag}>") for n, t in zip(notes, texts, strict=True)]
 
 
+def unrepeated(notes: list[Note]) -> list[Note]:
+    """`notes` as the answer reads them: one whose text says its summary word for word (spaces apart) goes without its "Summary:"
+    line; a copy, the note untouched."""
+    out = []
+    for note in notes:
+        said = _flat(note.summary).rstrip(".")  # the full stop that ends it does not count
+        if said and not isinstance(note, _Passages) and said in _flat(note.main_body()):
+            note = _as(_Fenced, note, text=note.full_text().replace(f"\nSummary: {note.summary}", "", 1))
+        out.append(note)
+    return out
+
+
 ANSWER_PROMPT = "researcher/answer"  # the template `QuestionLast` lays out
 HINTS_LEAD = "For the question at the end:"  # before the hints `question_last` puts before the notes
 _QUESTION = re.compile(r"\{\{\s*question\s*\}\}")
@@ -757,7 +779,7 @@ class ReasonFirst(Prompts):
 
 
 _REASON_OPEN = re.compile(r"<reasoning", re.I)  # a tag of its own a model makes of it too, as <reasoning_answer>
-_REASON_CLOSE = re.compile(r"</(?:reasoning\w*|think)>", re.I)  # a model may close it with the tag of its own thinking
+_REASON_CLOSE = re.compile(r"</(?:reasoning[\w-]*|think)>", re.I)  # a model may close it with the tag of its own thinking
 
 
 def without_reasoning(text: str) -> str:
@@ -781,17 +803,23 @@ def without_reasoning(text: str) -> str:
 class QuestionLast(Prompts):
     """`prompts` with the answer's question after its notes (`question_last`), overrides included, and
     `hints` before the notes: the researcher sets them for the question it answers (one Researcher, one question); every other
-    prompt as `prompts` has it."""
+    prompt as `prompts` has it. With `weigh` set, the answer's template is that of `plain` (`prompts` without the instruction of
+    `answer_reasoning`) with `weigh` after all of it, the question included."""
 
-    def __init__(self, prompts: Prompts) -> None:
+    def __init__(self, prompts: Prompts, plain: Prompts | None = None) -> None:
         super().__init__(prompts.override_dir)
         self._inner = prompts
+        self._plain = plain or prompts
+        self.weigh = ""  # the instruction to weigh the notes before answering (ANSWER_WEIGH); set for one answer, as `hints`
         self.hints: tuple[str, ...] = ()
         self.voices = ""  # what the notes say, before the question (`conflicts.voices`); set for one answer, as `hints`
 
     def load(self, name: str, /) -> str:
-        text = self._inner.load(name)
-        return question_last(text, self.hints, voices=bool(self.voices)) if name == ANSWER_PROMPT else text
+        if name != ANSWER_PROMPT:
+            return self._inner.load(name)
+        inner = self._plain if self.weigh else self._inner
+        laid = question_last(inner.load(name), self.hints, voices=bool(self.voices))
+        return f"{laid.rstrip()}\n\n{self.weigh.strip()}\n" if self.weigh else laid
 
     def render(self, name: str, /, **values: object) -> str:
         if name == ANSWER_PROMPT and self.voices:  # a value, not part of the template: a "{{…}}" in a note stays as it is

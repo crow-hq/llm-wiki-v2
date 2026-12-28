@@ -236,13 +236,18 @@ and check on held-out questions, and again when the classifier version changes o
   `fields` conflict with the fields the caller gave, is left to the usual way. The
   researcher, when a selected note has `previous_version` and the question asks about the past (`ask/historical`),
   reads the archived copy after the note, may cite it, and is told to answer with the earlier value
-  (`HISTORY_HINT`, added to the question). Whenever the researcher passes two or more notes to the answer, one typed
-  question (`ask/conflict`) reads the passage of each note closest to the question and asks whether the notes
-  disagree; above 0.4 the question gets `CONFLICT_HINT` (after the history hint), asking the answer to report every
-  value and say which note gives which and which source is more recent. With the hint, the sentences of the notes closest to
-  the question are set out by day, with who says them and no verdict, right before the question (in code, when the prompt has room;
-  not for external notes, nor when archived versions are read). `answer_conflicts = false`
-  (`OKF_ANSWER_CONFLICTS`) skips the question and the hint (leaving the answer prompt unchanged). In classic the `jev` checks are absent: code decides alone.
+  (`HISTORY_HINT`, added to the question). Whenever the researcher passes two or more notes to the answer, two typed
+  questions in one request (`ask/conflict`) read the passage of each note closest to the question and ask whether the notes
+  disagree (above 0.4) and whether one tells something that makes the direct answer of another impossible (above 0.3). Either
+  way the question gets a hint (after the history hint), of the kind the two probabilities say: when the first is above the
+  second by more than 0.35 the contrast is open (`OPEN_HINT`: report every account, with who gives it, and declare none right);
+  else a fact rules another out (`EXCLUDED_HINT`: begin with what holds and say from which fact it follows). With
+  either hint, the sentences of the notes closest to the question are set out by day, with who says them and no verdict, right
+  before the question (in code, when the prompt has room; not for external notes, nor when archived versions are read). When a
+  fact rules another out, the answer is also asked, after the question, to weigh the notes first (`researcher/answer_weigh`), in
+  a section that is not given (not with an answer step of your own, nor when archived versions are read); a reply with nothing but
+  that section is asked once more without the instruction. `answer_conflicts = false` (`OKF_ANSWER_CONFLICTS`) skips the
+  questions and the hints (leaving the answer prompt unchanged). In classic the `jev` checks are absent: code decides alone.
 - **Update arcs (an extension).** When a document is filed, `match` also asks, in the same request, whether it amends, replaces or
   withdraws the notes whose sources it names or that share rare values with it (`classifier/update`, a Noul and a Choice each, at
   most 10 notes). Above 0.6 the code writes `changes` and `changed_by` in the frontmatter of both notes (`checked_on` on the

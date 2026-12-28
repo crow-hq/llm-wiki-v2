@@ -86,7 +86,7 @@ def test_a_passage_holds_figures_the_note_lacks(run: tuple[ModuleType, object, P
 
 def test_the_answering_prompt_held_the_status_lines_the_hint_and_the_passages(run: tuple[ModuleType, object, Path]) -> None:
     report = run[1]
-    assert report.hint_in_prompt and "do not pick one silently" in report.prompt
+    assert report.hint_in_prompt and "do not declare one right" in report.prompt
     assert report.passages_in_prompt and "Source excerpt" in report.prompt
     assert any(line.startswith("Status: superseded") and "DEC-17" in line for line in report.status_lines)
     assert any(line.startswith("Changes: replaces") and "no longer in force" in line for line in report.status_lines)

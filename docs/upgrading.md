@@ -117,6 +117,11 @@ In CROW mode a text of at most 1,500 characters with a title of its own is now f
 version the writer made of them, and filing it costs less. In a wiki made mostly of short notes an answer may read a little more
 text. To have the writer asked for every text, as in 2.2, set `OKF_SHORT_SOURCE=0`; a smaller number keeps the rule for the shortest ones.
 
+In CROW mode, when the notes give different accounts of the same thing the answer is asked to report them all; when one tells a
+fact that rules another out, to start from what holds. In the second case it weighs the notes first, so it is a little slower and
+uses more output; what it weighs is never part of the answer. `OKF_ANSWER_CONFLICTS=false` turns this off, with the hints it
+comes with.
+
 ## Going back to 1.x
 
 Possible, on the same wiki, only with an empty queue: `status` must show `queue` and `failed` at 0 (1.x does not know the

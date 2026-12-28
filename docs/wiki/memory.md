@@ -402,7 +402,7 @@ that nothing relevant turned up, and proceed.
 What the memory gives this check, and where it stops:
 
 - `recall` reads the note of a later document after the note it changed and tells the answering model which is in force
-  (the update arcs, in CROW with a classifier), and gives it a hint when the notes it reads disagree (`answer_conflicts`).
+  (the update arcs, in CROW with a classifier), and gives it a hint when the notes it reads disagree or one rules out another (`answer_conflicts`).
   `search` and `read_note` mark a replaced or amended note in `status` (naming the later note), without dropping or
   reordering it.
 - The sources are read for the words of the question: a `recall` that names the figure it needs is given the passage that

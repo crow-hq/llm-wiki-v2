@@ -1,10 +1,11 @@
 # Copyright 2026 Federico Cesarini, Marco Sassarini
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""When the notes read to answer a question disagree on its answer, the answer must report every value (CROW).
+"""When the notes read to answer a question do not agree, the answer is told of what kind the contrast is (CROW).
 
-One typed question reads the passage of each note that is closest to the question; if it says the notes disagree,
-the answer step gets a hint added to the question and the sentences of the notes closest to it, by day (`voices`, no call).
+Two typed questions, asked together, read the passage of each note that is closest to the question; if either says so,
+the answer step gets the hint of its case (`contrast`) added to the question, and the sentences of the notes closest to it,
+by day (`voices`, no call).
 """
 
 from __future__ import annotations
@@ -19,12 +20,17 @@ import re
 from collections import Counter
 from collections.abc import Callable
 
-from llmw2.agents.reading import DAY_LABEL, note_day
+from llmw2.agents.reading import DAY_LABEL, PLAIN, author_of, note_day
 from llmw2.bundle.tree import Note, latest_source
 
-__all__ = ["CONFLICT", "CONFLICT_HINT", "CONFLICT_MIN", "MAX_NOTES", "PASSAGE_CHARS", "ahead_chars", "conflict_state", "voices"]
+__all__ = [
+    "CONFLICT", "CONFLICT_MIN", "CONTRADICTED", "CONTRADICTED_MIN", "EXCLUDED_HINT", "MAX_NOTES", "OPEN_HINT", "OPEN_MARGIN",
+    "PASSAGE_CHARS", "ahead_chars", "conflict_state", "contrast", "voices",
+]
 
 CONFLICT_MIN = 0.4  # the probability that the notes disagree, above which the hint is added
+CONTRADICTED_MIN = 0.3  # ... and that of `CONTRADICTED`, above which it is added too
+OPEN_MARGIN = 0.35  # disagreement above contradiction by more than this: people give different accounts, no fact rules one out
 PASSAGE_CHARS = 900
 MAX_NOTES = 8
 VOICES = 5  # the sentences `voices` gives at most, one a note
@@ -33,17 +39,27 @@ VOICE_CHARS = 260  # ... and cut to about this many characters
 VOICES_LEAD = "What the notes say closest to the question, by day:"
 
 CONFLICT = "The notes do not all agree on the answer to the question: at least one gives a value that another contradicts."
-CONFLICT_HINT = (  # added to the question of the answer step, after the history hint if there is one
-    "(The notes may disagree on this. If two notes give different values for what the question asks, report every value, "
-    "say which note gives which and which source is more recent, and do not pick one silently.)"
+# asked in the same request as CONFLICT: what one note says happened may rule out what another states, with no value given twice
+CONTRADICTED = "One note, while speaking of another matter, tells something that makes the direct answer of another note impossible."
+OPEN_HINT = (  # added to the question of the answer step, after the history hint if there is one: people differ
+    "(People or offices give different accounts of this, and no note settles it. Report every value or view, say "
+    "who gives it, in which note, and which source is more recent, and do not declare one right, even if it is "
+    "later or more precise. But if a later note tells that the thing itself has changed since, say what holds now "
+    "and what it was before.)"
+)
+EXCLUDED_HINT = (  # ... or this one: a fact rules out what a note states
+    "(One of the notes may tell something, while speaking of another matter or under another name, that rules out "
+    "what another states about the same thing and the same time. Then the later, more concrete account holds: "
+    "begin the answer with what holds, say from which fact it follows, and that the other note says otherwise. If "
+    "all the notes can be true together, just answer the question.)"
 )
 
 _WORD = re.compile(r"\w{3,}")
 _BLANK_LINE = re.compile(r"\n\s*\n")
 _TERM = re.compile(r"\w+")
 _SENTENCE_END = re.compile(r"(?<=[.!?;:])\s+|\n+")
-_EXCERPT = re.compile(r"Source excerpt(?: \((\d{4}-\d\d-\d\d)\))?:")  # the line before a passage of a source (`reading`)
-_PLAIN = str.maketrans({**dict.fromkeys('"“”„«»', "'"), "<": "‹"})  # noqa: RUF001  # no quotation or tag ends early
+# the line before a passage of a source, or before the text of a note that is its only source, with its author (`reading`)
+_EXCERPT = re.compile(r"Source excerpt(?: \((\d{4}-\d\d-\d\d)(?:, .*)?\))?:")
 
 
 def _terms(text: str) -> list[str]:
@@ -54,12 +70,13 @@ def _terms(text: str) -> list[str]:
 def _sentences(body: str) -> list[tuple[str, str]]:
     """The sentences of four words or more of a note's text, each with the day of the source excerpt it is in ("": none)."""
     out, day = [], ""
-    for piece in _SENTENCE_END.split(body):
-        if piece.startswith("Source excerpt"):
-            if label := _EXCERPT.fullmatch(piece):
-                day = label[1] or ""
-        elif len(piece.split()) >= 4:
-            out.append((" ".join(piece.split()), day))
+    for line in body.split("\n"):
+        if label := _EXCERPT.fullmatch(line.strip()):  # whole, before the sentences: an author may hold a full stop
+            day = label[1] or ""
+            continue
+        for piece in _SENTENCE_END.split(line):
+            if not piece.startswith("Source excerpt") and len(piece.split()) >= 4:
+                out.append((" ".join(piece.split()), day))
     return out
 
 
@@ -90,12 +107,19 @@ def voices(question: str, notes: list[Note], raw_day: Callable[[str], str | None
     lines = []  # (day, line)
     for _, note, sentence, day in kept:
         day = day or note_day(note, raw_day).removeprefix(DAY_LABEL.format(day=""))
-        author = str((latest_source(note.frontmatter) or {}).get("author") or "")
-        says = ", ".join(x for x in (day, " ".join(author.split()).translate(_PLAIN)) if x)
+        says = ", ".join(x for x in (day, author_of(latest_source(note.frontmatter))) if x)
         if len(sentence) > VOICE_CHARS:
             sentence = sentence[:VOICE_CHARS].rsplit(" ", 1)[0] + "..."
-        lines.append((day or "9999", f'- {says + ": " if says else ""}[{note.rel}] says "{sentence.translate(_PLAIN)}"'))
+        lines.append((day or "9999", f'- {says + ": " if says else ""}[{note.rel}] says "{sentence.translate(PLAIN)}"'))
     return "\n".join([VOICES_LEAD, *(line for _, line in sorted(lines, key=lambda x: x[0]))])
+
+
+def contrast(disagree: float, contradicted: float) -> str:
+    """What the probabilities of CONFLICT and CONTRADICTED say of the notes: "none", "open" (different accounts of the same
+    thing) or "excluded" (one tells a fact that rules out what another states)."""
+    if disagree <= CONFLICT_MIN and contradicted <= CONTRADICTED_MIN:
+        return "none"
+    return "open" if disagree - contradicted > OPEN_MARGIN else "excluded"
 
 
 def _words(text: str) -> set[str]:

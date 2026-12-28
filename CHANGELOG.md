@@ -15,6 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- In CROW mode the question whether the notes disagree is now two, asked in one request: whether one gives a value another
+  contradicts, and whether one tells something that makes the direct answer of another impossible. The two probabilities say
+  whether the contrast is open (different accounts of the same thing) or a fact that rules another out, each with its own hint.
+  With the first the answer is asked to report every account and declare none right; with the second, to start from what holds,
+  and it is a little slower because it weighs the notes first. Both probabilities are in the `conflict` decision, whose choice
+  is `none`, `open` or `excluded`.
+- When a fact rules another out, the library's answer step is asked to weigh the notes before it answers
+  (`researcher/answer_weigh`, in place of the instruction of `answer_reasoning` when that is on), and only the answer is given.
+  A reply that holds nothing but its reasoning is asked once more without the instruction. The decision hash of CROW changes,
+  except with `answer_conflicts` off; no note is rewritten.
+- An answer reads a note that says its summary word for word in its text without the "Summary:" line.
 - With the hint that the notes may disagree (CROW, `answer_conflicts`), the answer also reads the sentences of the notes closest
   to the question, set out by day with who says them, in a second block right before the question. No model call is added; they
   are left out when the prompt has no room for them.
@@ -23,7 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   title the writer is asked as before. A merge is still written by the writer. `short_source` (`OKF_SHORT_SOURCE`) is the most
   characters such a source has, 1,500 by default; `0` asks the writer for every source, as before. The decision hash of CROW
   changes, except with `0`; no note is rewritten.
-- A note whose text is that of its only source is read by an answer with the day of that source, as a passage of it is.
+- A note whose text is that of its only source is read by an answer with the day of that source, as a passage of it is, and with
+  its author when the source has one.
 
 ## [2.2.0] - 2026-12-26
 
