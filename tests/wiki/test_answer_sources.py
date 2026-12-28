@@ -259,3 +259,86 @@ def test_the_instructions_added_are_paid_by_the_passages(instructions: int) -> N
     as_found = sum(reading.pieces_of(n) for n in reading.within(QUESTION, notes, room))
     assert sum(reading.pieces_of(n) for n in given) <= as_found - instructions
     assert sum(reading.room_of(n) for n in given) <= sum(reading.room_of(n) for n in reading.within(QUESTION, notes, room))
+
+
+# -- the first note found, read without its latest source ------------------------------------------------------------------------------
+
+ASKS = "How quickly must the lift be attended?"
+EARLIER = "The lift must be attended within four hours."
+NOW = "The response time is now one hour."
+ELSEWHERE = "Clause 5 is deleted and replaced."  # the latest source, with no word of the question
+
+
+def cited(n: Note, *raws: str) -> Note:
+    n.frontmatter["sources"] = [{"resource": raw} for raw in raws]
+    return n
+
+
+def first_and_others(sources: int = 2, others: int = 2, latest: str = ELSEWHERE) -> tuple[list[Note], list[reading.Copy]]:
+    """A first note, the longest, that says NOW near its end and cites `sources` raw copies (/raw/0.md the earliest), and others."""
+    items = [f"Item {j} of the contract stands." for j in range(160)]
+    body = " ".join([*items[:130], NOW, *items[130:]])
+    first = cited(note("first.md", body), *(f"/raw/{i}.md" for i in range(sources)))
+    rest = [note(f"n{i}.md", " ".join(f"Fact {i}.{j} of the plan." for j in range(100))) for i in range(others)]
+    copies = [reading.Copy("/raw/0.md", f"{FILLER}\n{EARLIER}\n{FILLER}", first)]
+    copies += [reading.Copy(f"/raw/{i}.md", latest, first) for i in range(1, sources)]
+    for i, n in enumerate(rest):
+        n.frontmatter["sources"] = [{"resource": f"/raw/n{i}.md"}]
+        copies.append(reading.Copy(f"/raw/n{i}.md", f"{FILLER} The lift in block {i} was painted. {FILLER}", n))
+    return [first, *rest], copies
+
+
+def composed(notes: list[Note], copies: list[reading.Copy], days: dict[str, str] | None = None, room: int = 60_000) -> list[str]:
+    given, _ = reading.with_passages(ASKS, notes, room, copies, (days or {}).get)
+    return [n.full_text() for n in given]
+
+
+def as_before(notes: list[Note], copies: list[reading.Copy], days: dict[str, str] | None = None, room: int = 60_000) -> list[str]:
+    """What is composed when the notes cite no sources, so that nothing tells which is the latest."""
+    kept = [n.frontmatter.pop("sources", None) for n in notes]
+    try:
+        return composed(notes, copies, days, room)
+    finally:
+        for n, sources in zip(notes, kept, strict=True):
+            n.frontmatter["sources"] = sources or []
+
+
+@pytest.mark.parametrize(
+    ("sources", "latest", "days"),
+    [
+        (2, ELSEWHERE, {}),  # the latest source shares no word with the question
+        (2, NOW, {}),  # the latest source's words are in the note, so no passage of it is taken
+        (3, ELSEWHERE, {"/raw/0.md": "2026-01-01", "/raw/1.md": "2026-02-01", "/raw/2.md": "2026-03-01"}),
+        (2, ELSEWHERE, {"/raw/0.md": "2026-01-01"}),  # a day is missing: the order cited
+    ],
+)
+def test_the_first_note_found_is_read_whole_when_only_an_earlier_source_of_it_is_quoted(
+    sources: int, latest: str, days: dict[str, str]
+) -> None:
+    notes, copies = first_and_others(sources, latest=latest)
+
+    given = composed(notes, copies, days)
+
+    assert NOW in given[0] and EARLIER in given[0]  # the note whole, the passage of the earlier source still there
+    assert NOW not in as_before(notes, copies, days)[0]
+    alone = reading.within(ASKS, notes, 60_000)
+    assert sum(len(f"### {n.rel}\n\n{text}\n\n") for n, text in zip(notes, given, strict=False)) <= sum(map(reading.room_of, alone))
+
+
+@pytest.mark.parametrize(
+    "case", ["the day says the first cited is the latest", "not first", "does not fit", "many sources", "latest read", "whole"]
+)
+def test_the_first_note_rule_changes_nothing_elsewhere(case: str) -> None:
+    notes, copies = first_and_others(20 if case == "many sources" else 2, others=0 if case in ("does not fit", "many sources") else 2)
+    days, room = {}, 60_000
+    if case.startswith("the day"):
+        days = {"/raw/0.md": "2026-03-01", "/raw/1.md": "2026-01-01"}
+    elif case == "not first":
+        notes = [*notes[1:], notes[0]]
+    elif case == "latest read":
+        copies[1].text = "The lift is attended at once."
+    elif case == "whole":
+        notes, copies = first_and_others(others=0)
+        notes.append(note("long.md", " ".join(f"Fact {j} of the plan." for j in range(1_000))))
+
+    assert composed(notes, copies, days, room) == as_before(notes, copies, days, room)

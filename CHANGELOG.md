@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An answer no longer reads the note found first cut short with a passage of an earlier source of it and none of its latest one, so
+  that a value the latest document changed was missing and the old one passed for current. Now that note is read whole, in place of
+  passages ranked after its own; when it does not fit so, the answer reads what it read before.
+
+### Changed
+
+- With the hint that the notes may disagree (CROW, `answer_conflicts`), the answer also reads the sentences of the notes closest
+  to the question, set out by day with who says them, in a second block right before the question. No model call is added; they
+  are left out when the prompt has no room for them.
+
 ## [2.2.0] - 2026-12-26
 
 One memory can serve several projects and agents: what is saved carries its labels and its author, and a question can keep to one project.

@@ -239,7 +239,9 @@ and check on held-out questions, and again when the classifier version changes o
   (`HISTORY_HINT`, added to the question). Whenever the researcher passes two or more notes to the answer, one typed
   question (`ask/conflict`) reads the passage of each note closest to the question and asks whether the notes
   disagree; above 0.4 the question gets `CONFLICT_HINT` (after the history hint), asking the answer to report every
-  value and say which note gives which and which source is more recent. `answer_conflicts = false`
+  value and say which note gives which and which source is more recent. With the hint, the sentences of the notes closest to
+  the question are set out by day, with who says them and no verdict, right before the question (in code, when the prompt has room;
+  not for external notes, nor when archived versions are read). `answer_conflicts = false`
   (`OKF_ANSWER_CONFLICTS`) skips the question and the hint (leaving the answer prompt unchanged). In classic the `jev` checks are absent: code decides alone.
 - **Update arcs (an extension).** When a document is filed, `match` also asks, in the same request, whether it amends, replaces or
   withdraws the notes whose sources it names or that share rare values with it (`classifier/update`, a Noul and a Choice each, at

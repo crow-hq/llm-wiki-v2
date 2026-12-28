@@ -4,7 +4,7 @@
 """When the notes read to answer a question disagree on its answer, the answer must report every value (CROW).
 
 One typed question reads the passage of each note that is closest to the question; if it says the notes disagree,
-the answer step gets a hint added to the question.
+the answer step gets a hint added to the question and the sentences of the notes closest to it, by day (`voices`, no call).
 """
 
 from __future__ import annotations
@@ -14,15 +14,23 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import math
 import re
+from collections import Counter
+from collections.abc import Callable
 
-from llmw2.bundle.tree import Note
+from llmw2.agents.reading import DAY_LABEL, note_day
+from llmw2.bundle.tree import Note, latest_source
 
-__all__ = ["CONFLICT", "CONFLICT_HINT", "CONFLICT_MIN", "MAX_NOTES", "PASSAGE_CHARS", "ahead_chars", "conflict_state"]
+__all__ = ["CONFLICT", "CONFLICT_HINT", "CONFLICT_MIN", "MAX_NOTES", "PASSAGE_CHARS", "ahead_chars", "conflict_state", "voices"]
 
 CONFLICT_MIN = 0.4  # the probability that the notes disagree, above which the hint is added
 PASSAGE_CHARS = 900
 MAX_NOTES = 8
+VOICES = 5  # the sentences `voices` gives at most, one a note
+VOICE_LEAST = 0.3  # ... each with at least this share of the best one's score
+VOICE_CHARS = 260  # ... and cut to about this many characters
+VOICES_LEAD = "What the notes say closest to the question, by day:"
 
 CONFLICT = "The notes do not all agree on the answer to the question: at least one gives a value that another contradicts."
 CONFLICT_HINT = (  # added to the question of the answer step, after the history hint if there is one
@@ -32,6 +40,62 @@ CONFLICT_HINT = (  # added to the question of the answer step, after the history
 
 _WORD = re.compile(r"\w{3,}")
 _BLANK_LINE = re.compile(r"\n\s*\n")
+_TERM = re.compile(r"\w+")
+_SENTENCE_END = re.compile(r"(?<=[.!?;:])\s+|\n+")
+_EXCERPT = re.compile(r"Source excerpt(?: \((\d{4}-\d\d-\d\d)\))?:")  # the line before a passage of a source (`reading`)
+_PLAIN = str.maketrans({**dict.fromkeys('"“”„«»', "'"), "<": "‹"})  # noqa: RUF001  # no quotation or tag ends early
+
+
+def _terms(text: str) -> list[str]:
+    """The words of a text as `voices` matches them: of three characters or more (or digits), by their first six."""
+    return [w[:6] for w in _TERM.findall(text.lower()) if len(w) > 2 or w.isdigit()]
+
+
+def _sentences(body: str) -> list[tuple[str, str]]:
+    """The sentences of four words or more of a note's text, each with the day of the source excerpt it is in ("": none)."""
+    out, day = [], ""
+    for piece in _SENTENCE_END.split(body):
+        if piece.startswith("Source excerpt"):
+            if label := _EXCERPT.fullmatch(piece):
+                day = label[1] or ""
+        elif len(piece.split()) >= 4:
+            out.append((" ".join(piece.split()), day))
+    return out
+
+
+def voices(question: str, notes: list[Note], raw_day: Callable[[str], str | None] | None = None) -> str:
+    """For each note the sentence closest to the question, the best of them set out by day with who says them; "" when fewer
+    than two notes have one. A word weighs more the fewer sentences hold it, and counts in part when only the sentences around
+    or the title of the note have it. No call, and no verdict."""
+    texts = [(note, _sentences(note.main_body())) for note in notes]
+    terms = [[set(_terms(s)) for s, _ in found] for _, found in texts]
+    held = Counter(t for note_terms in terms for one in note_terms for t in one)
+    count = sum(map(len, terms))
+    weight = {t: math.log(1 + count / (1 + held[t])) for t in dict.fromkeys(_terms(question)) if held[t]}
+    total = sum(weight.values()) or 1
+    best: list[tuple[float, Note, str, str]] = []  # score, note, sentence, the day of its excerpt
+    for (note, found), mine in zip(texts, terms, strict=True):
+        title = set(_terms(note.title))
+        scores = []
+        for i, one in enumerate(mine):
+            near = set().union(*mine[max(0, i - 1) : i + 2])
+            scores.append(sum(w * (1 if t in one else 0.5 if t in near else 0.3 if t in title else 0) for t, w in weight.items()))
+        if scores:
+            i = scores.index(max(scores))
+            best.append((scores[i] / total, note, *found[i]))
+    least = VOICE_LEAST * max((b[0] for b in best), default=0)
+    kept = sorted((b for b in best if b[0] >= least and b[0] > 0), key=lambda b: -b[0])[:VOICES]
+    if len({note.rel for _, note, _, _ in kept}) < 2:
+        return ""
+    lines = []  # (day, line)
+    for _, note, sentence, day in kept:
+        day = day or note_day(note, raw_day).removeprefix(DAY_LABEL.format(day=""))
+        author = str((latest_source(note.frontmatter) or {}).get("author") or "")
+        says = ", ".join(x for x in (day, " ".join(author.split()).translate(_PLAIN)) if x)
+        if len(sentence) > VOICE_CHARS:
+            sentence = sentence[:VOICE_CHARS].rsplit(" ", 1)[0] + "..."
+        lines.append((day or "9999", f'- {says + ": " if says else ""}[{note.rel}] says "{sentence.translate(_PLAIN)}"'))
+    return "\n".join([VOICES_LEAD, *(line for _, line in sorted(lines, key=lambda x: x[0]))])
 
 
 def _words(text: str) -> set[str]:

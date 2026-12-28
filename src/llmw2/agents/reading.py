@@ -28,7 +28,7 @@ from llmw2.agents import dates, lexical
 from llmw2.agents.prompts import ANSWER_REASON, Prompts, free_tag
 from llmw2.agents.steps_classic import cut_notes
 from llmw2.agents.tokens import token_bound  # noqa: F401  (the bound of the tokens of a text: here with what composes the answer's prompt)
-from llmw2.bundle.tree import EXTERNAL_ORIGIN, Note, is_raw, latest_source
+from llmw2.bundle.tree import EXTERNAL_ORIGIN, Note, is_raw, latest_source, note_sources
 
 NOTE_LEAST = 800  # characters a note needs to be worth reading in part (`within`): with less room, the last ones found are left out
 PIECE = 600  # a note read in part is read in pieces of about this many characters (`excerpt`)
@@ -395,7 +395,9 @@ def with_passages(
     what `within` reads of `notes` less `instructions`: the pieces an option adds to the prompt elsewhere, so that the lines that name the
     passages and those instructions are paid by the passages, never by the notes. A note that `within` reads whole is never left out for
     them: it may be read in part, down to its title and its summary. When that takes out of it the words of a passage left out because the
-    note says it (`best`), the note is read whole, unless the passages ranked before that one need its room. The room of the notes is
+    note says it (`best`), the note is read whole, unless the passages ranked before that one need its room. The first note found, read
+    in part with a passage of an earlier source of it and none of its latest, is read whole too, when the passages ranked after that
+    one make room for it. The room of the notes is
     lowered until the whole fits, else the last passages are left out; with none left, the notes are those of `within`. The notes changed
     are copies, the files untouched.
 
@@ -478,20 +480,18 @@ def with_passages(
     def place(item: tuple[Copy, int, str]) -> int:
         return next((i for i, (c, s, _) in enumerate(every or ()) if (c.raw, s) == (item[0].raw, item[1])), sys.maxsize)
 
-    while taken:
-        space = whole - sum(len(block) + 2 for _, _, block in taken)
+    def fit(part: list[tuple[Copy, int, str]], held: Collection[str]) -> list[Note] | None:
+        """The notes with the passages `part`, those of `held` whole, within the limits; None when they do not fit."""
+        space = whole - sum(len(block) + 2 for _, _, block in part)
         step, last = 0, (-1, -1)
-        gone: dict[str, int] = {}
         for _ in range(8):  # the room of the notes is lowered by what the whole is over the limits, in characters
-            out = _with_blocks(_keeping(notes, within(question, notes, max(space, 0)), kept, held), taken, version)
+            out = _with_blocks(_keeping(notes, within(question, notes, max(space, 0)), kept, held), part, version)
             size, made = sum(room_of(n) for n in out), sum(count(n) for n in out)
             if len(out) > 1 and _by_version(out) and isinstance(out[0], _WithPassages) and out[0].passages_at:
                 own = f"### {out[0].rel}"  # the line the best note's passages take of their own (`stable_order`; one note stays whole)
                 size, made = size + len(own) + 2, made + pieces(own)
             if size <= limit and made <= most:
-                if not (gone := lost(out)):
-                    return out, len(taken)
-                break
+                return out
             if space <= 0:
                 break
             over = max(size - limit, _ceil_div((made - most) * size, max(made, 1)))  # the pieces over, at the characters a piece takes
@@ -499,6 +499,33 @@ def with_passages(
             step = max(over, 2 * step) if (size, made) == last else over
             last = (size, made)
             space -= step
+        return None
+
+    def behind() -> int:
+        """Where in `taken` the best passage of the first note found is, when that note is read in part, with passages of earlier
+        sources and none of its latest (by day; by the order it cites them when one has no day): else -1."""
+        first = notes[0]
+        readable = {c.raw for c in copies}
+        cited = [raw for s in note_sources(first.frontmatter) if (raw := s.get("resource")) in readable]
+        mine = [i for i, (c, _, _) in enumerate(taken) if c.note.rel == first.rel and c.raw in cited]
+        if len(cited) < 2 or not mine or first.rel not in kept:
+            return -1
+        on = [dates.day_of(day_of_raw(raw)) for raw in cited]
+        latest = cited[max(range(len(cited)), key=lambda i: (on[i], i)) if None not in on else -1]
+        return -1 if any(c.raw == latest for c, _, _ in taken) else mine[0]
+
+    while taken:
+        out = fit(taken, held)
+        gone = lost(out) if out is not None else {}
+        if out is not None and not gone:
+            # the first note found would be read without what its latest source changed: it is read whole, when it fits so by
+            # giving up passages ranked after its own
+            if (at := behind()) >= 0 and _flat(notes[0].main_body()) not in next(_flat(n.body) for n in out if n.rel == notes[0].rel):
+                for upto in range(len(taken), at, -1):
+                    again = fit(taken[:upto], {*held, notes[0].rel})
+                    if again is not None and not lost(again):
+                        return again, upto
+            return out, len(taken)
         if gone:  # the same passages again, with these notes whole
             held |= gone
         elif held and (len(taken) <= len(lead) or max(held.values()) > place(taken[-1])):
@@ -673,14 +700,15 @@ def _by_version(notes: Sequence[Note]) -> bool:
     return bool(carriers) and all(n.undated and n.version is not None for n in carriers)
 
 
-def question_last(template: str, hints: Sequence[str] = ()) -> str:
+def question_last(template: str, hints: Sequence[str] = (), *, voices: bool = False) -> str:
     """The answer's template with the paragraph of its question moved to its end, after the paragraph of its notes: what comes before
     the question is then the same for the questions that read the same notes, the prefix a provider's prompt cache reuses. `hints`
     (the lines the researcher adds to a question: the notes may disagree, archived versions are read) go in a paragraph of their own
     before the notes, after the instructions they belong with, led by HINTS_LEAD: after the question they would close the prompt,
     where a model weighs them most. Questions with hints then share with those without only the start before them. A template
     whose question is not in a paragraph of its own before its notes is as it is (`moves_question`). At the end, a question loses
-    its trailing spaces, as the end of every prompt does (`Prompts.render`)."""
+    its trailing spaces, as the end of every prompt does (`Prompts.render`). With `voices`, a second block of notes, filled by
+    `{{voices}}` (`conflicts.voices`), comes right before the question moved."""
     paragraphs = template.strip().split("\n\n")
     asks = [i for i, p in enumerate(paragraphs) if _QUESTION.search(p)]
     reads = [i for i, p in enumerate(paragraphs) if _NOTES.search(p)]
@@ -689,6 +717,8 @@ def question_last(template: str, hints: Sequence[str] = ()) -> str:
     question = paragraphs.pop(asks[0])
     if hints:  # tied to the question they are about, which now comes last
         paragraphs.insert(min(reads) - 1, f"{HINTS_LEAD} {' '.join(hints)}")  # the notes' paragraph moved up by one with the question gone
+    if voices:
+        paragraphs.append("<notes>\n{{voices}}\n</notes>")
     return "\n\n".join([*paragraphs, question])
 
 
@@ -737,10 +767,16 @@ class QuestionLast(Prompts):
         super().__init__(prompts.override_dir)
         self._inner = prompts
         self.hints: tuple[str, ...] = ()
+        self.voices = ""  # what the notes say, before the question (`conflicts.voices`); set for one answer, as `hints`
 
     def load(self, name: str, /) -> str:
         text = self._inner.load(name)
-        return question_last(text, self.hints) if name == ANSWER_PROMPT else text
+        return question_last(text, self.hints, voices=bool(self.voices)) if name == ANSWER_PROMPT else text
+
+    def render(self, name: str, /, **values: object) -> str:
+        if name == ANSWER_PROMPT and self.voices:  # a value, not part of the template: a "{{…}}" in a note stays as it is
+            values["voices"] = self.voices
+        return super().render(name, **values)
 
     def moves_question(self) -> bool:
         """Whether the answer's template has its question moved (`question_last`): else the hints stay with the question."""

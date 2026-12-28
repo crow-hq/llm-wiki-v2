@@ -168,7 +168,7 @@ class Researcher:
         words = self._words = f"{question}\n{translation}" if self._translation else question
         self._where = where
         self._more = len(reading.asked_on(question, day)) - len(question) if day is not None else 0
-        self._layout.hints = ()  # no hint of a question asked before
+        self._layout.hints, self._layout.voices = (), ""  # nothing of a question asked before
         ctx.partial = False
         # CROW's select gives the notes found before it reorders them: the conflict question goes out then, beside the reordering, with
         # a classifier whose calls may go out before they are known to be needed (not the MCP client's: `Classifier.ahead`), and not
@@ -228,7 +228,21 @@ class Researcher:
                     given = self._with_rows(question, notes, asked)
                     library = self.steps.answer is steps_classic.answer  # a custom step gets the notes as they were ranked, as before
                     order = reading.fenced(reading.stable_order(given, sources_last=self.cfg.answer_sources)) if library else given
-                    text = check_answer(self.steps.answer(ctx, self._laid_out(shown, hints), order))
+                    laid = self._laid_out(shown, hints)
+                    self._layout.voices = ""
+                    if conflict and not past_now and library and self._layout.moves_question():
+                        self._layout.voices = self._voices(given, order, asked)
+                    try:
+                        reply = self.steps.answer(ctx, laid, order)
+                    except PromptOverWindow:
+                        if not self._layout.voices:
+                            raise
+                        self._layout.voices = ""  # they are left out before the notes are cut
+                        reply = self.steps.answer(ctx, laid, order)
+                    text = check_answer(reply)
+                    if self._layout.voices:
+                        said = f"{self._layout.voices.count(chr(10))} sentences of the notes set out by day"
+                        ctx.decide("voices", "code", said)
                     break
                 except PromptOverWindow as over:
                     if attempt == WINDOW_TRIES:  # the question and the template alone are over the window: no call is made
@@ -331,6 +345,12 @@ class Researcher:
             said = f"{len(notes) - len(given)} of {len(notes)} notes left out, {cut} read in part: {read} of {room} characters"
             self.ctx.decide("answer_room", "code", said)
         return given
+
+    def _voices(self, notes: list[Note], order: list[Note], asked: str) -> str:
+        """`conflicts.voices` of the notes read, but the external ones; "" when the prompt has no room left: no note is cut for it."""
+        said = conflicts.voices(self._words, [n for n in notes if not n.external], self.store.raw_day)
+        room = self.cfg.effective_read_chars - PROMPT_ROOM - len(asked) - sum(map(reading.room_of, order)) - self._shrink
+        return said if len(said) + len("<notes>\n\n</notes>\n\n") <= room else ""
 
     def _laid_out(self, shown: str, hints: list[str]) -> str:
         """The question the answer's template is given: with the library's answer step (`reading.QuestionLast`), the question alone, its
