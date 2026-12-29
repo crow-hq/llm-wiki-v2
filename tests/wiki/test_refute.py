@@ -831,14 +831,17 @@ def test_4_2_open_ahead_does_not_block_on_trial_or_record_refute(
 ) -> None:
     import threading
 
-    llm_started = threading.Event()
+    llm_started, refute_started = threading.Event(), threading.Event()
     refute_released_by_llm = False
     orig_ask = classifier.ask
 
     def gated_ask(state: str, questions: dict[str, dict[str, Any]], *, op: str = "") -> dict[str, dict[str, Any]]:
         nonlocal refute_released_by_llm
         if op == REFUTE_OP:
-            refute_released_by_llm = llm_started.wait(timeout=1.0)
+            refute_started.set()
+            refute_released_by_llm = llm_started.wait(timeout=30)  # it runs out only when the answer waits for the trial
+        elif op == CONFLICT_OP:
+            refute_started.wait(timeout=30)  # a trial not started yet would be cancelled, not left running
         return orig_ask(state, questions, op=op)
 
     monkeypatch.setattr(classifier, "ask", gated_ask)
