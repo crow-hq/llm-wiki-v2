@@ -9,9 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An answer asked just after a memory was filed no longer reads it twice, as its note and as `pending:<id>`.
 - An answer no longer reads the note found first cut short with a passage of an earlier source of it and none of its latest one, so
   that a value the latest document changed was missing and the old one passed for current. Now that note is read whole, in place of
   passages ranked after its own; when it does not fit so, the answer reads what it read before.
+
+### Added
+
+- `answer_refute` (`OKF_ANSWER_REFUTE`, off by default, CROW with `answer_conflicts` on): adds one word-only search and one
+  classifier request (`ask/refute`) to each answer to test what the first note states against other notes (including notes found
+  for the statement's own words, never external or superseded notes) and another part of itself. A second, small request
+  (`ask/refute_sentences`) goes only when a text seems to rule the statement out, to quote just the sentences of it that decide.
+  With the MCP client's own models each of them is a request the client answers. When the contrast is not open and a text rules the statement out, both notes of the pair are kept among those read,
+  the statement and the text are set side by side before the question, and the answer gets a hint and weighs the notes first
+  (`researcher/answer_weigh`). With nothing to show, the answer is composed as with the option off. With it on, an answer costs
+  about a quarter more, up to two thirds more with a model that reasons at length, takes about a quarter longer, up to half, and
+  a light model may see contradictions that are not there; turn it on when a wiki often holds indirect facts in other notes that
+  can overturn a direct note.
 
 ### Changed
 

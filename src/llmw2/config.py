@@ -344,12 +344,12 @@ _TOP_LEVEL_ENV = (
     "bundle", "mode", "summarize", "max_depth", "max_top_folders", "max_steps", "max_links", "max_notes", "upload_mb", "concurrency",
     "usage_log",
     "prompts_dir", "note_chars", "note_length", "short_source", "revisions", "plan", "relate_rare_values", "answer_conflicts",
-    "answer_sources", "search_passages", "answer_reasoning", "strict_new_folders", "link_scope", "overflow_folder",
+    "answer_refute", "answer_sources", "search_passages", "answer_reasoning", "strict_new_folders", "link_scope", "overflow_folder",
     "mcp", "mcp_models", "mcp_tools", "secret_check",
 )
 # OKF_<NAME> read as on or off
 _BOOL_FIELDS = (
-    "relate_rare_values", "answer_conflicts", "answer_sources", "search_passages", "answer_reasoning",
+    "relate_rare_values", "answer_conflicts", "answer_refute", "answer_sources", "search_passages", "answer_reasoning",
     "strict_new_folders", "mcp", "secret_check",
 )
 _BOOL_ENV = {"1": True, "true": True, "yes": True, "on": True, "0": False, "false": False, "no": False, "off": False}
@@ -387,6 +387,9 @@ class WikiConfig(BaseModel):
     relate_rare_values: bool = True
     # CROW: `ask` asks the typed `ask/conflict` question and hints at disagreeing notes (OKF_ANSWER_CONFLICTS; false: 0.3.0's answer input).
     answer_conflicts: bool = True
+    # CROW, with `answer_conflicts`: `ask` also runs a second search and `ask/refute` to test whether another text rules out what the
+    # first note states, setting the two side by side before the question (OKF_ANSWER_REFUTE; false by default).
+    answer_refute: bool = False
     # `ask` reads passages of the sources of the wiki's notes (their raw copies, best by BM25 on the question), in the room of the notes
     # and in no more characters than the notes alone, laid out after the notes (OKF_ANSWER_SOURCES; false: the notes alone)
     answer_sources: bool = True

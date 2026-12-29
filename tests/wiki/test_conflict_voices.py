@@ -1,7 +1,7 @@
 # Copyright 2026 Federico Cesarini, Marco Sassarini
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""With the conflict hint, the answer also reads the closest sentences of the notes, by day, right before the question."""
+"""With the hint that accounts differ, the answer also reads the closest sentences of the notes, by day, right before the question."""
 
 from __future__ import annotations
 
@@ -12,8 +12,7 @@ import pytest
 
 from llmw2 import Wiki
 from llmw2.agents import reading
-from llmw2.agents.conflicts import EXCLUDED_HINT, VOICES_LEAD, voices
-from llmw2.agents.prompts import ANSWER_WEIGH, Prompts
+from llmw2.agents.conflicts import CONFLICT, OPEN_HINT, VOICES_LEAD, voices
 from llmw2.bundle.tree import Note
 from llmw2.config import PROMPT_ROOM
 from llmw2.errors import PromptOverWindow
@@ -36,7 +35,7 @@ def disagreeing(bundle: Path, llm: FakeLLM, classifier: FakeClassifier, p: float
     body = "Since March the revenue is booked weekly by the ledger team. " + "The rest of the ledger is unchanged. " * 3
     wiki.store.write_note(wiki.store.load(), title="Revenue ledger", summary="About the ledger.", body=body, tags=[], source=cited)
     classifier.noul_scores["retrieve_note"] = {'note titled "Revenue policy"': 0.9, 'note titled "Revenue ledger"': 0.9}
-    classifier.noul_scores["ask/conflict"] = lambda state: p
+    classifier.noul_scores["ask/conflict"] = lambda text: p if text == CONFLICT else 0.0
     llm.add(ANSWER, "Answer.")
     return wiki
 
@@ -83,7 +82,7 @@ def test_the_sentences_come_after_the_notes_and_right_before_the_question(
     prompt = answer_prompt(llm)
     block = prompt[prompt.index("</notes>") :]
     assert block.startswith(f"</notes>\n\n<notes>\n{VOICES_LEAD}\n- ")
-    assert f"</notes>\n\nQuestion: {ASKED}\n\n" in block and block.endswith(Prompts().load(ANSWER_WEIGH).strip())
+    assert block.endswith(f"</notes>\n\nQuestion: {ASKED}")
     assert '2024-03-01, Ana: [revenue-ledger.md] says "Since March the revenue is booked weekly' in block
     assert any(d.step == "voices" for d in answer.decisions)
 
@@ -132,8 +131,7 @@ def test_left_out_when_they_do_not_fit_and_no_note_is_cut_for_them(bundle: Path,
     wiki.ask(ASKED)
     whole = answer_prompt(llm)
     notes = whole[whole.index("<notes>") + len("<notes>\n") : whole.index("\n</notes>")]
-    weigh = Prompts().load(ANSWER_WEIGH).strip()
-    reserved = len(EXCLUDED_HINT) + len(weigh) + 300  # the room of the hints and the instruction, which the notes never take
+    reserved = len(OPEN_HINT) + 300  # the room of the hints, which the notes never take
     wiki.cfg.llm.read_chars = PROMPT_ROOM + len(ASKED) + reserved + len(notes) + 10
     llm.calls.clear()
 
@@ -141,7 +139,7 @@ def test_left_out_when_they_do_not_fit_and_no_note_is_cut_for_them(bundle: Path,
 
     prompt = answer_prompt(llm)
     assert VOICES_LEAD in whole and VOICES_LEAD not in prompt
-    assert notes in prompt and reading.CUT_MARK not in prompt and EXCLUDED_HINT in prompt
+    assert notes in prompt and reading.CUT_MARK not in prompt and OPEN_HINT in prompt
 
 
 def test_left_out_first_when_the_prompt_is_over_the_window(
@@ -159,7 +157,7 @@ def test_left_out_first_when_the_prompt_is_over_the_window(
 
     answer = wiki.ask(ASKED)
 
-    assert VOICES_LEAD not in answer_prompt(llm) and EXCLUDED_HINT in answer_prompt(llm)
+    assert VOICES_LEAD not in answer_prompt(llm) and OPEN_HINT in answer_prompt(llm)
     assert not any(d.step in ("voices", "answer_room") for d in answer.decisions)
 
 
@@ -167,10 +165,10 @@ def test_not_when_an_archived_version_is_read(bundle: Path, llm: FakeLLM, classi
     wiki, archived = priced_wiki(bundle, llm, classifier)
     retrieval(classifier, lambda text: 0.9)
     classifier.noul_scores["retrieve_note"] = {f'note titled "{NOTE_TITLE}"': 0.9, 'note titled "Revenue policy"': 0.9}
-    classifier.noul_scores["ask/conflict"] = lambda state: 0.9
+    classifier.noul_scores["ask/conflict"] = lambda text: 0.9 if text == CONFLICT else 0.0
     llm.add(ANSWER, "Answer.")
 
     answer = wiki.ask(QUESTION)
 
     assert archived.lstrip("/") in answer.notes
-    assert EXCLUDED_HINT in answer_prompt(llm) and VOICES_LEAD not in answer_prompt(llm)
+    assert OPEN_HINT in answer_prompt(llm) and VOICES_LEAD not in answer_prompt(llm)

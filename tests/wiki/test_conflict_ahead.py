@@ -107,6 +107,18 @@ def test_the_conflict_question_goes_out_beside_the_reordering(bundle: Path, llm:
     assert timed.ops.count(CONFLICT_OP) == 1
 
 
+def test_the_refute_question_goes_out_beside_the_reordering_too(bundle: Path, llm: FakeLLM, timed: TimedClassifier) -> None:
+    wiki = make_wiki(bundle, llm, timed)
+    wiki.cfg.answer_refute = True
+    two_notes(timed, constant(0.9))
+    llm.add(ANSWER, "Answer.")
+
+    wiki.ask(ASKED)
+
+    assert timed.times["ask/refute"][0] < timed.times[RERANK_OP][1]
+    assert timed.ops.count("ask/refute") == 1
+
+
 def test_the_state_is_on_the_notes_found_in_the_search_order(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
     wiki = make_wiki(bundle, llm, classifier)
     two_notes(classifier, constant(0.9))
@@ -137,7 +149,7 @@ def test_an_error_of_the_question_asked_ahead_gives_no_hint_as_before(bundle: Pa
 
     assert [(d.choice, d.fallback) for d in answer.decisions if d.step == "conflict"] == [("error", True)]
     assert len(threads) == 1 and threads[0].startswith("llmw2-conflict")  # it was the question asked ahead that failed
-    assert "(The notes may disagree" not in str(llm.calls[-1][1])
+    assert "rules out" not in str(llm.calls[-1][1]) and "the two things" not in str(llm.calls[-1][1])
 
 
 def test_with_the_client_s_classifier_it_is_asked_after_the_reordering(bundle: Path, llm: FakeLLM, timed: TimedClassifier) -> None:

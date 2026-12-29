@@ -380,7 +380,7 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
     call reads and how long a note may be (`effective_read_chars`, `effective_note_chars`, and `note_length` unless fixed),
     `SUMMARY_VERSION`, and `relate_rare_values`, `answer_conflicts`, `strict_new_folders` and `answer_sources` when switched off,
     the template `answer_reasoning` reads when on, in CROW that of `answer_conflicts`
-    when on and the questions about update arcs with their threshold (`agents.arcs`),
+    when on, `answer_refute` when on with it, and the questions about update arcs with their threshold (`agents.arcs`),
     `link_scope` and `overflow_folder` when set. Keys, addresses, timeouts,
     `crow.joint_match_relate`, output caps (`crow.fallback_reply_tokens`), attempts, other sizes, concurrency and logs do not change the
     decisions: not in it.
@@ -425,6 +425,8 @@ def decision_hash(steps: Steps, cfg: WikiConfig, prompts: Prompts) -> str:
         decisive["answer_reasoning"] = prompts.load(ANSWER_REASON)
     if cfg.mode == "crow" and cfg.answer_conflicts:
         decisive["answer_weigh"] = prompts.load(ANSWER_WEIGH)
+        if cfg.answer_refute:
+            decisive["answer_refute"] = True
     if cfg.mode == "crow":  # the update arcs CROW's match asks about: the questions, the threshold and the start of the document read
         decisive["updates"] = {"prompt": prompts.load(UPDATE), "tau": arcs.TAU, "source_chars": arcs.SOURCE_CHARS}
     if cfg.link_scope != "wiki":

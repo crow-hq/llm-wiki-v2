@@ -19,6 +19,7 @@ import pytest
 from llmw2 import Wiki
 from llmw2.agents.researcher import Researcher
 from tests.wiki.fakes import FakeClassifier, FakeLLM
+from tests.wiki.test_remember import make
 from tests.wiki.test_researcher_classic import NAVIGATE
 from tests.wiki.test_researcher_classic import make_wiki as classic_wiki
 from tests.wiki.test_researcher_crow import ANSWER, answer_prompt, make_wiki
@@ -96,4 +97,58 @@ def test_an_answer_reads_an_entry_as_long_as_a_note_may_be(bundle: Path, llm: Fa
     assert answer.citations == [path]
     assert len(answer_prompt(llm)) < wiki.cfg.effective_read_chars < len(body)
     assert wiki.read_note(path).body == body  # `read_note` gives it whole
+    wiki.close()
+
+
+def filed(bundle: Path, wiki: Wiki, *texts: str, fields: dict[str, Any] | None = None) -> list[str]:
+    """Each text remembered by `wiki` and filed, by a second wiki on the same folder, in a note the search index does not have yet."""
+    wiki._stop_filer()
+    receipts = [wiki.remember(text, key=f"k{i}-{text}", fields=fields) for i, text in enumerate(texts)]
+    other, _ = make(bundle)
+    other.drain(60)
+    other.close()
+    return [f"pending:{r.id}" for r in receipts]
+
+
+@pytest.mark.parametrize("where", [None, {"area": "zoo"}])
+def test_a_memory_just_filed_is_read_once(bundle: Path, llm: FakeLLM, classifier: FakeClassifier, where: dict[str, Any] | None) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    texts = [ZEBRA, "topic: okapi-1\nThe okapi keeps code OK-1202.", "topic: tapir-1\nThe tapir keeps code TP-3303."]
+    waiting = filed(bundle, wiki, *texts, fields={"area": "zoo"})
+    llm.add(ANSWER, "ZB-7781 [zebra/about-zebra-1.md].")
+
+    answer = wiki.ask("Which codes do the zebra, the okapi and the tapir keep?", where)
+
+    assert answer.citations == ["zebra/about-zebra-1.md"]
+
+    assert not set(waiting) & set(answer.notes)
+    assert sum("about-" in path for path in answer.notes) == 3
+    assert len(answer.notes) == len(set(answer.notes))
+    for code in ("ZB-7781", "OK-1202", "TP-3303"):
+        assert answer_prompt(llm).count(code) == 1
+    wiki.close()
+
+
+def test_a_memory_merged_in_a_note_is_read_as_that_note(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    filed(bundle, wiki, ZEBRA)
+    (waiting,) = filed(bundle, wiki, "topic: zebra-1\nThe zebra also keeps code ZC-9090.")
+    llm.add(ANSWER, "Codes.")
+
+    answer = wiki.ask(ASKED)
+
+    assert waiting not in answer.notes and sum("zebra" in path for path in answer.notes) == 1
+    assert answer_prompt(llm).count("ZC-9090") == 1
+    wiki.close()
+
+
+def test_an_entry_whose_note_the_search_does_not_find_is_still_read(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    (waiting,) = filed(bundle, wiki, ZEBRA)
+    path = queued(wiki)  # not filed: no note of it
+    llm.add(ANSWER, "Codes.")
+
+    answer = wiki.ask(ASKED)
+
+    assert path in answer.notes and waiting not in answer.notes
     wiki.close()

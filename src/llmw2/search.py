@@ -563,6 +563,8 @@ class NoteSearch:
         pending: Sequence[Pending] | Callable[[bool], Sequence[Pending]] = (),
         began: int | None = None,
         allow: Callable[[str], bool] | None = None,
+        *,
+        words_only: bool = False,
     ) -> Found:
         """The best `k` notes of the wiki (those `where` keeps, if given: a filter on `fields`) as (path, title, summary), from the
         index on disk. While the index is being built (`_building`) they come from what its lots committed so far, with the notes this
@@ -585,7 +587,7 @@ class NoteSearch:
         joined and cut to `k`; their words still count in the scores."""
         began = time.monotonic_ns() if began is None else began
         with self._lock, self.index.looked():  # one look at the index's file for the whole search
-            return self._find(store, query, k, where, pending, began, allow)
+            return self._find(store, query, k, where, pending, began, allow, words_only=words_only)
 
     def indexed(self, rels: Sequence[str]) -> set[str]:
         """Which of `rels` the index file holds (none while there is no index file); while the file is being built, also those this
@@ -773,6 +775,8 @@ class NoteSearch:
         pending: Sequence[Pending] | Callable[[bool], Sequence[Pending]],
         began: int,
         allow: Callable[[str], bool] | None,
+        *,
+        words_only: bool = False,
     ) -> Found:
         self._root = store.root
         exact = exact_expressions(query)
@@ -783,11 +787,12 @@ class NoteSearch:
         with self._recent_lock:
             recent = dict(self._recent or {}) if building else {}
 
+        use_embedder = self.embedder is not None and not words_only
         pool = max(k, EXACT_POOL)
-        if self.embedder is not None and self.fusion == "rrf":  # the fusion reads further down the list by words
+        if use_embedder and self.fusion == "rrf":  # the fusion reads further down the list by words
             pool = max(pool, RRF_DEPTH)
         # with `allow`, the notes wanted of the list by words: the pool only when an embedder or an exact expression reads that far
-        wanted = pool if self.embedder is not None or exact else k
+        wanted = pool if use_embedder or exact else k
 
         # one run: a damaged file found by a step starts them all again
         def words() -> tuple[list[tuple[str, float]], list[float], dict[str, str], list[str], list[Pending]]:
@@ -818,7 +823,7 @@ class NoteSearch:
                     ranked = kept
                     break
                 depth *= 8
-            if self.embedder is None:
+            if not use_embedder:
                 return ranked, others, index.hashes([rel for rel, _ in ranked]) if exact else {}, [], extra
             hashes = index.hashes()
             for rel in shadow:
@@ -828,7 +833,7 @@ class NoteSearch:
         ranked, others, hashes, rels, extra = index.run(words, reading=True)
         by_words = [rel for rel, _ in ranked]
         by_meaning: list[str] = []
-        if self.embedder is not None and rels:  # out of the index's lock: a writer does not wait for the embedder
+        if use_embedder and rels:  # out of the index's lock: a writer does not wait for the embedder
             by_meaning = self._by_meaning(
                 query,
                 rels,
