@@ -128,8 +128,10 @@ def test_the_sentences_that_decide_are_quoted_in_the_order_of_the_text() -> None
     sentences = [f"Sentence number {i} of the text." for i in range(14)]
     got = sifting(ASKED, refuted("Too short. " + " ".join(sentences)))
 
-    assert got is not None and got.sentences == sentences[:12]
-    assert got.state.startswith(f"Question: {ASKED}\n\nThe statement:\n{STATED}\n\nThe text:\n1. {sentences[0]}\n2. ")
+    assert got is not None and got.sentences == [f"Too short. {sentences[0]}", *sentences[1:11], " ".join(sentences[11:])]
+    assert got.state.startswith(
+        f"Question: {ASKED}\n\nThe statement:\n{STATED}\n\nThe text:\n1. Too short. {sentences[0]}\n2. "
+    )
     assert len(got.questions) == 12
     scores = dict.fromkeys(got.questions, 0.0) | {"s1": 0.5, "s3": 0.3, "s5": 0.9, "s7": 0.6}
     assert got.judge(scores).text == " ".join(sentences[i] for i in (1, 5, 7))
@@ -177,7 +179,12 @@ def test_only_the_sentence_that_decides_is_set_beside_the_statement(
 
     wiki.ask(ASKED)
 
-    assert [op for op in classifier.ops if op.startswith("ask/")] == [CONFLICT_OP, REFUTE_OP, SENTENCES_OP]
+    ops = [op for op in classifier.ops if op.startswith("ask/")]
+    if ahead:
+        assert sorted(ops) == sorted([CONFLICT_OP, REFUTE_OP, SENTENCES_OP])
+        assert ops.index(REFUTE_OP) < ops.index(SENTENCES_OP)
+    else:
+        assert ops == [CONFLICT_OP, REFUTE_OP, SENTENCES_OP]
     assert f'- [marlow.md] tells: "{RULES_OUT}"' in answer_prompt(llm)
     assert REFUTED_HINT in answer_prompt(llm)
 
@@ -479,38 +486,57 @@ def test_1_2_background_futures_awaited_when_select_raises(
     bundle: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import threading
-    import time
 
+    from llmw2.agents import researcher as researcher_mod
     from llmw2.agents import steps_crow
 
-    done = threading.Event()
-    started = threading.Event()
+    started, conflict_done, release, done = (threading.Event() for _ in range(4))
     orig_ask = classifier.ask
 
     def slow_ask(state: str, questions: dict[str, dict[str, Any]], *, op: str = "") -> dict[str, dict[str, Any]]:
         if op == REFUTE_OP:
             started.set()
-            time.sleep(0.15)
+            release.wait(timeout=30)
             try:
                 return orig_ask(state, questions, op=op)
             finally:
                 done.set()
-        return orig_ask(state, questions, op=op)
+        try:
+            return orig_ask(state, questions, op=op)
+        finally:
+            if op == CONFLICT_OP:
+                conflict_done.set()
 
     monkeypatch.setattr(classifier, "ask", slow_ask)
 
     def boom(ctx: Any, notes: list[Note], question: str) -> list[Note]:
-        started.wait(timeout=2.0)
+        assert started.wait(timeout=30)
+        assert conflict_done.wait(timeout=30)
         raise RuntimeError("rerank failed")
 
+    orig_wait = researcher_mod.wait_futures
+
+    def spy_wait(fs: Any, *args: Any, **kwargs: Any) -> Any:
+        if fs:
+            release.set()
+        return orig_wait(fs, *args, **kwargs)
+
     monkeypatch.setattr(steps_crow, "_reordered", boom)
+    monkeypatch.setattr(researcher_mod, "wait_futures", spy_wait)
     wiki = heater_wiki(bundle, llm, classifier)
 
-    with pytest.raises(RuntimeError, match="rerank failed"):
-        wiki.ask(ASKED)
+    finished_before_exit = False
+    try:
+        with pytest.raises(RuntimeError, match="rerank failed"):
+            wiki.ask(ASKED)
+        finished_before_exit = done.is_set()
+    finally:
+        started.set()
+        conflict_done.set()
+        release.set()
 
     assert started.is_set()
-    assert done.is_set()
+    assert finished_before_exit
 
 
 @pytest.mark.parametrize("ahead", [True, False])
@@ -837,12 +863,17 @@ def test_4_2_open_ahead_does_not_block_on_trial_or_record_refute(
 
     def gated_ask(state: str, questions: dict[str, dict[str, Any]], *, op: str = "") -> dict[str, dict[str, Any]]:
         nonlocal refute_released_by_llm
-        if op == REFUTE_OP:
+        try:
+            if op == REFUTE_OP:
+                refute_started.set()
+                refute_released_by_llm = llm_started.wait(timeout=30)  # it runs out only when the answer waits for the trial
+            elif op == CONFLICT_OP:
+                refute_started.wait(timeout=30)  # a trial not started yet would be cancelled, not left running
+            return orig_ask(state, questions, op=op)
+        except BaseException:
+            llm_started.set()
             refute_started.set()
-            refute_released_by_llm = llm_started.wait(timeout=30)  # it runs out only when the answer waits for the trial
-        elif op == CONFLICT_OP:
-            refute_started.wait(timeout=30)  # a trial not started yet would be cancelled, not left running
-        return orig_ask(state, questions, op=op)
+            raise
 
     monkeypatch.setattr(classifier, "ask", gated_ask)
     orig_chat = llm.chat
@@ -856,7 +887,11 @@ def test_4_2_open_ahead_does_not_block_on_trial_or_record_refute(
     classifier.noul_scores[CONFLICT_OP] = both(0.9, 0.0)
     llm.add(ANSWER, "Answer.")
 
-    answer = wiki.ask(ASKED)
+    try:
+        answer = wiki.ask(ASKED)
+    finally:
+        llm_started.set()
+        refute_started.set()
 
     assert refute_released_by_llm
     assert not any(d.step == "refute" for d in answer.decisions)
@@ -1022,3 +1057,368 @@ def test_an_excluded_contrast_with_a_refutation_shows_the_two_texts(
 
     prompt = answer_prompt(llm)
     assert REFUTED_HINT in prompt and SIDES_LEAD in prompt and EXCLUDED_HINT not in prompt
+
+
+# -- one note found, room, window, headings and short sentences ----------------------------------------------------
+
+
+def test_one_note_found_runs_trial_and_reads_refuting_note(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier
+) -> None:
+    wiki = make_wiki(bundle, llm, classifier, k=2)
+    wiki.cfg.answer_refute = True
+    # Only Heater shares words with ASKED; Supplier shares "Marlow" with Heater's statement, not with ASKED
+    supplier_body = "Marlow sold no equipment to anybody this year."
+    for title, body in (("Heater", STATED), ("Supplier", supplier_body)):
+        wiki.store.write_note(
+            wiki.store.load(),
+            title=title,
+            summary=f"About {title}.",
+            body=body,
+            tags=[],
+            source={"resource": "https://example.com", "title": title},
+        )
+    classifier.noul_scores[REFUTE_OP] = refuting(0.9)
+    llm.add(ANSWER, "Answer.")
+
+    answer = wiki.ask(ASKED)
+
+    prompt = answer_prompt(llm)
+    assert REFUTE_OP in classifier.ops
+    assert CONFLICT_OP not in classifier.ops
+    assert answer.notes == ["heater.md", "supplier.md"]
+    assert supplier_body in prompt and SIDES_LEAD in prompt and REFUTED_HINT in prompt
+
+
+@pytest.mark.parametrize(
+    ("conflict_score", "refute_score", "expect_refute", "expect_supplier", "expect_choice"),
+    [
+        (constant(0.9), constant(0.0), True, False, "none"),
+        (down, refuting(0.9), False, False, "error"),
+        (constant(0.9), refuting(0.9), True, True, "excluded"),
+    ],
+    ids=["merged_no_refute", "merged_conflict_error", "merged_refuted"],
+)
+def test_one_merged_note_found_conditions(
+    bundle: Path,
+    llm: FakeLLM,
+    classifier: FakeClassifier,
+    conflict_score: Callable[[str], float],
+    refute_score: Callable[[str], float],
+    expect_refute: bool,
+    expect_supplier: bool,
+    expect_choice: str,
+) -> None:
+    wiki = make_wiki(bundle, llm, classifier, k=2)
+    wiki.cfg.answer_refute = True
+    store = wiki.store
+    body = f"{STATED}\n\n## Later\n\nStill waiting for delivery."
+    note = store.write_note(
+        store.load(),
+        title="Heater",
+        summary="About Heater.",
+        body=body,
+        tags=[],
+        source={"resource": "https://example.com/1", "title": "H1"},
+    )
+    store.update_note(
+        note,
+        title="Heater",
+        summary="About Heater.",
+        body=body,
+        tags=[],
+        source={"resource": "https://example.com/2", "title": "H2"},
+    )
+    store.write_note(
+        store.load(),
+        title="Supplier",
+        summary="About Supplier.",
+        body="Marlow sold no equipment to anybody this year.",
+        tags=[],
+        source={"resource": "https://example.com/s", "title": "Supplier"},
+    )
+    classifier.noul_scores[CONFLICT_OP] = conflict_score
+    classifier.noul_scores[REFUTE_OP] = refute_score
+    llm.add(ANSWER, "Answer.")
+
+    answer = wiki.ask(ASKED)
+
+    assert (REFUTE_OP in classifier.ops) == expect_refute
+    assert ("supplier.md" in answer.notes) == expect_supplier
+    assert next(d for d in answer.decisions if d.step == "conflict").choice == expect_choice
+
+
+def test_prompt_over_window_after_pair_left_out_shrinks_room_strictly(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wiki = heater_wiki(bundle, llm, classifier, score=0.08)  # REFUTED_UNSURE_HINT (~753 chars) makes _extra large
+    filler = "The greenhouse heater installation report was reviewed carefully by the office. " * 32
+    for title in ("Report one", "Report two"):
+        wiki.store.write_note(
+            wiki.store.load(),
+            title=title,
+            summary=f"{title}.",
+            body=filler,
+            tags=[],
+            source={"resource": "https://example.com/r", "title": title},
+        )
+        classifier.noul_scores["retrieve_note"][f'note titled "{title}"'] = 0.9
+    wiki.cfg.llm.read_chars = PROMPT_ROOM + 4_500
+    researcher = wiki.researcher()
+    rooms: list[int] = []
+    prompts: list[str] = []
+    chat = llm.chat
+
+    def fail_three(messages: list[dict[str, str]], **kwargs: Any) -> str:
+        prompts.append(messages[-1]["content"])
+        if len(prompts) <= 3:
+            raise PromptOverWindow(10)
+        return chat(messages, **kwargs)
+
+    orig_within = researcher._within_room
+
+    def spy_within(question: str, notes: list[Note], more: int = 0) -> list[Note]:
+        rooms.append(researcher._room(question, more))
+        return orig_within(question, notes, more)
+
+    monkeypatch.setattr(llm, "chat", fail_three)
+    monkeypatch.setattr(researcher, "_within_room", spy_within)
+    llm.add(ANSWER, "Answer.")
+
+    answer = researcher.ask(ASKED)
+
+    assert answer.text == "Answer." and len(prompts) == 4
+    assert SIDES_LEAD in prompts[0] and SIDES_LEAD not in prompts[1]
+    assert len(prompts[1]) < len(prompts[0])
+    assert len(prompts[3]) <= len(prompts[2]) <= len(prompts[1])
+    # Room never grows after PromptOverWindow and shrinks strictly on each new attempt
+    assert rooms[1] == rooms[2] > rooms[3] > rooms[4]
+
+
+@pytest.mark.parametrize("reason", ["open", "conflict_error", "select_raises"])
+def test_refute_sentences_not_sent_when_aborted_during_refute(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    import threading
+
+    from llmw2.agents import researcher as researcher_mod
+    from llmw2.agents import steps_crow
+
+    refute_running, release_refute = threading.Event(), threading.Event()
+    orig_ask = classifier.ask
+
+    def gated_ask(state: str, questions: dict[str, dict[str, Any]], *, op: str = "") -> dict[str, dict[str, Any]]:
+        if op == REFUTE_OP:
+            refute_running.set()
+            release_refute.wait(timeout=30)
+        elif op == CONFLICT_OP and reason in ("open", "conflict_error"):
+            refute_running.wait(timeout=30)
+        return orig_ask(state, questions, op=op)
+
+    monkeypatch.setattr(classifier, "ask", gated_ask)
+    wiki = sentences_wiki(bundle, llm, classifier, ahead=True)
+    if reason == "open":
+        classifier.noul_scores[CONFLICT_OP] = both(0.9, 0.0)
+    elif reason == "conflict_error":
+        classifier.noul_scores[CONFLICT_OP] = down
+
+    if reason == "select_raises":
+        def boom(ctx: Any, notes: list[Note], question: str) -> list[Note]:
+            refute_running.wait(timeout=30)
+            raise RuntimeError("rerank failed")
+
+        orig_wait = researcher_mod.wait_futures
+
+        def spy_wait(fs: Any, *args: Any, **kwargs: Any) -> Any:
+            release_refute.set()
+            return orig_wait(fs, *args, **kwargs)
+
+        monkeypatch.setattr(steps_crow, "_reordered", boom)
+        monkeypatch.setattr(researcher_mod, "wait_futures", spy_wait)
+    else:
+        orig_chat = llm.chat
+
+        def release_on_chat(messages: list[dict[str, str]], **kwargs: Any) -> str:
+            release_refute.set()
+            return orig_chat(messages, **kwargs)
+
+        monkeypatch.setattr(llm, "chat", release_on_chat)
+
+    try:
+        if reason == "select_raises":
+            with pytest.raises(RuntimeError, match="rerank failed"):
+                wiki.ask(ASKED)
+        else:
+            wiki.ask(ASKED)
+    finally:
+        refute_running.set()
+        release_refute.set()
+
+    assert REFUTE_OP in classifier.ops
+    assert SENTENCES_OP not in classifier.ops
+
+
+def test_trial_leaves_heading_lines_out_of_rest_so_sentence_fallback_works() -> None:
+    single = make_note(
+        "Heater",
+        f"## Greenhouse Heater\n\n{STATED} The greenhouse roof was repaired in May. "
+        f"The greenhouse door was painted in June. {RULES_OUT}",
+    )
+    got_single = trial(ASKED, [single], None)
+
+    assert got_single is not None
+    assert got_single.texts[-1][2] is True
+    assert RULES_OUT in got_single.texts[-1][1]
+    assert "## Greenhouse Heater" not in got_single.texts[-1][1]
+
+    only_headings = make_note("Heater", f"# Summary\n\n{STATED}\n\n## Details\n\n{RULES_OUT}")
+    assert trial(ASKED, [only_headings], None) is None
+
+    multi = make_note(
+        "Heater",
+        f"# Summary\n\n{STATED} The greenhouse roof was repaired in May. "
+        f"The greenhouse door was painted in June.\n\n## Details\n\n{RULES_OUT}",
+    )
+    got_multi = trial(ASKED, [multi], None)
+
+    assert got_multi is not None
+    assert got_multi.texts[-1][1] == RULES_OUT
+
+
+def test_sifting_loses_no_text_on_short_pieces_and_extra_sentences() -> None:
+    s0 = "The shop of Marlow has a green door."
+    s1 = "Marlow sold no greenhouse heater to anybody this year."
+    got_mid = sifting(ASKED, refuted(f"{s0} No. {s1}"))
+    assert got_mid is not None and got_mid.sentences == [f"{s0} No.", s1]
+
+    got_end = sifting(ASKED, refuted(f"{s0} {s1} Yes."))
+    assert got_end is not None and got_end.sentences == [s0, f"{s1} Yes."]
+
+    got_exact = sifting(ASKED, refuted(f"{s0} Exactly 12!. {s1}"))
+    assert got_exact is not None and got_exact.sentences == [f"{s0} Exactly 12!.", s1]
+
+    many = [f"Sentence number {i} of the text." for i in range(15)]
+    got_many = sifting(ASKED, refuted(" ".join(many)))
+    assert got_many is not None and len(got_many.sentences) == 12
+    assert got_many.sentences[-1] == " ".join(many[11:])
+    assert " ".join(got_many.sentences) == " ".join(many)
+
+
+@pytest.mark.parametrize("how", ["fitting", "over_window"])
+def test_pair_not_shown_due_to_room_keeps_option_off_notes_and_records_refute(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    wiki = heater_wiki(bundle, llm, classifier)
+    wiki.cfg.crow.k = 2
+    filler = "The greenhouse heater schedule was checked carefully by the office. " * 25
+    wiki.store.write_note(
+        wiki.store.load(),
+        title="Schedule",
+        summary="Schedule.",
+        body=filler,
+        tags=[],
+        source={"resource": "https://example.com/s", "title": "Schedule"},
+    )
+    # Give Marlow a changed_by update to confirm it is not read when Marlow is dropped
+    update = wiki.store.write_note(
+        wiki.store.load(),
+        title="Marlow follow-up",
+        summary="Follow-up.",
+        body="Later note about Marlow.",
+        tags=[],
+        source={"resource": "https://example.com/u", "title": "Marlow follow-up"},
+    )
+    from llmw2.bundle.document import OKFDocument
+
+    marlow = wiki.store.note_at("marlow.md")
+    assert marlow is not None
+    # Long enough that side_by_side (> 400 chars) exceeds the headroom left by _room (~310 chars) while notes fit whole
+    marlow_body = RULES_OUT + " " + "Warehouse ledger confirmation from Marlow office. " * 7
+    fm = {**marlow.frontmatter, "changed_by": [{"note": update.rel, "type": "amends", "title": update.title, "on": "2025-02-01"}]}
+    marlow.path.write_text(OKFDocument(fm, marlow_body).serialize(), encoding="utf-8")
+    # Rerank selects [heater.md, schedule.md], leaving marlow.md out of the base selection
+    classifier.noul_scores["retrieve_note"] = {'note titled "Schedule"': 0.99, 'note titled "Marlow"': 0.01}
+    # Score only Marlow's text so marlow.md (not schedule.md) is the refuting note
+    orig_ask = classifier.ask
+
+    def score_marlow(state: str, questions: dict[str, dict[str, Any]], *, op: str = "") -> dict[str, dict[str, Any]]:
+        if op == REFUTE_OP:
+            at = next(line for line in state.splitlines() if line.startswith("### Text ") and line.endswith(": Marlow"))
+            num = at.removeprefix("### Text ").split(":")[0]
+            classifier.noul_scores[REFUTE_OP] = lambda text: 0.9 if text.startswith(f"Text {num},") else 0.0
+        return orig_ask(state, questions, op=op)
+
+    monkeypatch.setattr(classifier, "ask", score_marlow)
+
+    if how == "fitting":
+        llm.add(ANSWER, "Answer.")
+        wiki.ask(ASKED)
+        whole = answer_prompt(llm)
+        notes_block = whole[whole.index("<notes>") + len("<notes>\n") : whole.index("\n</notes>")]
+        weigh = Prompts().load(ANSWER_WEIGH).strip()
+        wiki.cfg.llm.read_chars = PROMPT_ROOM + len(ASKED) + len(REFUTED_HINT) + len(weigh) + 300 + len(notes_block) + 10
+        llm.calls.clear()
+    else:
+        over_window(llm, monkeypatch, lambda p: SIDES_LEAD in p)
+
+    wiki.cfg.answer_refute = False
+    llm.add(ANSWER, "Answer.")
+    off = wiki.ask(ASKED)
+    off_prompt = answer_prompt(llm)
+
+    llm.calls.clear()
+    wiki.cfg.answer_refute = True
+    llm.add(ANSWER, "Answer.")
+    on = wiki.ask(ASKED)
+    on_prompt = answer_prompt(llm)
+
+    assert on.notes == off.notes
+    assert "marlow.md" not in on.notes and update.rel not in on.notes
+    assert on_prompt == off_prompt
+    assert [d.choice for d in on.decisions if d.step == "refute"] == ["marlow.md"]
+    assert not any(d.step == "updates" for d in on.decisions)
+
+
+@pytest.mark.parametrize("how", ["fitting", "over_window"])
+def test_no_room_with_excluded_conflict_matches_option_off(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    wiki = heater_wiki(bundle, llm, classifier)
+    classifier.noul_scores[CONFLICT_OP] = constant(0.9)
+    long = "The greenhouse heater was bought " + "after one more check " * 30 + "at the end."
+    for title in ("Long one", "Long two"):
+        wiki.store.write_note(
+            wiki.store.load(),
+            title=title,
+            summary="Long.",
+            body=long,
+            tags=[],
+            source={"resource": "https://example.com", "title": title},
+        )
+        classifier.noul_scores["retrieve_note"][f'note titled "{title}"'] = 0.9
+
+    if how == "fitting":
+        llm.add(ANSWER, "Answer.")
+        wiki.ask(ASKED)
+        whole = answer_prompt(llm)
+        notes_block = whole[whole.index("<notes>") + len("<notes>\n") : whole.index("\n</notes>")]
+        weigh = Prompts().load(ANSWER_WEIGH).strip()
+        wiki.cfg.llm.read_chars = PROMPT_ROOM + len(ASKED) + len(REFUTED_HINT) + len(weigh) + 300 + len(notes_block) + 10
+        llm.calls.clear()
+    else:
+        over_window(llm, monkeypatch, lambda p: SIDES_LEAD in p)
+
+    wiki.cfg.answer_refute = False
+    llm.add(ANSWER, "Answer.")
+    off = wiki.ask(ASKED)
+    off_prompt = answer_prompt(llm)
+
+    llm.calls.clear()
+    wiki.cfg.answer_refute = True
+    llm.add(ANSWER, "Answer.")
+    on = wiki.ask(ASKED)
+    on_prompt = answer_prompt(llm)
+
+    assert EXCLUDED_HINT in on_prompt and WEIGH in on_prompt
+    assert REFUTED_HINT not in on_prompt and SIDES_LEAD not in on_prompt
+    assert on_prompt == off_prompt and on.notes == off.notes

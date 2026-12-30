@@ -29,18 +29,22 @@ RERANK_OP = "retrieve_note"
 
 
 class TimedClassifier(FakeClassifier):
-    """A FakeClassifier whose reordering takes `delay` seconds, and that keeps when each call started and ended."""
+    """A FakeClassifier that keeps when each call started and ended, and can hold `RERANK_OP` until an ahead op starts."""
 
-    def __init__(self, *args: Any, delay: float = 0.3, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, wait_for: str | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.delay = delay
+        self.wait_for = wait_for
+        self.ahead_started = threading.Event()
+        self.started_during_rerank = False
         self.times: dict[str, tuple[float, float]] = {}
         self._lock = threading.Lock()
 
     def ask(self, state: str, questions: dict[str, dict[str, Any]], *, op: str = "") -> dict[str, dict[str, Any]]:
+        if op == self.wait_for:
+            self.ahead_started.set()
+        elif op == RERANK_OP and self.wait_for is not None:
+            self.started_during_rerank = self.ahead_started.wait(timeout=30)
         start = time.monotonic()
-        if op == RERANK_OP:
-            time.sleep(self.delay)
         with self._lock:
             out = super().ask(state, questions, op=op)
         with self._lock:
@@ -95,28 +99,35 @@ def test_ahead_chars_is_the_first_block_and_the_mean_of_the_others() -> None:
 # -- the Researcher ------------------------------------------------------------------------------------------------
 
 
-def test_the_conflict_question_goes_out_beside_the_reordering(bundle: Path, llm: FakeLLM, timed: TimedClassifier) -> None:
-    wiki = make_wiki(bundle, llm, timed)
-    two_notes(timed, constant(0.9))
+def test_the_conflict_question_goes_out_beside_the_reordering(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    gated = TimedClassifier(classifier.usage, wait_for=CONFLICT_OP)
+    wiki = make_wiki(bundle, llm, gated)
+    two_notes(gated, constant(0.9))
     llm.add(ANSWER, "Answer.")
 
-    wiki.ask(ASKED)
+    try:
+        wiki.ask(ASKED)
+    finally:
+        gated.ahead_started.set()
 
-    rerank, conflict = timed.times[RERANK_OP], timed.times[CONFLICT_OP]
-    assert conflict[0] < rerank[1]  # asked while the reordering was still out
-    assert timed.ops.count(CONFLICT_OP) == 1
+    assert gated.started_during_rerank  # asked while the reordering was still out
+    assert gated.ops.count(CONFLICT_OP) == 1
 
 
-def test_the_refute_question_goes_out_beside_the_reordering_too(bundle: Path, llm: FakeLLM, timed: TimedClassifier) -> None:
-    wiki = make_wiki(bundle, llm, timed)
+def test_the_refute_question_goes_out_beside_the_reordering_too(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    gated = TimedClassifier(classifier.usage, wait_for="ask/refute")
+    wiki = make_wiki(bundle, llm, gated)
     wiki.cfg.answer_refute = True
-    two_notes(timed, constant(0.9))
+    two_notes(gated, constant(0.9))
     llm.add(ANSWER, "Answer.")
 
-    wiki.ask(ASKED)
+    try:
+        wiki.ask(ASKED)
+    finally:
+        gated.ahead_started.set()
 
-    assert timed.times["ask/refute"][0] < timed.times[RERANK_OP][1]
-    assert timed.ops.count("ask/refute") == 1
+    assert gated.started_during_rerank
+    assert gated.ops.count("ask/refute") == 1
 
 
 def test_the_state_is_on_the_notes_found_in_the_search_order(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:

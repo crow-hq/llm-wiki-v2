@@ -152,3 +152,89 @@ def test_an_entry_whose_note_the_search_does_not_find_is_still_read(bundle: Path
 
     assert path in answer.notes and waiting not in answer.notes
     wiki.close()
+
+
+def test_filed_memory_keeps_word_slot_and_only_retries_on_doubles(
+    bundle: Path, tmp_path: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from llmw2 import WikiConfig
+    from llmw2.config import EmbedderConfig
+    from tests.wiki.test_search import Embedder
+
+    embedder = Embedder({"alpha": [1.0, 0.0, 0.0], "bicycle": [0.0, 0.0, 1.0], "quartz": [0.0, 1.0, 0.0]})
+    cfg = WikiConfig(bundle=bundle, mode="crow", embedder=EmbedderConfig(fusion="slots"))
+    cfg.crow.rerank = False
+    cfg.crow.k = 16
+    wiki = Wiki(cfg, llm=llm, classifier=classifier, embedder=embedder)
+    wiki.init()
+    for i in range(18):
+        wiki.store.write_note(
+            wiki.store.load(),
+            title=f"Alpha {i}",
+            summary=f"Alpha {i}.",
+            body=f"Alpha topic number {i}.",
+            tags=[],
+            source={"resource": f"https://example.com/{i}", "title": f"Alpha {i}"},
+        )
+    # Orthogonal vector to query ("alpha"), but matches the exact word "quartz"
+    wiki.store.write_note(
+        wiki.store.load(),
+        title="Quartz note",
+        summary="Quartz note.",
+        body="Quartz crystal details.",
+        tags=[],
+        source={"resource": "https://example.com/q", "title": "Quartz note"},
+    )
+    # Unrelated memory just filed so _filed_in(pending) is non-empty, with no double in top 16
+    filed(bundle, wiki, "topic: bicycle-1\nBicycle tires and chains.")
+    asked_ks: list[int] = []
+    orig_find = wiki._search.find
+
+    def spy_find(store: Any, query: str, k: int, *args: Any, **kwargs: Any) -> Any:
+        asked_ks.append(k)
+        return orig_find(store, query, k, *args, **kwargs)
+
+    monkeypatch.setattr(wiki._search, "find", spy_find)
+    llm.add(ANSWER, "Answer.")
+
+    answer = wiki.ask("alpha quartz")
+
+    assert "quartz-note.md" in answer.notes
+    assert asked_ks == [16]
+    wiki.close()
+
+    # When _once really removes a double, it asks again for k + d
+    bundle2 = tmp_path / "wiki2"
+    embedder2 = Embedder({"gamma": [1.0, 0.0, 0.0], "alpha": [0.9, 0.4, 0.0]})
+    cfg2 = WikiConfig(bundle=bundle2, mode="crow", embedder=EmbedderConfig(fusion="slots"))
+    cfg2.crow.rerank = False
+    cfg2.crow.k = 16
+    wiki2 = Wiki(cfg2, llm=llm, classifier=classifier, embedder=embedder2)
+    wiki2.init()
+    for i in range(18):
+        wiki2.store.write_note(
+            wiki2.store.load(),
+            title=f"Alpha {i}",
+            summary=f"Alpha {i}.",
+            body=f"Alpha topic number {i}.",
+            tags=[],
+            source={"resource": f"https://example.com/{i}", "title": f"Alpha {i}"},
+        )
+    filed(bundle2, wiki2, "topic: alpha-99\nAlpha gamma extra memory.")
+    asked_ks2: list[int] = []
+    orig_find2 = wiki2._search.find
+
+    def spy_find2(store: Any, query: str, k: int, *args: Any, **kwargs: Any) -> Any:
+        asked_ks2.append(k)
+        return orig_find2(store, query, k, *args, **kwargs)
+
+    monkeypatch.setattr(wiki2._search, "find", spy_find2)
+    llm.add(ANSWER, "Answer.")
+
+    answer2 = wiki2.ask("alpha gamma")
+
+    assert asked_ks2 == [16, 17]
+    assert len(answer2.notes) == 16
+    assert "alpha/about-alpha-99.md" in answer2.notes
+    assert not any(p.startswith("pending:") for p in answer2.notes)
+    wiki2.close()

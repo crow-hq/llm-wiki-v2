@@ -248,22 +248,25 @@ and check on held-out questions, and again when the classifier version changes o
   a section that is not given (not with an answer step of your own, nor when archived versions are read); a reply with nothing but
   that section is asked once more without the instruction. `answer_conflicts = false` (`OKF_ANSWER_CONFLICTS`) skips the
   questions and the hints (leaving the answer prompt unchanged).
-  With `answer_refute = true` (`OKF_ANSWER_REFUTE`, off by default, and active only when `answer_conflicts` is on), each answer
-  adds one word-only search and one classifier request (`ask/refute`, sent beside `ask/conflict` while the notes are reordered,
-  or after selection when it cannot go out ahead). The statement is the three sentences of the first non-external note that share
+  With `answer_refute = true` (`OKF_ANSWER_REFUTE`, off by default, and active only when `answer_conflicts` is on), an answer
+  adds one word-only search and one classifier request (`ask/refute`) when there is a note to test and the prompt can show the
+  pair: sent beside `ask/conflict` while the notes are reordered, without knowing yet whether the contrast is open, or after
+  selection when it cannot go out ahead. With the option on, `ask/conflict` is also asked of a single note made of more sources,
+  so that note can get `OPEN_HINT`. The statement is at most three sentences of the first non-external note that share
   most words with the question (table headers left out). Set against it are the other first non-external notes, up to four more
   found by a word-only search for the statement's words (no embedder call), and another part of the first note. External notes
   and superseded notes never refute anything (and external notes are never the statement). When a text scores above the threshold
-  and is more than one sentence, a second, small request (`ask/refute_sentences`) asks about its sentences one by one, and only
-  those that decide are quoted (the whole text on an error); with the MCP client's own models each of the two is a request the
-  client answers. When the contrast is not open and a
-  text scores above the threshold, both notes of the pair are kept among the notes read, the statement and the text are set side
+  and is more than one sentence, a second, small request (`ask/refute_sentences`) asks about its sentences one by one, and at
+  most three sentences that decide are quoted (the whole text on an error); with the MCP client's own models each of the two is
+  a request the client answers. When the contrast is not open and a
+  text scores above the threshold, both notes of the pair are kept among the notes read when they fit, the statement and the text are set side
   by side before the question, the question gets a firm or careful hint depending on the score, and the answer weighs the notes
   first (`researcher/answer_weigh`); `EXCLUDED_HINT` is not used then. With no refutation to show (no score above the threshold, an error, no
   pair to show, archived versions read), the answer is composed as with the option off for the same contrast. The two texts, their hint and the weighing go together or not
   at all (none with a custom answer step or a template that keeps the question in place, when archived versions are read, or
   when the prompt has no room for the pair). The `refute` decision records the path chosen, its score and the score of each
-  text. Because `answer_refute` adds a classifier call and a search to every answer, an answer costs about a quarter more
+  text. Because `answer_refute` adds a classifier call and a search whenever there is a note to test and the prompt can show the
+  pair, an answer costs about a quarter more
   and takes about a quarter longer, and a light model may see contradictions that are not there; turn it on when a wiki often holds indirect facts in other notes
   that can rule out what a direct note states. In classic mode these checks are absent: code decides alone.
 - **Update arcs (an extension).** When a document is filed, `match` also asks, in the same request, whether it amends, replaces or

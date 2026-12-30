@@ -17,6 +17,7 @@ import contextvars
 import logging
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -90,11 +91,17 @@ def _says_open(got: dict[str, float] | None) -> bool:
     return conflicts.contrast(got["disagree"], got["contradicted"]) == "open"
 
 
-def _put_on_trial(classifier: Classifier, question: str, trial: conflicts.Trial) -> conflicts.Refutation:
+def _put_on_trial(
+    classifier: Classifier, question: str, trial: conflicts.Trial, stop: threading.Event | None = None
+) -> conflicts.Refutation:
     """The text that the classifier finds hardest to hold with the statement of `trial` (`ask/refute`); above
     `conflicts.REFUTED_MIN` cut to its sentences that decide (`ask/refute_sentences`; whole on an error)."""
     refutation = trial.judge(classifier.nouls(trial.state, trial.questions, op="ask/refute"))
-    if refutation.score > conflicts.REFUTED_MIN and (made := conflicts.sifting(question, refutation)) is not None:
+    if (
+        (stop is None or not stop.is_set())
+        and refutation.score > conflicts.REFUTED_MIN
+        and (made := conflicts.sifting(question, refutation)) is not None
+    ):
         try:
             return made.judge(classifier.nouls(made.state, made.questions, op="ask/refute_sentences"))
         except ModelError as e:
@@ -159,6 +166,7 @@ class Researcher:
         self._ahead: Future[dict[str, float]] | None = None
         # ... and, sent beside it, the trial of what the first note states (`conflicts.trial`) with its probabilities
         self._trial: Future[conflicts.Refutation] | None = None
+        self._stop_trial: threading.Event | None = None
         self._tried_ahead: tuple[bool, str | None] = (False, None)
         self._trial_search: Callable[[str, int], list[Note]] | None = None
         self._shows = False
@@ -192,6 +200,7 @@ class Researcher:
         self._citers = _UNSET
         self._there = {}
         self._ahead = self._trial = None
+        self._stop_trial = None
         self._tried_ahead = (False, None)
         self._trial_search = None
         library = self.steps.answer is steps_classic.answer  # a custom step gets the notes as they were ranked, as before
@@ -239,69 +248,117 @@ class Researcher:
                     ctx.found_hook = None  # this question's only: no select after it calls it
                 notes = check_select(out, root, known)
                 refute = self.cfg.answer_conflicts and self.cfg.answer_refute
-                # asked beside the reordering: taken here, so that a note that refutes is read, with its updates, as the others are
                 refutation: conflicts.Refutation | None = None
                 asked_ahead = refute and self._trial is not None
-                if asked_ahead and notes:
-                    if self._ahead_allows_refute():
-                        refutation = self._refutation(question, notes)
-                        if refutation is not None:
-                            have = {n.rel for n in notes}
-                            missing = [n for n in (refutation.note, refutation.by) if n.rel not in have]
-                            if missing:
-                                notes = [notes[0], *missing, *notes[1:]]
-                    elif self._trial is not None:
-                        self._trial.cancel()
                 notes = self._with_updates(notes, where)
                 notes, past = self._with_history(question, notes, where)
                 notes = self._with_status(notes)
                 shown = reading.asked_on(question, day) if day is not None else question
                 # a prompt over the model's window is not sent (`PromptOverWindow`): the room of the notes is made smaller and the notes
                 # are composed again, a few times at most
-                found = notes
+                base_found = found = notes
                 conflict: str | None = None  # "none", "open" (`conflicts.contrast`) or "excluded"
+                base_conflict = "none"  # what the conflict question alone says, for option off and when the pair is left out
                 hint = ""  # of `conflict`
                 left_out = False  # the two texts of a refutation had no place in the prompt: no hint about them
                 weighed = False  # the reply was asked to weigh the notes first
                 # two texts can be set side by side before the question, by the library's answer with a template that moves it; then comes
                 # the instruction to weigh the notes
                 weigh = self.ctx.prompts.load(ANSWER_WEIGH).strip() if shows else ""
+                more = len(shown) - len(question)
+                past_now = False
+                decision_mark = 0
+                room_used = 0
+
+                def prepare() -> tuple[list[Note], list[Note], list[Note], str, bool]:
+                    self._trace_room(question, found, notes, more)
+                    cur_hints = [revisions.HISTORY_HINT] if past_now else []
+                    cur_refuted = refutation is not None and not past_now and not left_out
+                    if hint and (refutation is None or cur_refuted):
+                        cur_hints.append(hint)
+                    use_weigh = cur_refuted if refutation is not None else conflict == "excluded" and not past_now
+                    self._layout.weigh = weigh if use_weigh else ""
+                    cur_asked = "\n\n".join([shown, *cur_hints])
+                    cur_notes = self._with_sources(question, found, root, more, where) if self.cfg.answer_sources else notes
+                    if any(n.external for n in cur_notes):
+                        cur_hints.append(reading.EXTERNAL_HINT)
+                        cur_asked = "\n\n".join([shown, *cur_hints])
+                    cur_given = self._with_rows(question, cur_notes, cur_asked)
+                    cur_order = cur_given
+                    if library:
+                        ordered = reading.stable_order(cur_given, sources_last=self.cfg.answer_sources)
+                        cur_order = reading.fenced(reading.unrepeated(ordered))
+                    cur_laid = self._laid_out(shown, cur_hints)
+                    self._layout.voices = ""
+                    if cur_refuted and refutation is not None:
+                        pair = {refutation.note.rel, refutation.by.rel}
+                        if pair <= {n.rel for n in cur_notes}:
+                            self._layout.voices = self._fitting(conflicts.side_by_side(refutation), cur_order, cur_asked)
+                    elif refutation is None and conflict in _HINTS and not past_now and shows:
+                        self._layout.voices = self._voices(cur_given, cur_order, cur_asked)
+                    return cur_notes, cur_given, cur_order, cur_laid, cur_refuted
+
+                def drop_refutation(*, keep_room: bool = False) -> None:
+                    nonlocal found, conflict, hint, left_out, notes, past_now, refutation
+                    del ctx.decisions[decision_mark:]
+                    left_out = True
+                    refutation = None
+                    found = base_found
+                    conflict = base_conflict
+                    hint = _HINTS.get(conflict, "")
+                    if hint:
+                        more_room = len(weigh) + 2 if weigh and conflict == "excluded" else 0
+                        self._extra = len(hint) - HINT_ROOM + more_room
+                    else:
+                        self._extra = 0
+                    if keep_room:
+                        self._shrink += max(0, self._room(question, more) - room_used)
+                    notes = self._within_room(question, found, more)
+                    past_now = past and _has_archive(notes)
+
                 for attempt in range(WINDOW_TRIES + 1):
-                    more = len(shown) - len(question)
                     notes = self._within_room(question, found, more)
                     past_now = past and _has_archive(notes)  # the archived versions may be the notes left out
+                    decision_mark = len(ctx.decisions)
                     if conflict is None:  # asked once: the notes of a smaller room are some of the same ones
                         got = self._disagreement(question, notes)
+                        # "excluded" with no refutation is `conflicts.contrast`'s: asked, with `answer_refute`, of two notes at least
+                        if got and (not refute or len(notes) >= 2 or _says_open(got)):
+                            base_conflict = conflicts.contrast(got["disagree"], got["contradicted"])
+                        else:
+                            base_conflict = "none"
                         if refute:
                             is_open = _says_open(got)
-                            first_user = next((n.rel for n in notes if not n.external), None)
-                            already_tried = asked_ahead or (
-                                self._tried_ahead[0] and (first_user is None or first_user == self._tried_ahead[1])
-                            )
-                            # not asked ahead: the trial is run on the full bodies of the notes read, when conflict succeeded, not open,
-                            # no archive is read, the prompt can show the pair, and the select gave two at least
-                            if got and not already_tried and not is_open and not past_now and shows and len(notes) >= 2:
-                                by_rel = {n.rel: n for n in found}
-                                full_notes = [by_rel[n.rel] for n in notes if n.rel in by_rel]
-                                refutation = self._refutation(question, full_notes)
-                                if refutation is not None:
-                                    have_found = {m.rel for m in found}
-                                    missing = [n for n in (refutation.note, refutation.by) if n.rel not in have_found]
-                                    if missing:
-                                        added = self._with_status(self._with_updates(missing, where))
-                                        found = [*found, *(n for n in added if n.rel not in have_found)]
-                                    notes = self._within_room(question, found, more)
-                            if past_now or is_open or not got:
-                                refutation = None  # nothing to show: the answer is composed as with the option off
-                        # "excluded" with no refutation is `conflicts.contrast`'s: asked, with `answer_refute`, of two notes at least
-                        if refutation is not None:
-                            conflict = "excluded"
-                        elif got and (not refute or len(notes) >= 2 or _says_open(got)):
-                            conflict = conflicts.contrast(got["disagree"], got["contradicted"])
-                        else:
-                            conflict = "none"
+                            conflict_ok = got is None or bool(got)  # answered or does not apply, not failed ({})
+                            can_show = conflict_ok and not is_open and not past_now and shows
+                            if asked_ahead:
+                                if can_show and notes:
+                                    refutation = self._refutation(question, notes)
+                                else:
+                                    self._cancel_trial()
+                            else:
+                                first_user = next((n.rel for n in notes if not n.external), None)
+                                already_tried = self._tried_ahead[0] and (
+                                    first_user is None or first_user == self._tried_ahead[1]
+                                )
+                                can_try = bool(notes) and (len(notes) >= 2 or self.cfg.crow.k >= 2)
+                                if can_show and not already_tried and can_try:
+                                    by_rel = {n.rel: n for n in found}
+                                    full_notes = [by_rel[n.rel] for n in notes if n.rel in by_rel]
+                                    refutation = self._refutation(question, full_notes)
+                        conflict = "excluded" if refutation is not None else base_conflict
                         if got:
                             ctx.decide("conflict", "classifier", conflict, got["disagree"], scores=got)
+                        decision_mark = len(ctx.decisions)
+                        if refutation is not None:
+                            have_found = {m.rel for m in found}
+                            missing = [n for n in (refutation.note, refutation.by) if n.rel not in have_found]
+                            if missing:
+                                added = [
+                                    n for n in self._with_status(self._with_updates(missing, where)) if n.rel not in have_found
+                                ]
+                                if added:
+                                    found = [found[0], *added, *found[1:]]
                         hint = conflicts.refuted_hint(refutation.score) if refutation is not None else _HINTS.get(conflict, "")
                         if hint:  # the notes again, with room for the hint, and for the instruction if it is used
                             more_room = len(weigh) + 2 if weigh and conflict == "excluded" else 0
@@ -319,48 +376,43 @@ class Researcher:
                                 found = [head, *promoted, *(n for n in found[1:] if n.rel not in prom_rels)]
                                 notes = self._within_room(question, found, more)
                         past_now = past and _has_archive(notes)
-                    self._trace_room(question, found, notes, more)
-                    hints = [revisions.HISTORY_HINT] if past_now else []
-                    # a refutation's hint, the two texts and the instruction to weigh go together: all of them or none
-                    refuted = refutation is not None and not past_now and not left_out
-                    if hint and (refutation is None or refuted):
-                        hints.append(hint)
-                    self._layout.weigh = weigh if (refuted if refutation is not None else conflict == "excluded" and not past_now) else ""
-                    asked = "\n\n".join([shown, *hints])
+                    room_used = self._room(question, more)
                     text = NO_ANSWER
-                    given = []
+                    given: list[Note] = []
                     if not notes:
+                        self._trace_room(question, found, notes, more)
                         break
                     try:
-                        if self.cfg.answer_sources:
-                            notes = self._with_sources(question, found, root, more, where)
-                        if any(n.external for n in notes):
-                            hints.append(reading.EXTERNAL_HINT)
-                            asked = "\n\n".join([shown, *hints])
-                        given = self._with_rows(question, notes, asked)
-                        order = given
-                        if library:
-                            ordered = reading.stable_order(given, sources_last=self.cfg.answer_sources)
-                            order = reading.fenced(reading.unrepeated(ordered))
-                        laid = self._laid_out(shown, hints)
-                        self._layout.voices = ""
-                        if refuted and refutation is not None:
-                            pair = {refutation.note.rel, refutation.by.rel}
-                            if pair <= {n.rel for n in notes}:
-                                self._layout.voices = self._fitting(conflicts.side_by_side(refutation), order, asked)
-                            if not self._layout.voices:
-                                laid, left_out = self._without_refutation(shown, hints, hint), True
-                        elif refutation is None and conflict in _HINTS and not past_now and shows:
-                            self._layout.voices = self._voices(given, order, asked)
+                        notes, given, order, laid, refuted = prepare()
+                        if refuted and not self._layout.voices:
+                            drop_refutation()
+                            room_used = self._room(question, more)
+                            if not notes:
+                                self._trace_room(question, found, notes, more)
+                                break
+                            notes, given, order, laid, refuted = prepare()
                         try:
                             reply = self.steps.answer(ctx, laid, order)
                         except PromptOverWindow:
                             if not self._layout.voices:
                                 raise
-                            self._layout.voices = ""  # they are left out before the notes are cut
                             if refuted:
-                                laid, left_out = self._without_refutation(shown, hints, hint), True
-                            reply = self.steps.answer(ctx, laid, order)
+                                drop_refutation(keep_room=True)
+                                if not notes:
+                                    self._trace_room(question, found, notes, more)
+                                    text, given = NO_ANSWER, []
+                                    break
+                                notes, given, order, laid, refuted = prepare()
+                                try:
+                                    reply = self.steps.answer(ctx, laid, order)
+                                except PromptOverWindow:
+                                    if not self._layout.voices:
+                                        raise
+                                    self._layout.voices = ""  # they are left out before the notes are cut
+                                    reply = self.steps.answer(ctx, laid, order)
+                            else:
+                                self._layout.voices = ""  # they are left out before the notes are cut
+                                reply = self.steps.answer(ctx, laid, order)
                         text = check_answer(reply)
                         weighed = bool(self._layout.weigh)
                         # a reply that is all reasoning, when only this instruction asked for it: once more without, so no answer is lost
@@ -381,7 +433,7 @@ class Researcher:
                             ctx.decide("answer_room", "code", said, fallback=True)
                             text, notes, given = NO_ANSWER, [], []
                             break
-                        self._shrink += over.chars_to_drop()
+                        self._shrink += max(0, self._room(question, more) - room_used) + over.chars_to_drop()
                         said = f"prompt over the window by about {over.over} tokens: {self._shrink} characters less"
                         ctx.decide("answer_room", "code", said)
                 if given:
@@ -418,61 +470,69 @@ class Researcher:
         found = [v for v in note_checks.values(text) if not any(note_checks.has(whole[n.rel], v) for n in given if not n.external)]
         return [n.rel for n in given if n.external and any(note_checks.has(whole[n.rel], v) for v in found)]
 
+    def _make_finder(
+        self,
+        by_rel: dict[str, Note],
+        where: dict[str, Any] | None,
+        pending: Sequence[tuple[Pending, Note]],
+        *,
+        words_only: bool = False,
+        load: bool = False,
+        known: list[Note] | None = None,
+    ) -> Callable[[str, int], list[Note]]:
+        """Shared search callable: asks for `k`, and retries with `k + d` only when `_once` actually drops `d` duplicates."""
+        search = self.search
+        assert search is not None
+        waiting = [hit for hit, _ in pending]
+        filed = _filed_in(pending)
+
+        def resolve(found: Found) -> list[Note]:
+            out: list[Note] = []
+            for rel, _, _ in found:
+                if rel not in by_rel:
+                    if not load or (note := self.store.note_at(rel)) is None:
+                        continue
+                    by_rel[rel] = note
+                    if known is not None:
+                        known.append(note)
+                out.append(by_rel[rel])
+            return out
+
+        def find(query: str, k: int) -> list[Note]:
+            ask = k
+            while True:
+                found = search.find(self.store, query, ask, where, waiting, words_only=words_only)
+                if not words_only:
+                    self._saw(found)
+                raw = resolve(found)
+                out = self._once(raw, filed, k)
+                dropped = len(raw) - len(out)
+                if not filed or len(out) >= k or dropped <= ask - k or len(found) < ask:
+                    break
+                ask = k + dropped
+            if not words_only:
+                self._found += out
+            return out
+
+        return find
+
     def _finder(
         self, root: Folder, where: dict[str, Any] | None, pending: Sequence[tuple[Pending, Note]] = ()
     ) -> Callable[[str, int], list[Note]]:
         """The search of the notes `where` keeps, and of the entries not filed yet, as `Wiki.search` runs it."""
-        search = self.search
-        assert search is not None
         by_rel = {n.rel: n for n in root.all_notes()} | {n.rel: n for _, n in pending}
-        waiting = [hit for hit, _ in pending]
-        filed = _filed_in(pending)
-
-        def find(query: str, k: int) -> list[Note]:
-            found = search.find(self.store, query, k + len(filed), where, waiting)
-            self._saw(found)
-            out = self._once([by_rel[rel] for rel, _, _ in found if rel in by_rel], filed, k)
-            self._found += out
-            return out
-
-        return find
+        return self._make_finder(by_rel, where, pending)
 
     def _words_finder(
         self, root: Folder, where: dict[str, Any] | None, pending: Sequence[tuple[Pending, Note]] = ()
     ) -> Callable[[str, int], list[Note]]:
         """BM25-only search for `conflicts.trial`: never calls the embedder and never mutates `_found` or `_words_alone`."""
-        search = self.search
-        assert search is not None
         by_rel = {n.rel: n for n in root.all_notes()} | {n.rel: n for _, n in pending}
-        waiting = [hit for hit, _ in pending]
-        filed = _filed_in(pending)
-
-        def find(query: str, k: int) -> list[Note]:
-            found = search.find(self.store, query, k + len(filed), where, waiting, words_only=True)
-            return self._once([by_rel[rel] for rel, _, _ in found if rel in by_rel], filed, k)
-
-        return find
+        return self._make_finder(by_rel, where, pending, words_only=True)
 
     def _words_reader(self, pending: Sequence[tuple[Pending, Note]]) -> Callable[[str, int], list[Note]]:
         """BM25-only `_reader` for `conflicts.trial`: never calls the embedder and never mutates `_found` or `_words_alone`."""
-        search = self.search
-        assert search is not None
-        by_rel = {n.rel: n for _, n in pending}
-        waiting = [hit for hit, _ in pending]
-        filed = _filed_in(pending)
-
-        def find(query: str, k: int) -> list[Note]:
-            out: list[Note] = []
-            found = search.find(self.store, query, k + len(filed), None, waiting, words_only=True)
-            for rel, _, _ in found:
-                if rel not in by_rel:
-                    if (note := self.store.note_at(rel)) is None:
-                        continue
-                    by_rel[rel] = note
-                out.append(by_rel[rel])
-            return self._once(out, filed, k)
-
-        return find
+        return self._make_finder({n.rel: n for _, n in pending}, None, pending, words_only=True, load=True)
 
     def _once(self, notes: list[Note], filed: dict[str, str], k: int) -> list[Note]:
         """The best `k` of what a search gave, each memory once: an entry of `filed` (its path -> the note it was filed in) whose note
@@ -492,28 +552,7 @@ class Researcher:
     def _reader(self, pending: Sequence[tuple[Pending, Note]], known: list[Note]) -> Callable[[str, int], list[Note]]:
         """`_finder` with no `where` and no tree: each note found is taken as a load would take it (`WikiStore.note_at`), once; one gone
         since the search, or no longer a note, is left out, as a load would leave it out. The notes taken are added to `known`."""
-        search = self.search
-        assert search is not None
-        by_rel = {n.rel: n for _, n in pending}
-        waiting = [hit for hit, _ in pending]
-        filed = _filed_in(pending)
-
-        def find(query: str, k: int) -> list[Note]:
-            out = []
-            found = search.find(self.store, query, k + len(filed), None, waiting)
-            self._saw(found)
-            for rel, _, _ in found:
-                if rel not in by_rel:
-                    if (note := self.store.note_at(rel)) is None:
-                        continue
-                    by_rel[rel] = note
-                    known.append(note)
-                out.append(by_rel[rel])
-            out = self._once(out, filed, k)
-            self._found += out
-            return out
-
-        return find
+        return self._make_finder({n.rel: n for _, n in pending}, None, pending, load=True, known=known)
 
     def _within_room(self, question: str, notes: list[Note], more: int = 0) -> list[Note]:
         """The notes the answer reads (`within`), in what its prompt holds: `effective_read_chars` less PROMPT_ROOM, the question and
@@ -540,13 +579,6 @@ class Researcher:
         room = self.cfg.effective_read_chars - PROMPT_ROOM - len(asked) - sum(map(reading.room_of, order)) - self._shrink
         room -= len(self._layout.weigh)
         return said if len(said) + len("<notes>\n\n</notes>\n\n") <= room else ""
-
-    def _without_refutation(self, shown: str, hints: list[str], hint: str) -> str:
-        """The question as it is asked when the two texts of a refutation are left out: without their hint and the instruction."""
-        hints.remove(hint)
-        self._layout.weigh = ""
-        self._extra = 0
-        return self._laid_out(shown, hints)
 
     def _laid_out(self, shown: str, hints: list[str]) -> str:
         """The question the answer's template is given: with the library's answer step (`reading.QuestionLast`), the question alone, its
@@ -776,12 +808,22 @@ class Researcher:
         run = contextvars.copy_context().run
         self._ahead = pool.submit(run, lambda: classifier.nouls(state, _CONFLICT_QUESTIONS, op="ask/conflict"))
         if made is not None:
+            self._stop_trial = threading.Event()
             run_refute = contextvars.copy_context().run
-            self._trial = pool.submit(run_refute, _put_on_trial, classifier, question, made)
+            self._trial = pool.submit(run_refute, _put_on_trial, classifier, question, made, self._stop_trial)
         pool.shutdown(wait=False)
+
+    def _cancel_trial(self) -> None:
+        if self._stop_trial is not None:
+            self._stop_trial.set()
+        if self._trial is not None:
+            self._trial.cancel()
 
     def _drain_ahead(self) -> None:
         """Cancel unstarted background futures and wait for any already running before leaving `usage.span()`."""
+        if self._stop_trial is not None:
+            self._stop_trial.set()
+            self._stop_trial = None
         futures: list[Future[Any]] = []
         if self._ahead is not None:
             futures.append(self._ahead)
@@ -811,15 +853,6 @@ class Researcher:
             log.warning("classifier failed on the conflict question, no hint is added: %s", e)
             ctx.decide("conflict", "classifier", "error", fallback=True)
             return {}
-
-    def _ahead_allows_refute(self) -> bool:
-        """Whether the conflict question asked ahead succeeded and did not say 'open'."""
-        if self._ahead is None:
-            return True
-        try:
-            return not _says_open(self._ahead.result())
-        except ModelError:
-            return False
 
     def _refutation(self, question: str, notes: list[Note]) -> conflicts.Refutation | None:
         """What refutes a statement of the notes, above `conflicts.REFUTED_MIN`; None else, and on an error. Run on the notes the

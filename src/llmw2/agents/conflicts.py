@@ -365,12 +365,12 @@ def trial(
             seen_others.add(n.rel)
             others.append(n)
     texts = [(n, _passage(words, n, TEXT_CHARS), False) for n in others]
-    paragraphs = [p.strip() for p in _BLANK_LINE.split(note.main_body()) if p.strip()]
+    paragraphs = [p for s in _sections(note) for p in s]
     norm_statement = [" ".join(s.split()) for s in statement]
     rest = [p for p in paragraphs if not any(s in " ".join(p.split()) for s in norm_statement)]
     if not rest:
         stated_set = set(statement)
-        extra_sents = [s for s in sentences if s[:STATEMENT_CHARS] not in stated_set]
+        extra_sents = [s for s in sentences if s[:STATEMENT_CHARS] not in stated_set and not _HEADING.match(s)]
         if extra_sents:
             rest = extra_sents
     if rest and not _superseded(note):
@@ -439,7 +439,21 @@ def sifting(question: str, refutation: Refutation) -> Sifting | None:
     nothing to choose. No model call."""
     text = _quoted(refutation.text, TEXT_CHARS)
     end = _CJK_SENTENCE_END if _UNSPACED_RE.search(text) else _QUOTED_END
-    sentences = [s for s in end.split(text) if len(s) > SENTENCE_LEAST][:TEXT_SENTENCES]
+    sentences: list[str] = []
+    lead = ""
+    for piece in (p for p in end.split(text) if p):
+        if len(piece) <= SENTENCE_LEAST:
+            if sentences:
+                sentences[-1] = f"{sentences[-1]} {piece}"
+            else:
+                lead = f"{lead} {piece}" if lead else piece
+        else:
+            sentences.append(f"{lead} {piece}" if lead else piece)
+            lead = ""
+    if lead:
+        sentences.append(lead)
+    if len(sentences) > TEXT_SENTENCES:
+        sentences = [*sentences[: TEXT_SENTENCES - 1], " ".join(sentences[TEXT_SENTENCES - 1 :])]
     if len(sentences) < 2:
         return None
     numbered = "\n".join(f"{i + 1}. {s}" for i, s in enumerate(sentences))
