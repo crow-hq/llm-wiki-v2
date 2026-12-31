@@ -40,6 +40,7 @@ from tests.wiki.test_conflict_hint import CONFLICT_OP, REFUTE_OP, WEIGH, both, c
 from tests.wiki.test_researcher_crow import ANSWER, answer_prompt, make_wiki
 
 SENTENCES_OP = "ask/refute_sentences"
+TOGETHER_OP = "ask/together"
 ASKED = "Was the greenhouse heater bought?"
 STATED = "The greenhouse heater was bought from Marlow."
 RULES_OUT = "Marlow sold no greenhouse heater to anybody this year."
@@ -180,11 +181,7 @@ def test_only_the_sentence_that_decides_is_set_beside_the_statement(
     wiki.ask(ASKED)
 
     ops = [op for op in classifier.ops if op.startswith("ask/")]
-    if ahead:
-        assert sorted(ops) == sorted([CONFLICT_OP, REFUTE_OP, SENTENCES_OP])
-        assert ops.index(REFUTE_OP) < ops.index(SENTENCES_OP)
-    else:
-        assert ops == [CONFLICT_OP, REFUTE_OP, SENTENCES_OP]
+    assert ops == ([TOGETHER_OP, SENTENCES_OP] if ahead else [CONFLICT_OP, REFUTE_OP, SENTENCES_OP])
     assert f'- [marlow.md] tells: "{RULES_OUT}"' in answer_prompt(llm)
     assert REFUTED_HINT in answer_prompt(llm)
 
@@ -490,28 +487,23 @@ def test_1_2_background_futures_awaited_when_select_raises(
     from llmw2.agents import researcher as researcher_mod
     from llmw2.agents import steps_crow
 
-    started, conflict_done, release, done = (threading.Event() for _ in range(4))
+    started, release, done = (threading.Event() for _ in range(3))
     orig_ask = classifier.ask
 
     def slow_ask(state: str, questions: dict[str, dict[str, Any]], *, op: str = "") -> dict[str, dict[str, Any]]:
-        if op == REFUTE_OP:
-            started.set()
-            release.wait(timeout=30)
-            try:
-                return orig_ask(state, questions, op=op)
-            finally:
-                done.set()
+        if op != CONFLICT_OP:
+            return orig_ask(state, questions, op=op)
+        started.set()
+        release.wait(timeout=30)
         try:
             return orig_ask(state, questions, op=op)
         finally:
-            if op == CONFLICT_OP:
-                conflict_done.set()
+            done.set()
 
     monkeypatch.setattr(classifier, "ask", slow_ask)
 
     def boom(ctx: Any, notes: list[Note], question: str) -> list[Note]:
         assert started.wait(timeout=30)
-        assert conflict_done.wait(timeout=30)
         raise RuntimeError("rerank failed")
 
     orig_wait = researcher_mod.wait_futures
@@ -524,6 +516,7 @@ def test_1_2_background_futures_awaited_when_select_raises(
     monkeypatch.setattr(steps_crow, "_reordered", boom)
     monkeypatch.setattr(researcher_mod, "wait_futures", spy_wait)
     wiki = heater_wiki(bundle, llm, classifier)
+    wiki.cfg.answer_refute = False  # with it on nothing runs beside the reordering
 
     finished_before_exit = False
     try:
@@ -532,7 +525,6 @@ def test_1_2_background_futures_awaited_when_select_raises(
         finished_before_exit = done.is_set()
     finally:
         started.set()
-        conflict_done.set()
         release.set()
 
     assert started.is_set()
@@ -640,8 +632,8 @@ def test_1_6_trial_uses_translation_terms_for_bilingual_wiki(
 
     wiki.ask("Il riscaldatore della serra è stato comprato?", translation=ASKED)
 
-    refute_state = next(state for op, state, _ in classifier.calls if op == REFUTE_OP)
-    assert f"- {STATED}" in refute_state.split("### Text 1:")[0]
+    state = next(state for op, state, _ in classifier.calls if op == TOGETHER_OP)
+    assert f"- {STATED}" in state.split("### Text 1:")[0]
 
 
 def test_2_2_trial_prevents_heading_breakout_in_state() -> None:
@@ -852,51 +844,6 @@ def test_4_1_custom_answer_and_non_moving_template_skip_refute(
     assert not any(d.step == "refute" for d in answer2.decisions)
 
 
-def test_4_2_open_ahead_does_not_block_on_trial_or_record_refute(
-    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import threading
-
-    llm_started, refute_started = threading.Event(), threading.Event()
-    refute_released_by_llm = False
-    orig_ask = classifier.ask
-
-    def gated_ask(state: str, questions: dict[str, dict[str, Any]], *, op: str = "") -> dict[str, dict[str, Any]]:
-        nonlocal refute_released_by_llm
-        try:
-            if op == REFUTE_OP:
-                refute_started.set()
-                refute_released_by_llm = llm_started.wait(timeout=30)  # it runs out only when the answer waits for the trial
-            elif op == CONFLICT_OP:
-                refute_started.wait(timeout=30)  # a trial not started yet would be cancelled, not left running
-            return orig_ask(state, questions, op=op)
-        except BaseException:
-            llm_started.set()
-            refute_started.set()
-            raise
-
-    monkeypatch.setattr(classifier, "ask", gated_ask)
-    orig_chat = llm.chat
-
-    def signaling_chat(messages: list[dict[str, str]], **kwargs: Any) -> str:
-        llm_started.set()
-        return orig_chat(messages, **kwargs)
-
-    monkeypatch.setattr(llm, "chat", signaling_chat)
-    wiki = heater_wiki(bundle, llm, classifier)
-    classifier.noul_scores[CONFLICT_OP] = both(0.9, 0.0)
-    llm.add(ANSWER, "Answer.")
-
-    try:
-        answer = wiki.ask(ASKED)
-    finally:
-        llm_started.set()
-        refute_started.set()
-
-    assert refute_released_by_llm
-    assert not any(d.step == "refute" for d in answer.decisions)
-
-
 def test_4_3_trial_returning_none_ahead_is_not_reexecuted_after_select(
     bundle: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -938,7 +885,7 @@ def test_4_3_trial_returning_none_ahead_is_not_reexecuted_after_select(
     assert calls == 1
 
 
-def test_4_4_conflict_ahead_uses_single_thread_pool(
+def test_4_4_the_one_request_runs_in_no_thread(
     bundle: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from concurrent.futures import ThreadPoolExecutor
@@ -958,7 +905,7 @@ def test_4_4_conflict_ahead_uses_single_thread_pool(
 
     wiki.ask(ASKED)
 
-    assert created == 1
+    assert created == 0
 
 
 def test_5_1_superseded_note_never_refutes() -> None:
@@ -1041,7 +988,10 @@ def test_with_nothing_to_show_an_excluded_contrast_is_hinted_as_with_the_option_
         wiki.ask(ASKED)
         prompts.append([messages for op, messages in llm.calls if op == ANSWER])
 
-    assert REFUTE_OP in classifier.ops
+    assert (TOGETHER_OP if ahead else REFUTE_OP) in classifier.ops
+    if ahead and refuted is down:  # the one request failed: with it the contrast is not known either
+        assert EXCLUDED_HINT not in answer_prompt(llm) and SIDES_LEAD not in answer_prompt(llm)
+        return
     assert EXCLUDED_HINT in answer_prompt(llm) and WEIGH in answer_prompt(llm)
     assert prompts[1] == prompts[0]
 
@@ -1195,67 +1145,20 @@ def test_prompt_over_window_after_pair_left_out_shrinks_room_strictly(
     assert rooms[1] == rooms[2] > rooms[3] > rooms[4]
 
 
-@pytest.mark.parametrize("reason", ["open", "conflict_error", "select_raises"])
-def test_refute_sentences_not_sent_when_aborted_during_refute(
-    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch, reason: str
+@pytest.mark.parametrize("reason", ["open", "error", "low"])
+@pytest.mark.parametrize("ahead", [True, False])
+def test_the_sentences_are_asked_only_when_the_refutation_is_used(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, ahead: bool, reason: str
 ) -> None:
-    import threading
+    wiki = sentences_wiki(bundle, llm, classifier, ahead, score=0.0 if reason == "low" else 0.9)
+    if reason != "low":
+        classifier.noul_scores[CONFLICT_OP] = both(0.9, 0.0) if reason == "open" else down
 
-    from llmw2.agents import researcher as researcher_mod
-    from llmw2.agents import steps_crow
+    wiki.ask(ASKED)
 
-    refute_running, release_refute = threading.Event(), threading.Event()
-    orig_ask = classifier.ask
-
-    def gated_ask(state: str, questions: dict[str, dict[str, Any]], *, op: str = "") -> dict[str, dict[str, Any]]:
-        if op == REFUTE_OP:
-            refute_running.set()
-            release_refute.wait(timeout=30)
-        elif op == CONFLICT_OP and reason in ("open", "conflict_error"):
-            refute_running.wait(timeout=30)
-        return orig_ask(state, questions, op=op)
-
-    monkeypatch.setattr(classifier, "ask", gated_ask)
-    wiki = sentences_wiki(bundle, llm, classifier, ahead=True)
-    if reason == "open":
-        classifier.noul_scores[CONFLICT_OP] = both(0.9, 0.0)
-    elif reason == "conflict_error":
-        classifier.noul_scores[CONFLICT_OP] = down
-
-    if reason == "select_raises":
-        def boom(ctx: Any, notes: list[Note], question: str) -> list[Note]:
-            refute_running.wait(timeout=30)
-            raise RuntimeError("rerank failed")
-
-        orig_wait = researcher_mod.wait_futures
-
-        def spy_wait(fs: Any, *args: Any, **kwargs: Any) -> Any:
-            release_refute.set()
-            return orig_wait(fs, *args, **kwargs)
-
-        monkeypatch.setattr(steps_crow, "_reordered", boom)
-        monkeypatch.setattr(researcher_mod, "wait_futures", spy_wait)
-    else:
-        orig_chat = llm.chat
-
-        def release_on_chat(messages: list[dict[str, str]], **kwargs: Any) -> str:
-            release_refute.set()
-            return orig_chat(messages, **kwargs)
-
-        monkeypatch.setattr(llm, "chat", release_on_chat)
-
-    try:
-        if reason == "select_raises":
-            with pytest.raises(RuntimeError, match="rerank failed"):
-                wiki.ask(ASKED)
-        else:
-            wiki.ask(ASKED)
-    finally:
-        refute_running.set()
-        release_refute.set()
-
-    assert REFUTE_OP in classifier.ops
+    assert (TOGETHER_OP if ahead else CONFLICT_OP) in classifier.ops
     assert SENTENCES_OP not in classifier.ops
+    assert SIDES_LEAD not in answer_prompt(llm)
 
 
 def test_trial_leaves_heading_lines_out_of_rest_so_sentence_fallback_works() -> None:
@@ -1342,7 +1245,7 @@ def test_pair_not_shown_due_to_room_keeps_option_off_notes_and_records_refute(
     orig_ask = classifier.ask
 
     def score_marlow(state: str, questions: dict[str, dict[str, Any]], *, op: str = "") -> dict[str, dict[str, Any]]:
-        if op == REFUTE_OP:
+        if op == TOGETHER_OP:
             at = next(line for line in state.splitlines() if line.startswith("### Text ") and line.endswith(": Marlow"))
             num = at.removeprefix("### Text ").split(":")[0]
             classifier.noul_scores[REFUTE_OP] = lambda text: 0.9 if text.startswith(f"Text {num},") else 0.0

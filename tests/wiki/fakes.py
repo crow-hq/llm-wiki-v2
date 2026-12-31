@@ -16,6 +16,7 @@ import zlib
 from collections.abc import Callable
 from typing import Any
 
+from llmw2.agents.conflicts import CONFLICT, CONTRADICTED
 from llmw2.agents.steps_crow import JOINT_OP
 from llmw2.config import ClassifierConfig, LLMConfig
 from llmw2.models.classifier import Classifier
@@ -65,13 +66,28 @@ def step_of(op: str, key: str) -> str:
     return {"m": "match", "u": "update", "v": "update"}.get(key[:1], "relate")
 
 
+def _apart(key: str, text: str, state: str) -> tuple[str, str]:
+    """The request a question of "ask/together" stands for, and the question as it asks it."""
+    if key.startswith("r"):
+        title = re.search(rf"^### Text {int(key[1:]) + 1}: (.*)$", state, re.MULTILINE)
+        assert title is not None
+        return "retrieve_note", f'note titled "{title[1]}"'
+    if key in ("disagree", "contradicted"):
+        return "ask/conflict", CONFLICT if key == "disagree" else CONTRADICTED
+    return "ask/refute", text
+
+
 class FakeClassifier(Classifier):
     """Scripted typed answers.
 
     `choices[op]` is a queue of (choice, probabilities, confidence); the Choice of the update arcs (step "update") is the first
-    option, "amend", when none is queued.
+    option, "amend", when none is queued; that of "ask/conflict" is even over its options.
     `nouls[op]` maps a substring of the question (e.g. a note title) to a probability,
     first match wins, default 0.0; or is a function of the question text.
+
+    The questions of "ask/together" are scored as those of the requests it stands for, unless that op has its own scores: whether
+    a text helps as "retrieve_note" scores a note of its title, the conflict questions as "ask/conflict" scores them in its words,
+    and the questions that set a text against the statement as "ask/refute". Its Choice is that queued for "ask/conflict".
     """
 
     def __init__(
@@ -104,6 +120,12 @@ class FakeClassifier(Classifier):
                     first = next(iter(question["criteria"]))
                     answers[key] = {"type": "choice", "choice": first, "probabilities": {first: 1.0}, "confidence": 1.0}
                     continue
+                if step == "ask/together" and not self.choices.get(step):  # that of the request it stands for
+                    step = "ask/conflict"
+                if step == "ask/conflict" and not self.choices.get(step):  # none queued: it says nothing either way
+                    even = dict.fromkeys(question["criteria"], 1 / len(question["criteria"]))
+                    answers[key] = {"type": "choice", "choice": next(iter(even)), "probabilities": even}
+                    continue
                 if not self.choices.get(step):
                     raise AssertionError(f"FakeClassifier: no scripted choice left for {step!r}")
                 choice, probabilities, confidence = self.choices[step].pop(0)
@@ -112,7 +134,10 @@ class FakeClassifier(Classifier):
                     raise AssertionError(f"FakeClassifier: {unknown} not among options {list(question['criteria'])}")
                 answers[key] = {"type": "choice", "choice": choice, "probabilities": probabilities, "confidence": confidence}
             else:
-                answers[key] = {"type": "noul", "noul": self._noul(step_of(op, key), question["instructions"])}
+                step, text = step_of(op, key), question["instructions"]
+                if step == "ask/together" and step not in self.noul_scores:
+                    step, text = _apart(key, text, state)
+                answers[key] = {"type": "noul", "noul": self._noul(step, text)}
         return answers
 
     def _noul(self, op: str, text: str) -> float:

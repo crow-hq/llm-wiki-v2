@@ -3,12 +3,16 @@
 
 """When the notes read to answer a question do not agree, the answer is told so (CROW).
 
-Two requests to the classifier, side by side. The first asks whether the passages of the notes closest to the question (one
-paragraph of each section for a note made of more sources) give different accounts that no fact settles (`contrast`): then
-the answer step gets OPEN_HINT and the sentences of the notes closest to the question, by day (`voices`, no call). The second
-tries to refute what would be answered (`trial`): the sentences of the first note closest to the question against other
-texts, those a search for their own words finds among them. When one of these cannot hold together with them, the answer
-step gets the two set side by side (`side_by_side`) and the hint of `refuted_hint`.
+The classifier is asked whether the passage of each note closest to the question gives a different account that no fact
+settles (`contrast`): then the answer step gets OPEN_HINT and the sentences of the notes closest to the question, by day
+(`voices`, no call).
+
+With `answer_refute` it also tries to refute what would be answered (`trial`): the sentences of the first note closest to the
+question against other texts, those a search for their own words finds among them. When one of these cannot hold together with
+them, the answer step gets the two set side by side (`side_by_side`) and the hint of `refuted_hint`. Then each note is shown to
+the classifier with its day, who speaks and, when made of more sources, their own words (`told`), and one request asks all of
+it beside the reordering (`together`): which texts help, whether they disagree and how they stand to each other (`STANDING`),
+and which makes the statement impossible. Where that request cannot go out, the questions are asked apart.
 """
 
 from __future__ import annotations
@@ -23,19 +27,29 @@ import re
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from typing import Any
 
 from llmw2.agents.reading import DAY_LABEL, PLAIN, author_of, note_day
-from llmw2.bundle.tree import CHANGED_BY, Note, arc_state, arcs_of, latest_source, note_sources
+from llmw2.bundle.store import body_hash
+from llmw2.bundle.tree import CHANGED_BY, PENDING, Note, arc_state, arcs_of, latest_source, note_sources, source_day
 
 __all__ = [
-    "CONFLICT", "CONFLICT_MIN", "CONTRADICTED", "CONTRADICTED_MIN", "EXCLUDED_HINT", "MAX_NOTES", "OPEN_HINT", "OPEN_MARGIN",
-    "PASSAGE_CHARS", "REFUTED_HINT", "REFUTED_MIN", "REFUTED_SURE", "REFUTED_UNSURE_HINT", "Refutation", "Sifting", "Trial",
-    "ahead_chars", "askable", "conflict_state", "contrast", "refuted_hint", "side_by_side", "sifting", "trial", "voices",
+    "CONFLICT", "CONFLICT_MIN", "CONTRADICTED", "CONTRADICTED_MIN", "EXCLUDED_HINT", "HELPS_MIN", "MAX_NOTES", "OPEN_BIAS", "OPEN_HINT",
+    "OPEN_MARGIN", "OPEN_WEIGHTS", "PASSAGE_CHARS", "RAW_MOST", "REFUTED_HINT", "REFUTED_MIN", "REFUTED_SURE",
+    "REFUTED_UNSURE_HINT", "STANDING", "STANDINGS", "TEXTS_CONFLICT", "TEXTS_CONTRADICTED", "TEXTS_STANDING", "Refutation",
+    "Sifting", "Together", "Told", "Trial", "ahead_chars", "askable", "conflict_state", "contrast", "refuted_hint",
+    "side_by_side", "sifting", "together", "told", "trial", "voices",
 ]
 
 CONFLICT_MIN = 0.4  # the probability that the notes disagree, above which the hint is added
 CONTRADICTED_MIN = 0.3  # ... and that of `CONTRADICTED`, above which it is added too
 OPEN_MARGIN = 0.35  # disagreement above contradiction by more than this: people give different accounts, no fact rules one out
+# ... with `STANDING`: the weights of the log odds of the probabilities, and the bias, above whose sum the accounts are open.
+# Fitted on written scenarios with the default classifier: no weight is to be read alone
+OPEN_WEIGHTS = {"disagree": 0.5, "contradicted": -2.0, "accounts": 2.0, "agree": -1.5, "ruled_out": 1.0, "changed": 0.5}
+OPEN_BIAS = -3.5
+HELPS_MIN = 0.5  # the probability that a text helps the answer, above which who wrote it counts (`contrast`, `one_voice`)
+RAW_MOST = 200_000  # bytes of a raw copy that `told` reads at most
 PASSAGE_CHARS = 900
 PASSAGES = 4  # ... and, of a note made of more sources, at most this many paragraphs share them
 MAX_NOTES = 8
@@ -60,6 +74,18 @@ SIDES_LEAD = "Two things the notes tell, set side by side:"
 CONFLICT = "The notes do not all agree on the answer to the question: at least one gives a value that another contradicts."
 # asked in the same request as CONFLICT: what one note says happened may rule out what another states, with no value given twice
 CONTRADICTED = "One note, while speaking of another matter, tells something that makes the direct answer of another note impossible."
+TEXTS_CONFLICT = CONFLICT.replace("The notes do", "The texts do")  # as `together` asks them, of its numbered texts
+TEXTS_CONTRADICTED = CONTRADICTED.replace("One note", "One text").replace("another note", "another text")
+STANDING = "How do the notes stand to each other on what the question asks?"  # a Choice, asked with them (`answer_refute`)
+STANDINGS: dict[str, str] = {
+    "agree": "They can all be true together.",
+    "accounts": "Different people give different accounts or opinions of the same thing, and none of them is shown to be wrong.",
+    "ruled_out": (
+        "A fact told in one of them, while speaking of another matter, shows that what another states did not happen or is not so."
+    ),
+    "changed": "The thing has changed between one and another: each was right when it was written.",
+}
+TEXTS_STANDING = STANDING.replace("the notes", "the texts")
 OPEN_HINT = (  # added to the question of the answer step, after the history hint if there is one: people differ
     "(People or offices give different accounts of this, and no note settles it. Report every value or view, say "
     "who gives it, in which note, and which source is more recent, and do not declare one right, even if it is "
@@ -162,13 +188,26 @@ def voices(question: str, notes: list[Note], raw_day: Callable[[str], str | None
     return "\n".join([VOICES_LEAD, *(line for _, line in sorted(lines, key=lambda x: x[0]))])
 
 
-def contrast(disagree: float, contradicted: float) -> str:
+def contrast(disagree: float, contradicted: float, kind: dict[str, float] | None = None, *, one_voice: bool = False) -> str:
     """What the probabilities of CONFLICT and CONTRADICTED say of the notes: "none", "open" (different accounts of the same
-    thing) or "excluded" (one tells a fact that rules out what another states). The answer takes "open" from it; whether a fact
-    rules another out is asked apart (`trial`)."""
+    thing) or "excluded" (one tells a fact that rules out what another states). `kind`: the probabilities of `STANDINGS`, when
+    asked. The answer takes "open" from it; whether a fact rules another out is asked apart (`trial`). `one_voice`: one author wrote
+    them all, on more than one day: what they say changed with time, unless the likeliest answer is that people differ (an author
+    may report what others say)."""
     if disagree <= CONFLICT_MIN and contradicted <= CONTRADICTED_MIN:
         return "none"
-    return "open" if disagree - contradicted > OPEN_MARGIN else "excluded"
+    if kind is None:
+        return "open" if disagree - contradicted > OPEN_MARGIN else "excluded"
+    if one_voice and kind and max(kind, key=kind.__getitem__) != "accounts":
+        return "excluded"
+    said = {**kind, "disagree": disagree, "contradicted": contradicted}
+    lean = OPEN_BIAS + sum(weight * _log_odds(said[name]) for name, weight in OPEN_WEIGHTS.items() if name in said)
+    return "open" if lean > 0 else "excluded"
+
+
+def _log_odds(p: float) -> float:
+    p = min(max(p, 0.01), 0.99)
+    return math.log(p / (1 - p))
 
 
 def _words(text: str) -> set[str]:
@@ -191,6 +230,12 @@ def askable(notes: list[Note]) -> bool:
     return len(notes) >= 2 or any(map(_merged, notes))
 
 
+def _closest(asked: set[str], text: str) -> str:
+    """The paragraph of `text` that shares most words with `asked`, the first of equals; "" when it has none."""
+    paragraphs = [p.strip() for p in _BLANK_LINE.split(text) if p.strip()]
+    return max(paragraphs, key=lambda p: len(asked & _words(p)), default="")  # max keeps the first of equals
+
+
 def _passage(question: str, note: Note, chars: int = PASSAGE_CHARS, *, merged: bool = True) -> str:
     """The paragraph of the note that shares most words with the question (the first on a tie), cut to `chars`.
 
@@ -204,8 +249,7 @@ def _passage(question: str, note: Note, chars: int = PASSAGE_CHARS, *, merged: b
         return len(asked & _words(paragraph))
 
     if not merged or not _merged(note):
-        paragraphs = [p.strip() for p in _BLANK_LINE.split(note.main_body()) if p.strip()]
-        return max(paragraphs, key=shared, default="")[:chars]  # max keeps the first of equals
+        return _closest(asked, note.main_body())[:chars]
     sections = _sections(note)
     if len(sections) == 1:
         picked = sorted(sections[0], key=shared, reverse=True)[:2]  # stable: the first of equals stays first
@@ -218,24 +262,88 @@ def _passage(question: str, note: Note, chars: int = PASSAGE_CHARS, *, merged: b
     return "\n\n".join(_within(picked, chars - 2 * (len(picked) - 1)))  # a long one does not leave the others out
 
 
-def conflict_state(question: str, notes: list[Note], most: int | None = None, *, merged: bool = True) -> str:
+@dataclass(frozen=True)
+class Told:
+    """A note as the classifier is shown it (`told`): with the labels of who says what and when (`text`), and without them, in
+    TEXT_CHARS, as the answer quotes it when it refutes (`plain`)."""
+
+    text: str
+    plain: str
+
+
+def _told(labels: list[str], passages: list[str]) -> Told:
+    plain = [p for passage in passages for p in passage.split("\n\n")]  # each cut alike, so that a later one is not lost
+    text = "\n\n".join(label + passage for label, passage in zip(labels, passages, strict=True))
+    return Told(text, "\n\n".join(_within(plain, TEXT_CHARS - 2 * (len(plain) - 1))))
+
+
+def _label(source: dict[str, Any]) -> str:
+    known = ", ".join(x for x in (source_day(source), author_of(source)) if x)
+    return f"({known}) " if known else ""
+
+
+def _sources_say(note: Note) -> bool:
+    """Whether the sources of a note still say what it says: its body is the one that was generated. With no hash written (a note
+    written by hand, or made elsewhere) they are taken to for a note of one source, and for an entry not filed yet."""
+    generated = note.frontmatter.get("generated")
+    written = generated.get("body_hash") if isinstance(generated, dict) else None
+    if written:
+        return bool(written == body_hash(note.main_body()))
+    return note.rel.startswith(PENDING) or len(note_sources(note.frontmatter)) < 2
+
+
+def _who(note: Note) -> set[tuple[str, str]]:
+    """The author and the day of each source of a note; an unknown author when it has none, or when they no longer say what it says."""
+    sources = note_sources(note.frontmatter) if _sources_say(note) else []
+    return {(author_of(s), source_day(s)) for s in sources} or {("", "")}
+
+
+def told(question: str, note: Note, read_raw: Callable[[str], str | None]) -> Told:
+    """The note's paragraph closest to the question with the day and author of its source; of a note made of more sources, the
+    closest paragraph of each of the latest PASSAGES raw copies, oldest first, in PASSAGE_CHARS. `read_raw`: the text of a raw
+    copy ("/raw/…"), None when it cannot be read; with none to read, and for a note whose sources no longer say what it says
+    (`_sources_say`), the passages of its body, with no label."""
+    if not _sources_say(note):
+        return _told([""], [_passage(question, note)])
+    sources = sorted(note_sources(note.frontmatter), key=source_day)[-PASSAGES:]  # stable, those with no day first
+    if len(sources) < 2:
+        return _told([_label(sources[0]) if sources else ""], [_passage(question, note, merged=False)])
+    asked = _words(question)
+    labels, passages = [], []
+    for source in sources:
+        if paragraph := _closest(asked, read_raw(str(source.get("resource") or "")) or ""):
+            labels.append(_label(source))
+            passages.append(paragraph)
+    if not passages:
+        return _told([""], [_passage(question, note)])
+    return _told(labels, _within(passages, PASSAGE_CHARS - 2 * (len(passages) - 1)))
+
+
+def conflict_state(
+    question: str,
+    notes: list[Note],
+    most: int | None = None,
+    *,
+    merged: bool = True,
+    say: Callable[[Note], str] | None = None,
+) -> str:
     """The question and, for each of the first `MAX_NOTES` notes, its title and the passage closest to the question. `most`: the
     characters the state may take (`ahead_chars`); past them the longest passages are cut to one length, the shorter ones kept whole.
-    With no `most` the state is as it always was."""
+    With no `most` the state is as it always was. `say`: what is shown of each note, in place of its passage."""
     shown = notes[:MAX_NOTES]
     heads = [f"### Note: {n.title}\n" for n in shown]
-    passages = [_passage(question, n, merged=merged) for n in shown]
+    passages = [say(n) if say is not None else _passage(question, n, merged=merged) for n in shown]
     if most is not None:
         passages = _within(passages, most - len(f"Question: {question}\n\n") - sum(map(len, heads)) - 2 * max(0, len(heads) - 1))
     return f"Question: {question}\n\n" + "\n\n".join(h + p for h, p in zip(heads, passages, strict=True))
 
 
-def ahead_chars(question: str, found: list[Note], shown: int, *, merged: bool = True) -> int:
+def ahead_chars(question: str, found: list[Note], shown: int) -> int:
     """The characters of a conflict state on `shown` of the notes the search `found`, asked before the reordering chooses the ones
     read: the question, the block of the first note (the reordering keeps it first) and, for each other block, the mean block of the
     other notes found, which the reordering chooses from. About what a state on the notes it keeps takes: the question costs what it
     did when it was asked after the reordering."""
-    blocks = [len(f"### Note: {n.title}\n{_passage(question, n, merged=merged)}") for n in found]
+    blocks = [len(f"### Note: {n.title}\n{_passage(question, n, merged=False)}") for n in found]
     shown = min(MAX_NOTES, shown, len(blocks))
     others = blocks[1:]
     mean = sum(others) // len(others) if others else 0
@@ -394,14 +502,91 @@ def trial(
     )
     state = f"Question: {question}\n\nThe statement ({_safe_title(note.title)}):\n" + "\n".join(f"- {s}" for s in statement)
     state += "\n\n" + "\n\n".join(shown)
-    questions = {}
+    questions: dict[str, str] = {}
     for i in range(len(texts)):
-        questions[f"a{i}"] = (
+        questions |= _against(i)
+    return Trial(note, statement, texts, state, questions)
+
+
+def _against(i: int) -> dict[str, str]:
+    """The two questions that set the text numbered `i` + 1 against the statement (`Trial.judge`)."""
+    return {
+        f"a{i}": (
             f"Text {i + 1}, even while speaking of another matter, tells a fact because of which the statement cannot be true "
             "as it is written."
-        )
-        questions[f"b{i}"] = f"The statement and Text {i + 1} can both be true, word for word."
-    return Trial(note, statement, texts, state, questions)
+        ),
+        f"b{i}": f"The statement and Text {i + 1} can both be true, word for word.",
+    }
+
+
+@dataclass(frozen=True)
+class Together:
+    """All that is asked of the classifier about the notes found, in one request (`state`, `nouls`, `choices`)."""
+
+    state: str
+    nouls: dict[str, str]
+    choices: dict[str, tuple[str, dict[str, str]]]
+    helps: dict[str, str]  # the key of each question of whether a text helps -> the path of its note
+    voices: dict[str, set[tuple[str, str]]]  # ... -> the author and the day of each of its sources
+    trial: Trial | None  # of the texts set against the statement
+    against: list[int]  # ... their numbers in the state, less one
+
+    def judge(
+        self, probabilities: dict[str, float], kind: dict[str, float]
+    ) -> tuple[dict[str, float], dict[str, float], Refutation | None]:
+        """The probability that each note found helps (by path); those of the conflict questions, with each answer of STANDINGS
+        ("kind_..."); and the text that `Trial.judge` finds against the statement, None with no text set against it."""
+        relevance = {rel: probabilities[key] for key, rel in self.helps.items()}
+        conflict = {key: probabilities[key] for key in ("disagree", "contradicted")}
+        conflict |= {f"kind_{answer}": p for answer, p in kind.items()}
+        said = {voice for key, voices in self.voices.items() if probabilities[key] > HELPS_MIN for voice in voices}
+        authors = {author for author, _ in said}
+        if len(authors) == 1 and "" not in authors and len({day for _, day in said if day}) > 1:
+            conflict["one_voice"] = 1.0
+        if self.trial is None or not self.against:
+            return relevance, conflict, None
+        own = {f"{q}{j}": probabilities[f"{q}{i}"] for j, i in enumerate(self.against) for q in "ab"}
+        return relevance, conflict, self.trial.judge(own)
+
+
+def together(question: str, found: list[Note], made: Trial | None, read_raw: Callable[[str], str | None]) -> Together:
+    """One request on the notes `found` by the search and on `made`, their trial (`trial`): the note of its statement first (else
+    the first found), the others found in their order, those the trial's search added, then the other part of the statement's
+    note. Each is shown as `told` gives it, an added one for the words of the statement; the other part, as the trial has it. A
+    text external or superseded is shown and is not set against the statement. No model call."""
+    head = made.note if made is not None else found[0]
+    once: dict[str, Note] = {}  # each path once, the first of it
+    for n in [head, *found]:
+        once.setdefault(n.rel, n)
+    shown = list(once.values())
+    rels = set(once)
+    added = [n for n, _, own in made.texts if not own and n.rel not in rels] if made is not None else []
+    words = " ".join(made.statement) if made is not None else question
+    texts: list[tuple[Note, str, str, bool]] = []  # note, what is shown, what is quoted, whether another part of `head`
+    for note in [*shown, *added]:
+        said = told(words if note.rel not in rels else question, note, read_raw)
+        texts.append((note, said.text, said.plain, False))
+    if made is not None:
+        texts += [(n, text, text, True) for n, text, own in made.texts if own]
+    state = f"Question: {question}\n\n"
+    if made is not None:
+        state += "The statement (from Text 1):\n" + "\n".join(f"- {s}" for s in made.statement) + "\n\n"
+    state += "\n\n".join(
+        f"### Text {i + 1}: {_safe_title(n.title)}{' (another part)' if own else ''}\n{_safe_text(text)}"
+        for i, (n, text, _, own) in enumerate(texts)
+    )
+    in_search = {n.rel for n in found}
+    helps = {f"r{i}": n.rel for i, (n, _, _, own) in enumerate(texts) if not own and n.rel in in_search}
+    voices = {key: _who(texts[int(key[1:])][0]) for key in helps}
+    nouls = {key: f"Text {int(key[1:]) + 1} helps answer the question." for key in helps}
+    nouls |= {"disagree": TEXTS_CONFLICT, "contradicted": TEXTS_CONTRADICTED}
+    against = []
+    if made is not None:
+        against = [i for i, (n, *_) in enumerate(texts) if i and not n.external and not _superseded(n)]
+        for i in against:
+            nouls |= _against(i)
+        made = replace(made, texts=[(texts[i][0], texts[i][2], texts[i][3]) for i in against])
+    return Together(state, nouls, {"kind": (TEXTS_STANDING, STANDINGS)}, helps, voices, made, against)
 
 
 def refuted_hint(score: float) -> str:

@@ -19,6 +19,7 @@ __copyright__ = (
 
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -145,7 +146,7 @@ class Classifier(HttpModel):
         many, the number its refusal names, kept (`most`) so that `_batches` never sends it more again; when the refusal names no
         number, or for a context it exceeds (characters are a guess at tokens), it gets it in halves."""
         try:
-            return self.ask(state, batch, op=op)
+            answers = self.ask(state, batch, op=op)
         except ModelError as e:
             too_many = _too_many_questions(e)
             if len(batch) < 2 or not (too_many or "context size has been exceeded" in str(e).lower()):
@@ -160,6 +161,11 @@ class Classifier(HttpModel):
             for part in parts:
                 out.update(self._asked(state, {k: batch[k] for k in part}, op))
             return out
+        if not isinstance(answers, Mapping):  # a classifier of one's own may answer anything
+            raise ModelError(f"classifier answered with {type(answers).__name__}, not with a mapping")
+        if missing := [k for k in batch if k not in answers]:  # ... or skip one
+            raise ModelError(f"classifier gave no answer for {missing[0]!r}")
+        return answers
 
     def _batches(self, state: str, questions: dict[str, dict[str, Any]]) -> list[dict[str, dict[str, Any]]]:
         """The questions in groups that fit `request_chars` with the state, and the number of questions the server takes once it said

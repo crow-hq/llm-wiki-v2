@@ -124,7 +124,10 @@ class StepContext:
     # while asking: called by CROW's `select` (`steps_crow._found`) with the notes the search found and how many it reads
     # (`crow.k`), before they are reordered, so that the researcher may start the classifier's conflict question then, beside the reordering
     # (`Researcher._conflict_ahead`); None: no call
-    found_hook: Callable[[list[Note], int], None] | None = field(default=None, repr=False)
+    found_hook: Callable[[list[Note], int], dict[str, float] | None] | None = field(default=None, repr=False)
+    # what the hook returned, when not None: the probability that each note helps the answer, by path ({}: it could not be told); the
+    # reordering takes it instead of asking
+    helps: dict[str, float] | None = field(default=None, repr=False)
     # incremental BM25 index owned by `Wiki`, reused across calls to `steps_crow._closest`; None: build fresh per call
     lexical_index: lexical.Bm25Cache | None = field(default=None, repr=False)
 

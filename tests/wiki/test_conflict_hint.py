@@ -47,6 +47,7 @@ from tests.wiki.test_revisions_replace import HISTORY_OP, NOTE_TITLE, QUESTION, 
 
 CONFLICT_OP = "ask/conflict"
 REFUTE_OP = "ask/refute"
+TOGETHER_OP = "ask/together"
 ASKED = "How is revenue booked?"
 WEIGH = Prompts().load(ANSWER_WEIGH).strip()
 
@@ -511,6 +512,118 @@ def test_the_contrast_of_two_probabilities(disagree: float, contradicted: float,
 
 
 @pytest.mark.parametrize(
+    ("disagree", "contradicted", "kind", "expected"),
+    [
+        (0.5, 0.2, {"accounts": 0.8}, "open"),
+        (0.5, 0.2, {"accounts": 0.2}, "excluded"),
+        (0.5, 0.2, {"accounts": 0.8, "agree": 0.9}, "excluded"),
+        (0.5, 0.2, {"accounts": 0.55, "ruled_out": 0.9, "changed": 0.9}, "open"),
+        (0.5, 0.2, {"accounts": 0.55}, "excluded"),
+        (0.9, 0.0, {}, "open"),  # a probability of 0 or 1 is taken as 0.01 or 0.99
+        (1.0, 1.0, {}, "excluded"),
+        (0.5, 0.5, {}, "excluded"),  # an answer that is missing counts nothing
+        (CONFLICT_MIN, CONTRADICTED_MIN, {"accounts": 1.0}, "none"),  # how the notes stand opens nothing where none is seen
+    ],
+)
+def test_the_contrast_with_how_the_notes_stand(
+    disagree: float, contradicted: float, kind: dict[str, float], expected: str
+) -> None:
+    assert contrast(disagree, contradicted, kind) == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "one_voice", "expected"),
+    [
+        ({"accounts": 0.3, "changed": 0.7}, True, "excluded"),
+        ({"accounts": 0.7, "changed": 0.3}, True, "open"),
+        ({"accounts": 0.3, "changed": 0.7}, False, "open"),
+        ({}, True, "open"),  # no answer on how they stand: as with more voices
+    ],
+)
+def test_one_voice_on_more_days_is_a_change_unless_people_differ(
+    kind: dict[str, float], one_voice: bool, expected: str
+) -> None:
+    assert contrast(0.99, 0.0, kind, one_voice=one_voice) == expected
+
+
+def stands(classifier: FakeClassifier, **probabilities: float) -> None:
+    classifier.add_choice(CONFLICT_OP, max(probabilities, key=probabilities.__getitem__), probabilities, 0.9)
+
+
+@pytest.mark.parametrize("ahead", [True, False])
+def test_with_answer_refute_one_request_also_asks_how_the_notes_stand(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, ahead: bool
+) -> None:
+    classifier.ahead = ahead  # False: asked after the notes are read
+    wiki = make_wiki(bundle, llm, classifier)
+    wiki.cfg.answer_refute = True
+    two_notes(classifier, both(0.5, 0.2), 0.9)  # by the difference alone "excluded"
+    stands(classifier, agree=0.1, accounts=0.8, ruled_out=0.1, changed=0.0)
+    llm.add(ANSWER, "Answer.")
+
+    answer = wiki.ask(ASKED)
+
+    op_sent = TOGETHER_OP if ahead else CONFLICT_OP
+    (sent,) = [questions for op, _, questions in classifier.calls if op == op_sent]
+    assert [k for k in sent if k in ("disagree", "contradicted", "kind")] == ["disagree", "contradicted", "kind"]
+    assert (CONFLICT_OP in classifier.ops) != ahead
+    decision = next(d for d in answer.decisions if d.step == "conflict")
+    assert decision.choice == "open" and decision.confidence == 0.5
+    assert decision.scores == {
+        "disagree": 0.5, "contradicted": 0.2,
+        "kind_agree": 0.1, "kind_accounts": 0.8, "kind_ruled_out": 0.1, "kind_changed": 0.0,
+    }
+    prompt = crow_answer_prompt(llm)
+    assert OPEN_HINT in prompt and SIDES_LEAD not in prompt
+
+
+@pytest.mark.parametrize("ahead", [True, False])
+def test_an_unanswered_choice_is_an_error_and_the_answer_goes_on(
+    bundle: Path, llm: FakeLLM, classifier: FakeClassifier, monkeypatch: pytest.MonkeyPatch, ahead: bool
+) -> None:
+    ask = classifier.ask
+
+    def skips(state: str, questions: dict, *, op: str = "") -> dict:
+        return {key: answer for key, answer in ask(state, questions, op=op).items() if key != "kind"}
+
+    monkeypatch.setattr(classifier, "ask", skips)
+    classifier.ahead = ahead
+    wiki = make_wiki(bundle, llm, classifier)
+    wiki.cfg.answer_refute = True
+    two_notes(classifier, constant(0.9), 0.9)
+    llm.add(ANSWER, "Answer.")
+
+    answer = wiki.ask(ASKED)
+
+    assert answer.text == "Answer."
+    assert [(d.choice, d.fallback) for d in answer.decisions if d.step == "conflict"] == [("error", True)]
+    assert not hinted(crow_answer_prompt(llm))
+
+
+def test_with_no_accounts_a_contrast_is_not_open(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    wiki.cfg.answer_refute = True
+    two_notes(classifier, both(0.9, 0.2))  # by the difference alone "open"
+    stands(classifier, agree=0.1, accounts=0.0, ruled_out=0.9, changed=0.0)
+    llm.add(ANSWER, "Answer.")
+
+    answer = wiki.ask(ASKED)
+
+    assert next(d for d in answer.decisions if d.step == "conflict").choice == "excluded"
+    assert OPEN_HINT not in crow_answer_prompt(llm)
+
+
+def test_without_answer_refute_the_request_has_the_two_questions(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
+    wiki = make_wiki(bundle, llm, classifier)
+    two_notes(classifier, both(0.5, 0.2))
+    llm.add(ANSWER, "Answer.")
+
+    wiki.ask(ASKED)
+
+    assert [list(questions) for op, _, questions in classifier.calls if op == CONFLICT_OP] == [["disagree", "contradicted"]]
+
+
+@pytest.mark.parametrize(
     ("disagree", "contradicted", "score", "choice", "hint"),
     [
         (0.9, 0.0, 0.9, "open", OPEN_HINT),
@@ -535,10 +648,12 @@ def test_one_request_gives_the_hint_of_the_case(
     assert [h for h in (OPEN_HINT, EXCLUDED_HINT, REFUTED_HINT, REFUTED_UNSURE_HINT) if h in prompt] == ([hint] if hint else [])
     assert (SIDES_LEAD in prompt) == (hint == REFUTED_HINT)
     assert (WEIGH in prompt) == (choice == "excluded")
-    assert classifier.ops.count(CONFLICT_OP) == 1
+    assert classifier.ops.count(TOGETHER_OP) == 1
+    assert not {CONFLICT_OP, REFUTE_OP, "retrieve_note"} & set(classifier.ops)
     decision = next(d for d in answer.decisions if d.step == "conflict")
     assert decision.choice == choice and decision.confidence == disagree
-    assert decision.scores == {"disagree": disagree, "contradicted": contradicted}
+    even = {f"kind_{name}": 0.25 for name in ("agree", "accounts", "ruled_out", "changed")}
+    assert decision.scores == {"disagree": disagree, "contradicted": contradicted, **even}
 
 
 @pytest.mark.parametrize("reasoning", [False, True])

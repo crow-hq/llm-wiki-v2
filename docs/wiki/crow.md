@@ -241,33 +241,42 @@ and check on held-out questions, and again when the classifier version changes o
   disagree (above 0.4) and whether one tells something that makes the direct answer of another impossible (above 0.3). Either
   way the question gets a hint (after the history hint), of the kind the two probabilities say: when the first is above the
   second by more than 0.35 the contrast is open (`OPEN_HINT`: report every account, with who gives it, and declare none right);
-  else a fact rules another out (`EXCLUDED_HINT`: begin with what holds and say from which fact it follows). With
+  else a fact rules another out (`EXCLUDED_HINT`: begin with what holds and say from which fact it follows). (With
+  `answer_refute`, below, the kind is weighed otherwise.) With
   either hint, the sentences of the notes closest to the question are set out by day, with who says them and no verdict, right
   before the question (in code, when the prompt has room; not for external notes, nor when archived versions are read). When a
   fact rules another out, the answer is also asked, after the question, to weigh the notes first (`researcher/answer_weigh`), in
   a section that is not given (not with an answer step of your own, nor when archived versions are read); a reply with nothing but
   that section is asked once more without the instruction. `answer_conflicts = false` (`OKF_ANSWER_CONFLICTS`) skips the
   questions and the hints (leaving the answer prompt unchanged).
-  With `answer_refute = true` (`OKF_ANSWER_REFUTE`, off by default, and active only when `answer_conflicts` is on), an answer
-  adds one word-only search and one classifier request (`ask/refute`) when there is a note to test and the prompt can show the
-  pair: sent beside `ask/conflict` while the notes are reordered, without knowing yet whether the contrast is open, or after
-  selection when it cannot go out ahead. With the option on, `ask/conflict` is also asked of a single note made of more sources,
-  so that note can get `OPEN_HINT`. The statement is at most three sentences of the first non-external note that share
-  most words with the question (table headers left out). Set against it are the other first non-external notes, up to four more
-  found by a word-only search for the statement's words (no embedder call), and another part of the first note. External notes
-  and superseded notes never refute anything (and external notes are never the statement). When a text scores above the threshold
-  and is more than one sentence, a second, small request (`ask/refute_sentences`) asks about its sentences one by one, and at
-  most three sentences that decide are quoted (the whole text on an error); with the MCP client's own models each of the two is
-  a request the client answers. When the contrast is not open and a
-  text scores above the threshold, both notes of the pair are kept among the notes read when they fit, the statement and the text are set side
-  by side before the question, the question gets a firm or careful hint depending on the score, and the answer weighs the notes
-  first (`researcher/answer_weigh`); `EXCLUDED_HINT` is not used then. With no refutation to show (no score above the threshold, an error, no
-  pair to show, archived versions read), the answer is composed as with the option off for the same contrast. The two texts, their hint and the weighing go together or not
-  at all (none with a custom answer step or a template that keeps the question in place, when archived versions are read, or
-  when the prompt has no room for the pair). The `refute` decision records the path chosen, its score and the score of each
-  text. Because `answer_refute` adds a classifier call and a search whenever there is a note to test and the prompt can show the
-  pair, an answer costs about a quarter more
-  and takes about a quarter longer, and a light model may see contradictions that are not there; turn it on when a wiki often holds indirect facts in other notes
+  With `answer_refute = true` (`OKF_ANSWER_REFUTE`, off by default, and active only when `answer_conflicts` is on), the answer
+  also tries to refute what the first note states, with one more word-only search. Each note is shown to the classifier with
+  the day and author of its source; of a note made of more sources, the paragraph of each of its latest four raw copies
+  closest to the question, oldest first (its body instead, when it was edited by hand, when it is of more sources and was not generated, or no copy can be read). Where CROW
+  reorders the notes, one request (`ask/together`) takes the place of `retrieve_note`, `ask/conflict` and `ask/refute`: which
+  texts help, whether they disagree, how they stand to each other, and which text makes the statement impossible. It is asked
+  of all the notes the search found. Where it cannot go out (the MCP client's own models, a model whose window is known, one
+  note, reordering off, a `select` step of your own, archived versions to read, a custom answer step or a template that keeps
+  the question in place, notes too long for half of the classifier's `request_chars`), `ask/conflict` and `ask/refute` are asked apart after the notes are chosen, and `ask/conflict` is
+  also asked of a single note made of more sources, so that note can get `OPEN_HINT`. With the option on, which hint the
+  contrast gets is weighed from the two probabilities and from how the notes stand (they can all be true, people give
+  different accounts, a fact rules one out, the thing has changed), so that two people who disagree are not taken for one
+  note ruling out another. Where one request asks and one author wrote all the texts that help, on more than one day, it is
+  taken as a change unless people differ. The statement is at most three sentences of the first non-external note that share most words with
+  the question (table headers left out). Set against it are the other notes, those a word-only search for the statement's
+  words adds (no embedder call), and another part of the first note. External notes and superseded notes never refute
+  anything (and external notes are never the statement). When a text scores above the threshold, the contrast is not open and
+  the text is more than one sentence, a second, small request (`ask/refute_sentences`) asks about its sentences one by one,
+  and at most three sentences that decide are quoted (the whole text on an error); with the MCP client's own models each is a
+  request the client answers. Then both notes of the pair are kept among the notes read when they fit, the statement and the
+  text are set side by side before the question, the question gets a firm or careful hint depending on the score, and the
+  answer weighs the notes first (`researcher/answer_weigh`); `EXCLUDED_HINT` is not used then. With no refutation to show (no
+  score above the threshold, no pair to show, archived versions read), the answer is composed for its contrast alone. The two
+  texts, their hint and the weighing go together or not at all (none with a custom answer step or a template that keeps the
+  question in place, when archived versions are read, or when the prompt has no room for the pair). An error of
+  `ask/together` keeps the order of the search and adds no hint. The `refute` decision records the path chosen, its score and
+  the score of each text. With the option on, an answer costs about a quarter more and takes from a quarter to a
+  third longer, and a light model may see contradictions that are not there; turn it on when a wiki often holds indirect facts in other notes
   that can rule out what a direct note states. In classic mode these checks are absent: code decides alone.
 - **Update arcs (an extension).** When a document is filed, `match` also asks, in the same request, whether it amends, replaces or
   withdraws the notes whose sources it names or that share rare values with it (`classifier/update`, a Noul and a Choice each, at

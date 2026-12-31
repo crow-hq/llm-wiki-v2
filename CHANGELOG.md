@@ -16,19 +16,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `answer_refute` (`OKF_ANSWER_REFUTE`, off by default, CROW with `answer_conflicts` on): adds one word-only search and one
-  classifier request (`ask/refute`) to an answer when there is a note to test and the prompt can show the pair, testing what the
-  first note states (at most three sentences) against other notes (including notes found for the statement's own words, never
-  external or superseded notes) and another part of itself. Beside the reordering, `ask/refute` goes out without knowing yet
-  whether the contrast is open. A second, small request (`ask/refute_sentences`) goes only when a text seems to rule the
-  statement out, to quote at most three sentences of it that decide. With the MCP client's own models each of them is a request
-  the client answers. With the option on, `ask/conflict` is also asked of a single note made of more sources, so that note can
-  get the open hint. When the contrast is not open and a text rules the statement out, both notes of the pair are kept among
-  those read when they fit, the statement and the text are set side by side before the question, and the answer gets a hint and
-  weighs the notes first (`researcher/answer_weigh`). With nothing to show, the answer is composed as with the option off. With
-  it on, an answer costs about a quarter more, up to two thirds more with a model that reasons at length, takes about a quarter
-  longer, up to half, and a light model may see contradictions that are not there; turn it on when a wiki often holds indirect
-  facts in other notes that can overturn a direct note.
+- `answer_refute` (`OKF_ANSWER_REFUTE`, off by default, CROW with `answer_conflicts` on): the answer tests what the first note
+  states (at most three sentences) against other notes (including notes found by one more word-only search for the
+  statement's own words, never external or superseded notes) and another part of itself. Each note is shown to the classifier
+  with the day, the author and, when made of more sources, the words of each. Where CROW reorders the notes, one request
+  (`ask/together`) takes the place of the reordering and the conflict question and asks this too; where it cannot go out (the
+  MCP client's own models, a known window, one note, reordering off, a request too large), `ask/conflict` and `ask/refute` are asked apart, and
+  `ask/conflict` also of a single note made of more sources. How the notes stand to each other is asked too, so that two
+  people who disagree are not taken for one note ruling out another; in the one request, when one author wrote all the texts
+  that help, on more than one day, it is taken as a change unless people differ. When the contrast is not open and a text rules the
+  statement out, a second, small request (`ask/refute_sentences`) picks at most three sentences of it that decide, both notes
+  of the pair are kept among those read when they fit, the statement and the text are set side by side before the question,
+  and the answer gets a hint and weighs the notes first (`researcher/answer_weigh`). With the option off nothing changes. With
+  it on, an answer costs about a quarter more and takes from a quarter to a third longer, and a light model may see
+  contradictions that are not there; turn it on when a wiki often holds indirect facts in other notes that can overturn a
+  direct note.
 
 ### Changed
 

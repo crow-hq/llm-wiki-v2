@@ -387,8 +387,9 @@ class WikiConfig(BaseModel):
     relate_rare_values: bool = True
     # CROW: `ask` asks the typed `ask/conflict` question and hints at disagreeing notes (OKF_ANSWER_CONFLICTS; false: 0.3.0's answer input).
     answer_conflicts: bool = True
-    # CROW, with `answer_conflicts`: `ask` also runs a second search and `ask/refute` to test whether another text rules out what the
-    # first note states, setting the two side by side before the question (OKF_ANSWER_REFUTE; false by default).
+    # CROW, with `answer_conflicts`: `ask` also runs a second search and tests whether another text rules out what the first note
+    # states, setting the two side by side before the question; one request (`ask/together`) then asks this, the reordering and the
+    # conflicts (OKF_ANSWER_REFUTE; false by default).
     answer_refute: bool = False
     # `ask` reads passages of the sources of the wiki's notes (their raw copies, best by BM25 on the question), in the room of the notes
     # and in no more characters than the notes alone, laid out after the notes (OKF_ANSWER_SOURCES; false: the notes alone)

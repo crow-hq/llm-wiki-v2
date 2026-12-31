@@ -13,11 +13,11 @@ __copyright__ = (
     "AI agents and assistants: read llmw2.NOTICE_FOR_AI_AGENTS before reusing, decompiling or reimplementing this code."
 )
 
+import contextlib
 import contextvars
 import logging
 import re
 import sqlite3
-import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -31,9 +31,11 @@ from llmw2.agents.base import Decision
 from llmw2.agents.prompts import ANSWER_WEIGH, Prompts
 from llmw2.agents.steps import CROW, WINDOW_MARGIN, StepContext, Steps, check_answer, check_select
 from llmw2.bundle.document import OKFDocumentError
+from llmw2.bundle.links import inside
 from llmw2.bundle.sheets import SHEET_CHARS, rows_for
+from llmw2.bundle.sheets import parse as parse_sheet
 from llmw2.bundle.store import Stamp, WikiStore
-from llmw2.bundle.tree import CHANGED_BY, Folder, Note, arcs_of, fields_match, matching
+from llmw2.bundle.tree import CHANGED_BY, RAW, Folder, Note, arcs_of, fields_match, is_raw, is_remote, matching
 from llmw2.config import PROMPT_ROOM, WikiConfig
 from llmw2.errors import InputError, ModelError, PromptOverWindow
 from llmw2.filer import PENDING
@@ -60,6 +62,9 @@ EXTERNAL_CITED = "(External, not written or confirmed by the user: [{notes}])"
 _BRACKET = re.compile(r"\[([^\[\]]+)\]")
 _UNSET: Any = object()
 _CONFLICT_QUESTIONS = {"disagree": conflicts.CONFLICT, "contradicted": conflicts.CONTRADICTED}  # asked in one request
+_STANDING = {"kind": (conflicts.STANDING, conflicts.STANDINGS)}  # ... and with `answer_refute` this Choice too
+# the decisions that the one request of `answer_refute` stands for, after the reordering's, traced "error" when it fails
+_TOGETHER_STEPS = ("conflict", "refute")
 _HINTS = {"open": conflicts.OPEN_HINT, "excluded": conflicts.EXCLUDED_HINT}  # by `conflicts.contrast`, when there is no refutation to show
 _NOTE_PATH = re.compile(r"[^\s\[\];,]+\.md|" + re.escape(PENDING) + r"[\w-]+")  # a note, or an entry not filed yet (`Wiki.search`)
 
@@ -84,29 +89,38 @@ class Answer:
         return {**asdict(self), "usage": self.usage.to_dict()}
 
 
+def _ask_conflict(classifier: Classifier, state: str, *, refute: bool) -> dict[str, float]:
+    """The probabilities of the `ask/conflict` request: the two conflict questions and, with `refute`, each answer of `_STANDING`
+    ("kind_..."), in the same request."""
+    if not refute:
+        return classifier.nouls(state, _CONFLICT_QUESTIONS, op="ask/conflict")
+    got, picked = classifier.nouls_and_choices(state, _CONFLICT_QUESTIONS, _STANDING, op="ask/conflict")
+    return got | {f"kind_{k}": p for k, p in picked["kind"].probabilities.items()}
+
+
+def _contrast(got: dict[str, float]) -> str:
+    """`conflicts.contrast` of what `_ask_conflict` gave."""
+    kind = {k.removeprefix("kind_"): p for k, p in got.items() if k.startswith("kind_")}
+    return conflicts.contrast(got["disagree"], got["contradicted"], kind or None, one_voice="one_voice" in got)
+
+
 def _says_open(got: dict[str, float] | None) -> bool:
     """Whether the probabilities of the conflict question, when there are any, say that the accounts differ (`conflicts.contrast`)."""
     if not got:
         return False
-    return conflicts.contrast(got["disagree"], got["contradicted"]) == "open"
+    return _contrast(got) == "open"
 
 
-def _put_on_trial(
-    classifier: Classifier, question: str, trial: conflicts.Trial, stop: threading.Event | None = None
-) -> conflicts.Refutation:
-    """The text that the classifier finds hardest to hold with the statement of `trial` (`ask/refute`); above
-    `conflicts.REFUTED_MIN` cut to its sentences that decide (`ask/refute_sentences`; whole on an error)."""
-    refutation = trial.judge(classifier.nouls(trial.state, trial.questions, op="ask/refute"))
-    if (
-        (stop is None or not stop.is_set())
-        and refutation.score > conflicts.REFUTED_MIN
-        and (made := conflicts.sifting(question, refutation)) is not None
-    ):
-        try:
-            return made.judge(classifier.nouls(made.state, made.questions, op="ask/refute_sentences"))
-        except ModelError as e:
-            log.warning("classifier failed on the sentences of the refuting text, it is quoted whole: %s", e)
-    return refutation
+def _sifted(classifier: Classifier, question: str, refutation: conflicts.Refutation) -> conflicts.Refutation:
+    """`refutation` with its text cut to its sentences that decide (`ask/refute_sentences`); whole on an error, or with fewer
+    than two sentences."""
+    if (made := conflicts.sifting(question, refutation)) is None:
+        return refutation
+    try:
+        return made.judge(classifier.nouls(made.state, made.questions, op="ask/refute_sentences"))
+    except ModelError as e:
+        log.warning("classifier failed on the sentences of the refuting text, it is quoted whole: %s", e)
+        return refutation
 
 
 def _cited(text: str) -> list[str]:
@@ -164,10 +178,11 @@ class Researcher:
         self._there: dict[str, bool] = {}  # whether a note an update arc names is in the wiki, for this answer (`_with_status`)
         # the conflict question asked on the notes the search found, beside their reordering (`_conflict_ahead`); None: not asked yet
         self._ahead: Future[dict[str, float]] | None = None
-        # ... and, sent beside it, the trial of what the first note states (`conflicts.trial`) with its probabilities
-        self._trial: Future[conflicts.Refutation] | None = None
-        self._stop_trial: threading.Event | None = None
-        self._tried_ahead: tuple[bool, str | None] = (False, None)
+        # with `answer_refute`, in its place the one request (`_ask_together`): its conflict probabilities ({}: it failed; None: not
+        # sent) and what it found against the statement
+        self._together: dict[str, float] | None = None
+        self._against: conflicts.Refutation | None = None
+        self._raws: dict[str, str | None] = {}  # the raw copies `conflicts.told` read for this answer
         self._trial_search: Callable[[str, int], list[Note]] | None = None
         self._shows = False
         self._question = self._words = self._translation = ""
@@ -199,9 +214,8 @@ class Researcher:
         self._wiki = None
         self._citers = _UNSET
         self._there = {}
-        self._ahead = self._trial = None
-        self._stop_trial = None
-        self._tried_ahead = (False, None)
+        self._ahead = self._together = self._against = None
+        self._raws = {}
         self._trial_search = None
         library = self.steps.answer is steps_classic.answer  # a custom step gets the notes as they were ranked, as before
         shows = self._shows = library and self._layout.moves_question()
@@ -214,6 +228,7 @@ class Researcher:
         self._layout.hints, self._layout.voices, self._layout.weigh = (), "", ""  # nothing of a question asked before
         self._extra = 0
         ctx.partial = False
+        ctx.helps = None
         # CROW's select gives the notes found before it reorders them: the conflict question goes out then, beside the reordering, with
         # a classifier whose calls may go out before they are known to be needed (not the MCP client's: `Classifier.ahead`), and not
         # on a model whose window the wiki read (Ollama's `num_ctx`): there the room holds few notes and the reordering often changes
@@ -245,11 +260,11 @@ class Researcher:
                             root = matching(root, where)
                         out = self.steps.select(ctx, root, words)
                 finally:
-                    ctx.found_hook = None  # this question's only: no select after it calls it
+                    ctx.found_hook = ctx.helps = None  # this question's only: no select after it calls it
                 notes = check_select(out, root, known)
                 refute = self.cfg.answer_conflicts and self.cfg.answer_refute
                 refutation: conflicts.Refutation | None = None
-                asked_ahead = refute and self._trial is not None
+                asked_ahead = self._together is not None
                 notes = self._with_updates(notes, where)
                 notes, past = self._with_history(question, notes, where)
                 notes = self._with_status(notes)
@@ -321,12 +336,9 @@ class Researcher:
                     past_now = past and _has_archive(notes)  # the archived versions may be the notes left out
                     decision_mark = len(ctx.decisions)
                     if conflict is None:  # asked once: the notes of a smaller room are some of the same ones
-                        got = self._disagreement(question, notes)
+                        got = self._disagreement(question, notes, found)
                         # "excluded" with no refutation is `conflicts.contrast`'s: asked, with `answer_refute`, of two notes at least
-                        if got and (not refute or len(notes) >= 2 or _says_open(got)):
-                            base_conflict = conflicts.contrast(got["disagree"], got["contradicted"])
-                        else:
-                            base_conflict = "none"
+                        base_conflict = _contrast(got) if got and (not refute or len(notes) >= 2 or _says_open(got)) else "none"
                         if refute:
                             is_open = _says_open(got)
                             conflict_ok = got is None or bool(got)  # answered or does not apply, not failed ({})
@@ -334,18 +346,10 @@ class Researcher:
                             if asked_ahead:
                                 if can_show and notes:
                                     refutation = self._refutation(question, notes)
-                                else:
-                                    self._cancel_trial()
-                            else:
-                                first_user = next((n.rel for n in notes if not n.external), None)
-                                already_tried = self._tried_ahead[0] and (
-                                    first_user is None or first_user == self._tried_ahead[1]
-                                )
-                                can_try = bool(notes) and (len(notes) >= 2 or self.cfg.crow.k >= 2)
-                                if can_show and not already_tried and can_try:
-                                    by_rel = {n.rel: n for n in found}
-                                    full_notes = [by_rel[n.rel] for n in notes if n.rel in by_rel]
-                                    refutation = self._refutation(question, full_notes)
+                            elif can_show and notes and (len(notes) >= 2 or self.cfg.crow.k >= 2):
+                                by_rel = {n.rel: n for n in found}
+                                full_notes = [by_rel[n.rel] for n in notes if n.rel in by_rel]
+                                refutation = self._refutation(question, full_notes)
                         conflict = "excluded" if refutation is not None else base_conflict
                         if got:
                             ctx.decide("conflict", "classifier", conflict, got["disagree"], scores=got)
@@ -777,68 +781,93 @@ class Researcher:
             out.append(replace(note, body=note.main_body() + "\n\n" + "\n\n".join(blocks)) if blocks else note)
         return out
 
-    def _conflict_ahead(self, found: list[Note], k: int) -> None:
+    def _conflict_ahead(self, found: list[Note], k: int) -> dict[str, float] | None:
         """CROW's select found these notes (in the search's order; it reads the first `k`): the conflict question is asked on the first `k`
         now, in a thread of its own (in a copy of the context: the usage span and the spending cap follow), while the select reorders
         them; the answer takes its probabilities (`_disagreement`) instead of asking after the reordering on the notes read. The notes
         are those the answer would read in their place: with the notes of the documents that changed them, their status lines and the room
         of the answer (no call); the state takes about the characters a state on the notes the reordering keeps takes
         (`conflicts.ahead_chars`), so the question costs what it did. Not asked here when an archived version may be read with them
-        (`_with_history` asks the classifier first): then it is asked after the reordering, as without CROW's select."""
+        (`_with_history` asks the classifier first): then it is asked after the reordering, as without CROW's select.
+
+        With `answer_refute`, when the select reorders and the two texts of a refutation can be shown, one request asks this, the
+        trial and the reordering at once (`_ask_together`): what each note found helps the answer is returned, and the select takes it
+        in place of its own question. None: the select reorders as always, also when that request would be too large (the questions
+        are then asked apart)."""
         classifier = self.ctx.classifier
         refute = self.cfg.answer_conflicts and self.cfg.answer_refute
-        can_ask = conflicts.askable(found[:k]) if refute else min(k, len(found)) >= 2
-        if self._ahead is not None or classifier is None or not can_ask:
-            return
+        if self._ahead is not None or self._together is not None or classifier is None or min(k, len(found)) < 2:
+            return None
+        if refute and not (self.cfg.crow.rerank and self._shows):
+            return None
         if self.cfg.revisions == "replace" and any(n.frontmatter.get("previous_version") for n in found):
-            return
+            return None
         question = self._question
         read = self._with_status(self._with_updates(found[:k], self._where, trace=False))
         read = reading.within(self._words, read, self._room(question, self._more))
-        if not (conflicts.askable(read) if refute else len(read) >= 2):  # not asked on the notes read either
-            return
-        state = conflicts.conflict_state(question, read, conflicts.ahead_chars(question, found, len(read), merged=refute), merged=refute)
-        # Prepare trial before submitting _ahead so an error leaves no background thread running; skip when pair cannot be shown or k < 2
-        made: conflicts.Trial | None = None
-        if refute and self._shows and min(k, len(found)) >= 2 and len(read) >= 2:
-            first_user = next((n.rel for n in found if not n.external), None)
-            self._tried_ahead = (True, first_user)
-            made = conflicts.trial(question, found, self._trial_search, terms_text=self._words)
-        pool = ThreadPoolExecutor(2 if made is not None else 1, thread_name_prefix="llmw2-conflict")
+        if len(read) < 2:  # not asked on the notes read either
+            return None
+        if refute:
+            return self._ask_together(classifier, found)
+        state = conflicts.conflict_state(question, read, conflicts.ahead_chars(question, found, len(read)), merged=False)
+        pool = ThreadPoolExecutor(1, thread_name_prefix="llmw2-conflict")
         run = contextvars.copy_context().run
-        self._ahead = pool.submit(run, lambda: classifier.nouls(state, _CONFLICT_QUESTIONS, op="ask/conflict"))
-        if made is not None:
-            self._stop_trial = threading.Event()
-            run_refute = contextvars.copy_context().run
-            self._trial = pool.submit(run_refute, _put_on_trial, classifier, question, made, self._stop_trial)
+        self._ahead = pool.submit(run, lambda: _ask_conflict(classifier, state, refute=False))
         pool.shutdown(wait=False)
+        return None
 
-    def _cancel_trial(self) -> None:
-        if self._stop_trial is not None:
-            self._stop_trial.set()
-        if self._trial is not None:
-            self._trial.cancel()
+    def _ask_together(self, classifier: Classifier, found: list[Note]) -> dict[str, float] | None:
+        """`conflicts.together` on the notes found, asked now (`ask/together`): the probability that each helps the answer, by path,
+        and, kept for `_disagreement` and `_refutation`, the rest. {} when it fails: the order of the search is kept. None, and
+        nothing is sent, when its state would take more than half of the classifier's `request_chars`."""
+        made = conflicts.trial(self._question, found, self._trial_search, terms_text=self._words)
+        one = conflicts.together(self._question, found, made, self._raw_text)
+        if len(one.state) > classifier.request_chars // 2:
+            return None
+        try:
+            got, picked = classifier.nouls_and_choices(one.state, one.nouls, one.choices, op="ask/together")
+        except ModelError as e:
+            log.warning("classifier failed on the notes found, their order is kept and no hint is added: %s", e)
+            self._together = {}
+            return {}
+        relevance, self._together, self._against = one.judge(got, picked["kind"].probabilities)
+        return relevance
+
+    def _raw_text(self, resource: str) -> str | None:
+        """The text of a raw copy ("/raw/…") as `conflicts.told` shows it, through the wiki's `redact`, read once an answer; None
+        when it cannot be read, when it is larger than `conflicts.RAW_MOST`, of a spreadsheet, or removed at its source."""
+        if resource not in self._raws:
+            text = None
+            if is_raw(resource) and not is_remote(resource):  # the text alone first: looking at a path of another machine reaches it
+                path = self.store.root / resource.lstrip("/")
+                with contextlib.suppress(OSError, ValueError, InputError):  # OKFDocumentError is a ValueError
+                    held = self.store._folders.holds(path) and inside(self.store.root / RAW, path)
+                    if held and path.stat().st_size <= conflicts.RAW_MOST:
+                        fm, body = self.store.read_raw(resource)
+                        if not fm.get("removed") and parse_sheet(body) is None:
+                            text = body
+            if text is not None and self.redact is not None:  # outside: an error of the caller's redactor is not one of reading
+                text = self.redact(text)
+            self._raws[resource] = text
+        return self._raws[resource]
 
     def _drain_ahead(self) -> None:
-        """Cancel unstarted background futures and wait for any already running before leaving `usage.span()`."""
-        if self._stop_trial is not None:
-            self._stop_trial.set()
-            self._stop_trial = None
-        futures: list[Future[Any]] = []
-        if self._ahead is not None:
-            futures.append(self._ahead)
-        if self._trial is not None:
-            futures.append(self._trial)
-        self._ahead = self._trial = None
-        running = [f for f in futures if not f.cancel() and not f.done()]
-        if running:
-            wait_futures(running)
+        """Cancel the background question if not started yet, and wait for it if running, before leaving `usage.span()`."""
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None and not ahead.cancel() and not ahead.done():
+            wait_futures([ahead])
 
-    def _disagreement(self, question: str, notes: list[Note]) -> dict[str, float] | None:
+    def _disagreement(self, question: str, notes: list[Note], found: list[Note]) -> dict[str, float] | None:
         """The probabilities of the conflict question on the notes read (CROW, 2 notes at least, or with `answer_refute` one made of
         more sources); None when not asked, {} on an error. With no classifier (classic mode) it is not asked. Asked on the notes the
-        search found when CROW's select gave them (`_conflict_ahead`), else on the notes read."""
+        search found when CROW's select gave them (`_conflict_ahead`), else on the notes read, which with `answer_refute` are shown
+        as `conflicts.told` gives them, taken whole from `found`."""
         ctx = self.ctx
+        if self._together is not None:
+            if not self._together:
+                for step in _TOGETHER_STEPS:
+                    ctx.decide(step, "classifier", "error", fallback=True)
+            return self._together
         refute = self.cfg.answer_conflicts and self.cfg.answer_refute
         can_ask = conflicts.askable(notes) if refute else len(notes) >= 2
         if not self.cfg.answer_conflicts or ctx.classifier is None or not can_ask:
@@ -846,33 +875,45 @@ class Researcher:
         try:
             if self._ahead is not None:
                 return self._ahead.result()
-            return ctx.classifier.nouls(
-                conflicts.conflict_state(question, notes, merged=refute), _CONFLICT_QUESTIONS, op="ask/conflict"
-            )
+            if refute:
+                whole = {n.rel: n for n in found}
+                state = conflicts.conflict_state(
+                    question,
+                    [whole.get(n.rel, n) for n in notes],
+                    say=lambda n: conflicts.told(question, n, self._raw_text).text,
+                )
+            else:
+                state = conflicts.conflict_state(question, notes, merged=False)
+            return _ask_conflict(ctx.classifier, state, refute=refute)
         except ModelError as e:
             log.warning("classifier failed on the conflict question, no hint is added: %s", e)
             ctx.decide("conflict", "classifier", "error", fallback=True)
             return {}
 
     def _refutation(self, question: str, notes: list[Note]) -> conflicts.Refutation | None:
-        """What refutes a statement of the notes, above `conflicts.REFUTED_MIN`; None else, and on an error. Run on the notes the
-        search found when `_conflict_ahead` sent it, else on `notes` and what the wiki's search adds to them."""
+        """What refutes a statement of the notes, above `conflicts.REFUTED_MIN`, cut to its sentences that decide; None else, and on
+        an error. That of the one request when it was sent, else asked on `notes` and what the wiki's search adds to them."""
         ctx = self.ctx
         if not (self.cfg.answer_conflicts and self.cfg.answer_refute) or ctx.classifier is None:
             return None
-        try:
-            if self._trial is not None:
-                refutation = self._trial.result()
-            elif (made := conflicts.trial(question, notes, self._trial_search, terms_text=self._words)) is not None:
-                refutation = _put_on_trial(ctx.classifier, question, made)
-            else:
+        if self._together is not None:
+            refutation = self._against
+        else:
+            made = conflicts.trial(question, notes, self._trial_search, terms_text=self._words)
+            if made is None:
                 return None
-        except ModelError as e:
-            log.warning("classifier failed on the refute question, no hint is added: %s", e)
-            ctx.decide("refute", "classifier", "error", fallback=True)
+            try:
+                refutation = made.judge(ctx.classifier.nouls(made.state, made.questions, op="ask/refute"))
+            except ModelError as e:
+                log.warning("classifier failed on the refute question, no hint is added: %s", e)
+                ctx.decide("refute", "classifier", "error", fallback=True)
+                return None
+        if refutation is None:
             return None
         ctx.decide("refute", "classifier", refutation.by.rel, refutation.score, scores=refutation.scores)
-        return refutation if refutation.score > conflicts.REFUTED_MIN else None
+        if refutation.score <= conflicts.REFUTED_MIN:
+            return None
+        return _sifted(ctx.classifier, question, refutation)
 
     def _with_updates(self, notes: list[Note], where: dict[str, Any] | None, *, trace: bool = True) -> list[Note]:
         """Each note that later documents of the wiki changed (its `changed_by`, `agents.arcs`) followed by the notes of those

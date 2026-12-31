@@ -114,20 +114,18 @@ def test_the_conflict_question_goes_out_beside_the_reordering(bundle: Path, llm:
     assert gated.ops.count(CONFLICT_OP) == 1
 
 
-def test_the_refute_question_goes_out_beside_the_reordering_too(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
-    gated = TimedClassifier(classifier.usage, wait_for="ask/refute")
-    wiki = make_wiki(bundle, llm, gated)
+def test_with_answer_refute_one_request_takes_the_place_of_the_reordering(
+    bundle: Path, llm: FakeLLM, timed: TimedClassifier
+) -> None:
+    wiki = make_wiki(bundle, llm, timed)
     wiki.cfg.answer_refute = True
-    two_notes(gated, constant(0.9))
+    two_notes(timed, constant(0.9))
     llm.add(ANSWER, "Answer.")
 
-    try:
-        wiki.ask(ASKED)
-    finally:
-        gated.ahead_started.set()
+    wiki.ask(ASKED)
 
-    assert gated.started_during_rerank
-    assert gated.ops.count("ask/refute") == 1
+    assert timed.ops.count("ask/together") == 1
+    assert not {RERANK_OP, CONFLICT_OP, "ask/refute"} & set(timed.ops)
 
 
 def test_the_state_is_on_the_notes_found_in_the_search_order(bundle: Path, llm: FakeLLM, classifier: FakeClassifier) -> None:
