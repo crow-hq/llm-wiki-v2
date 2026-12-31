@@ -9,7 +9,8 @@ settles (`contrast`): then the answer step gets OPEN_HINT and the sentences of t
 
 With `answer_refute` it also tries to refute what would be answered (`trial`): the sentences of the first note closest to the
 question against other texts, those a search for their own words finds among them. When one of these cannot hold together with
-them, the answer step gets the two set side by side (`side_by_side`) and the hint of `refuted_hint`. Then each note is shown to
+them, the answer step gets the two set side by side (`side_by_side`) and the hint of `refuted_hint`. When the thing changed
+with time (`contrast`), it gets instead what the notes tell of it by day (`by_day`) and CHANGED_HINT. Then each note is shown to
 the classifier with its day, who speaks and, when made of more sources, their own words (`told`), and one request asks all of
 it beside the reordering (`together`): which texts help, whether they disagree and how they stand to each other (`STANDING`),
 and which makes the statement impossible. Where that request cannot go out, the questions are asked apart.
@@ -31,14 +32,16 @@ from typing import Any
 
 from llmw2.agents.reading import DAY_LABEL, PLAIN, author_of, note_day
 from llmw2.bundle.store import body_hash
-from llmw2.bundle.tree import CHANGED_BY, PENDING, Note, arc_state, arcs_of, latest_source, note_sources, source_day
+from llmw2.bundle.tree import CHANGED_BY, PENDING, Note, arc_state, arcs_of, is_raw, latest_source, note_sources, source_day
+from llmw2.passageindex import latest_raws
 
 __all__ = [
-    "CONFLICT", "CONFLICT_MIN", "CONTRADICTED", "CONTRADICTED_MIN", "EXCLUDED_HINT", "HELPS_MIN", "MAX_NOTES", "OPEN_BIAS", "OPEN_HINT",
-    "OPEN_MARGIN", "OPEN_WEIGHTS", "PASSAGE_CHARS", "RAW_MOST", "REFUTED_HINT", "REFUTED_MIN", "REFUTED_SURE",
-    "REFUTED_UNSURE_HINT", "STANDING", "STANDINGS", "TEXTS_CONFLICT", "TEXTS_CONTRADICTED", "TEXTS_STANDING", "Refutation",
-    "Sifting", "Together", "Told", "Trial", "ahead_chars", "askable", "conflict_state", "contrast", "refuted_hint",
-    "side_by_side", "sifting", "together", "told", "trial", "voices",
+    "CHANGED_HINT", "CONFLICT", "CONFLICT_MIN", "CONTRADICTED", "CONTRADICTED_MIN", "EXCLUDED_HINT", "HELPS_MIN", "MAX_NOTES",
+    "OPEN_BIAS", "OPEN_HINT", "OPEN_MARGIN", "OPEN_WEIGHTS", "PASSAGE_CHARS", "RAW_MOST", "REFUTED_HINT", "REFUTED_MIN",
+    "REFUTED_SURE", "REFUTED_TIMED_HINT", "REFUTED_TIMED_UNSURE_HINT", "REFUTED_UNSURE_HINT", "STANDING", "STANDINGS",
+    "TEXTS_CONFLICT", "TEXTS_CONTRADICTED", "TEXTS_STANDING", "Refutation", "Sifting", "Together", "Told", "Trial", "ahead_chars",
+    "askable", "by_day", "conflict_state", "contrast", "refuted_hint", "side_by_side", "sifting", "together",
+    "told", "trial", "voices",
 ]
 
 CONFLICT_MIN = 0.4  # the probability that the notes disagree, above which the hint is added
@@ -70,6 +73,9 @@ SENTENCE_LEAST = 12  # ... each longer than this many characters
 DECISIVE = 3  # ... and at most this many of them quoted
 DECISIVE_SHARE = 0.5  # ... each with at least this share of the highest probability
 SIDES_LEAD = "Two things the notes tell, set side by side:"
+BY_DAY_LEAD = "What the notes tell of it, by day:"
+BY_DAY_MORE = 2  # ... the statement, the text that differs and, of the other texts that do, at most this many (`by_day`)
+NO_DAY = "(no day)"  # ... a line whose day is not known, after the others
 
 CONFLICT = "The notes do not all agree on the answer to the question: at least one gives a value that another contradicts."
 # asked in the same request as CONFLICT: what one note says happened may rule out what another states, with no value given twice
@@ -98,23 +104,47 @@ EXCLUDED_HINT = (  # ... or this one (no refutation to show): a fact rules out w
     "begin the answer with what holds, say from which fact it follows, and that the other note says otherwise. If "
     "all the notes can be true together, just answer the question.)"
 )
-REFUTED_HINT = (  # ... or this one, after the two texts `side_by_side`: the second rules out the first
+CHANGED_HINT = (  # ... or this one: a thing that changed with time (`answer_refute`), after `by_day`
+    "(What the notes say of this may have changed with time. First work out the time each speaks of: it is not always the "
+    "day it was written, since a note may recall how things were before, or announce how they will be from a later day. If the "
+    "notes add up or speak of different things, or the question asks when or how it changed, just answer it from them. If "
+    "the question asks about a time of its own (a day, a period, before, at first), answer with what held then. Otherwise the "
+    "answer is what the latest note that tells how things are on its own day says of them, even if it only mentions them in "
+    "passing: begin with that, say who says it and when, then what the other notes say. A change announced for later holds "
+    "from its day on: say which day, and if that day has already come, begin with it. Say that it changed only if a note says "
+    "so. One exception: if a later account by someone else says that it was already so at the time of an earlier one that says "
+    "otherwise, the two disagree: report both, with who says each, and choose neither. Who corrects their own words is to be "
+    "believed.)"
+)
+# The hints of the two texts `side_by_side`, in pieces: the second rules out the first. The "timed" ones also weigh the time each
+# speaks of, when the classifier finds "changed" likelier than "ruled_out"
+_REFUTED_CHECK = (
     "(Before answering, look at the two things set side by side after the notes, and check whether the first can be "
     "true if the second is. If it cannot, the second holds, even though it speaks of another matter, and even if "
     "the first is signed, official or closer to the question: begin the answer with what holds, say from which fact "
-    "it follows, and that the other note says otherwise. If both can be true, answer the question from the notes "
-    "and do not mention this check.)"
+    "it follows, and that the other note says otherwise. "
 )
-REFUTED_UNSURE_HINT = (  # ... and this one when the classifier is less sure
+_REFUTED_TIMES = (
+    "But if the two tell how the same thing was at different times (how it was before, how it is from a day on), each holds "
+    "for its own: answer for the time the question asks about. "
+)
+_REFUTED_ELSE = "If both can be true, answer the question from the notes and do not mention this check.)"
+_UNSURE_CHECK = (  # ... and these when the classifier is less sure
     "(Two things from the notes are set side by side after them, because the second might make the first "
     "impossible; often they have nothing to do with each other. Before answering, check whether the first can be "
     "true if the second is. Only if it cannot, the second holds, even though it speaks of another matter, and even "
     "if the first is signed, official or closer to the question: begin the answer with what holds, with the value "
     "that follows from it if the question asks for one, say from which fact it follows, and that the other note "
-    "says otherwise. If both can be true, or they are about different things, answer the question from the notes as "
-    "if the two had not been set side by side: say nothing of this check, and do not say that a note says "
-    "otherwise.)"
+    "says otherwise. "
 )
+_UNSURE_ELSE = (
+    "If both can be true, or they are about different things, answer the question from the notes as if the two had not "
+    "been set side by side: say nothing of this check, and do not say that a note says otherwise.)"
+)
+REFUTED_HINT = _REFUTED_CHECK + _REFUTED_ELSE
+REFUTED_TIMED_HINT = _REFUTED_CHECK + _REFUTED_TIMES + _REFUTED_ELSE
+REFUTED_UNSURE_HINT = _UNSURE_CHECK + _UNSURE_ELSE
+REFUTED_TIMED_UNSURE_HINT = _UNSURE_CHECK + _REFUTED_TIMES + _UNSURE_ELSE
 
 _WORD = re.compile(r"\w{3,}")
 _BLANK_LINE = re.compile(r"\n\s*\n")
@@ -154,10 +184,10 @@ def _sentences(body: str) -> list[tuple[str, str]]:
     return out
 
 
-def voices(question: str, notes: list[Note], raw_day: Callable[[str], str | None] | None = None) -> str:
-    """For each note the sentence closest to the question, the best of them set out by day with who says them; "" when fewer
-    than two notes have one. A word weighs more the fewer sentences hold it, and counts in part when only the sentences around
-    or the title of the note have it. No call, and no verdict."""
+def _picked(question: str, notes: list[Note]) -> list[tuple[float, Note, str, str]]:
+    """The notes `voices` takes, the best first: of each its score, the sentence closest to the question and the day of the
+    source excerpt it is in. A word weighs more the fewer sentences hold it, and counts in part when only the sentences around
+    or the title of the note have it."""
     texts = [(note, _sentences(note.main_body())) for note in notes]
     terms = [[set(_terms(s)) for s, _ in found] for _, found in texts]
     held = Counter(t for note_terms in terms for one in note_terms for t in one)
@@ -175,7 +205,13 @@ def voices(question: str, notes: list[Note], raw_day: Callable[[str], str | None
             i = scores.index(max(scores))
             best.append((scores[i] / total, note, *found[i]))
     least = VOICE_LEAST * max((b[0] for b in best), default=0)
-    kept = sorted((b for b in best if b[0] >= least and b[0] > 0), key=lambda b: -b[0])[:VOICES]
+    return sorted((b for b in best if b[0] >= least and b[0] > 0), key=lambda b: -b[0])[:VOICES]
+
+
+def voices(question: str, notes: list[Note], raw_day: Callable[[str], str | None] | None = None) -> str:
+    """For each note the sentence closest to the question (`_picked`), the best of them set out by day with who says them; ""
+    when fewer than two notes have one. No call, and no verdict."""
+    kept = _picked(question, notes)
     if len({note.rel for _, note, _, _ in kept}) < 2:
         return ""
     lines = []  # (day, line)
@@ -190,19 +226,21 @@ def voices(question: str, notes: list[Note], raw_day: Callable[[str], str | None
 
 def contrast(disagree: float, contradicted: float, kind: dict[str, float] | None = None, *, one_voice: bool = False) -> str:
     """What the probabilities of CONFLICT and CONTRADICTED say of the notes: "none", "open" (different accounts of the same
-    thing) or "excluded" (one tells a fact that rules out what another states). `kind`: the probabilities of `STANDINGS`, when
-    asked. The answer takes "open" from it; whether a fact rules another out is asked apart (`trial`). `one_voice`: one author wrote
-    them all, on more than one day: what they say changed with time, unless the likeliest answer is that people differ (an author
-    may report what others say)."""
+    thing), "excluded" (one tells a fact that rules out what another states) or, only with `kind`, "changed" (the thing changed with
+    time). `kind`: the probabilities of `STANDINGS`, when asked. The answer takes "open" and "changed" from it; whether a fact rules
+    another out is asked apart (`trial`). `one_voice`: one author wrote them all, on more than one day: the accounts are not open,
+    unless the likeliest answer is that people differ (an author may report what others say)."""
     if disagree <= CONFLICT_MIN and contradicted <= CONTRADICTED_MIN:
         return "none"
     if kind is None:
         return "open" if disagree - contradicted > OPEN_MARGIN else "excluded"
-    if one_voice and kind and max(kind, key=kind.__getitem__) != "accounts":
-        return "excluded"
+    likeliest = max(kind, key=kind.__getitem__) if kind else ""
+    other = "changed" if likeliest == "changed" else "excluded"  # what it is when the accounts are not open
+    if one_voice and likeliest not in ("", "accounts"):
+        return other
     said = {**kind, "disagree": disagree, "contradicted": contradicted}
     lean = OPEN_BIAS + sum(weight * _log_odds(said[name]) for name, weight in OPEN_WEIGHTS.items() if name in said)
-    return "open" if lean > 0 else "excluded"
+    return "open" if lean > 0 else other
 
 
 def _log_odds(p: float) -> float:
@@ -298,14 +336,24 @@ def _who(note: Note) -> set[tuple[str, str]]:
     return {(author_of(s), source_day(s)) for s in sources} or {("", "")}
 
 
+def _latest(note: Note) -> list[dict[str, Any]]:
+    """The sources of a note but the raw copies that a later one of the same origin replaces (`latest_raws`)."""
+    kept = set(latest_raws(note, every=True))
+    return [
+        s
+        for s in note_sources(note.frontmatter)
+        if not (isinstance(s.get("origin"), dict) and is_raw(s.get("resource")) and str(s["resource"]) not in kept)
+    ]
+
+
 def told(question: str, note: Note, read_raw: Callable[[str], str | None]) -> Told:
     """The note's paragraph closest to the question with the day and author of its source; of a note made of more sources, the
-    closest paragraph of each of the latest PASSAGES raw copies, oldest first, in PASSAGE_CHARS. `read_raw`: the text of a raw
+    closest paragraph of each of the latest PASSAGES raw copies (one of each origin), oldest first, in PASSAGE_CHARS. `read_raw`: a raw
     copy ("/raw/…"), None when it cannot be read; with none to read, and for a note whose sources no longer say what it says
     (`_sources_say`), the passages of its body, with no label."""
     if not _sources_say(note):
         return _told([""], [_passage(question, note)])
-    sources = sorted(note_sources(note.frontmatter), key=source_day)[-PASSAGES:]  # stable, those with no day first
+    sources = sorted(_latest(note), key=source_day)[-PASSAGES:]  # stable, those with no day first
     if len(sources) < 2:
         return _told([_label(sources[0]) if sources else ""], [_passage(question, note, merged=False)])
     asked = _words(question)
@@ -383,6 +431,8 @@ class Refutation:
     text: str
     own: bool  # the text is another part of `note`
     scores: dict[str, float]  # the path of each text's note -> its score
+    others: tuple[tuple[Note, str], ...] = ()  # the other texts that differ from the statement too, the highest first (`by_day`)
+    pieces: tuple[str, ...] = ()  # the sentences of `text` when `sifting` picked them, apart, as `by_day` takes them
 
 
 @dataclass(frozen=True)
@@ -401,7 +451,10 @@ class Trial:
         best = scores.index(max(scores))
         by, text, own = self.texts[best]
         each = {note.rel: score for (note, _, _), score in zip(self.texts, scores, strict=True)}
-        return Refutation(scores[best], self.note, self.statement, by, text, own, each)
+        least = max(REFUTED_SURE, 0.5 * scores[best])  # half of the best, and more than REFUTED_SURE
+        rest = [i for i, score in enumerate(scores) if i != best and score > REFUTED_SURE and score >= least]
+        others = tuple(self.texts[i][:2] for i in sorted(rest, key=lambda i: -scores[i]))  # stable: the first of equals
+        return Refutation(scores[best], self.note, self.statement, by, text, own, each, others)
 
 
 def _superseded(note: Note) -> bool:
@@ -589,9 +642,11 @@ def together(question: str, found: list[Note], made: Trial | None, read_raw: Cal
     return Together(state, nouls, {"kind": (TEXTS_STANDING, STANDINGS)}, helps, voices, made, against)
 
 
-def refuted_hint(score: float) -> str:
-    """The hint that goes with the two texts set side by side."""
-    return REFUTED_HINT if score > REFUTED_SURE else REFUTED_UNSURE_HINT
+def refuted_hint(score: float, *, timed: bool = False) -> str:
+    """The hint that goes with the two texts set side by side; `timed`: the one that also weighs the time each speaks of."""
+    if score > REFUTED_SURE:
+        return REFUTED_TIMED_HINT if timed else REFUTED_HINT
+    return REFUTED_TIMED_UNSURE_HINT if timed else REFUTED_UNSURE_HINT
 
 
 def _quoted(text: str, chars: int) -> str:
@@ -616,7 +671,8 @@ class Sifting:
         scores = [probabilities[f"s{i}"] for i in range(len(self.sentences))]
         best = sorted(range(len(scores)), key=lambda i: -scores[i])[:DECISIVE]  # stable: the first of equals
         kept = sorted(i for i in best if scores[i] >= DECISIVE_SHARE * scores[best[0]])
-        return replace(self.refutation, text=" ".join(self.sentences[i] for i in kept))
+        decisive = tuple(self.sentences[i] for i in kept)
+        return replace(self.refutation, text=" ".join(decisive), pieces=decisive)
 
 
 def sifting(question: str, refutation: Refutation) -> Sifting | None:
@@ -648,6 +704,124 @@ def sifting(question: str, refutation: Refutation) -> Sifting | None:
         for i in range(len(sentences))
     }
     return Sifting(refutation, sentences, state, questions)
+
+
+def _copies(
+    note: Note, raw_day: Callable[[str], str | None], read_raw: Callable[[str], str | None]
+) -> list[tuple[str, str, str | None]]:
+    """Of the latest PASSAGES raw copies of a note, one of each origin (`latest_raws`), oldest first: day, author and text (None
+    when it cannot be read). The day is that of `note_day` for that source alone."""
+    by_resource = {str(s.get("resource")): s for s in note_sources(note.frontmatter)}
+    day_label = DAY_LABEL.format(day="")
+    dated_copies = [
+        (note_day(replace(note, frontmatter={"sources": [by_resource[r]]}), raw_day).removeprefix(day_label), r)
+        for r in reversed(latest_raws(note, every=True))
+    ]
+    latest = sorted(dated_copies, key=lambda c: c[0])[-PASSAGES:]  # stable, those with no day first
+    return [(day, author_of(by_resource[r]), read_raw(r)) for day, r in latest]
+
+
+def _holds(paragraph: str, piece: str) -> float:
+    """The share of the words of `piece` that `paragraph` holds; all of them when it holds the piece itself, spacing aside."""
+    if "".join(piece.split()) in "".join(paragraph.split()):
+        return 1.0
+    words = _words(piece)
+    return len(words & _words(paragraph)) / len(words) if words else 0.0
+
+
+def _around(text: str, asked: set[str], chars: int) -> str:
+    """`text` quoted in `chars`: a longer one from its line or sentence closest to `asked` on, and what is before it as far as
+    there is room."""
+    if len(whole := _quoted(text, len(text))) <= chars:
+        return whole
+    end = _CJK_SENTENCE_END if _UNSPACED_RE.search(text) else _SENTENCE_END
+    pieces = [_quoted(p, len(p)) for p in end.split(text) if p.strip()]
+    first = max(range(len(pieces)), key=lambda i: len(asked & _words(pieces[i])))  # the first of equals
+    while first and len(" ".join(pieces[first - 1 :])) <= chars:
+        first -= 1
+    return " ".join(pieces[first:])[:chars]
+
+
+def by_day(
+    question: str,
+    refutation: Refutation | None,
+    notes: list[Note],
+    raw_day: Callable[[str], str | None],
+    read_raw: Callable[[str], str | None],
+) -> str:
+    """What the notes tell of a thing that changed, by day, each line with who says it, for the block before the question; "" with
+    fewer than two lines. `notes`: those read. The notes listed: with a `refutation`, its two and, of its `others`, the
+    BY_DAY_MORE highest of those read; else those `voices` takes, but the external ones, or the one note read. A note of one
+    source gives its judged text (with no refutation the sentence `voices` takes), with the day and author of its source when
+    that still says it. A note made of more sources gives of each of its copies (`_copies`) the paragraph closest to the words of
+    `question` and of its texts that differ from the statement; then, for each piece of what was judged, the paragraph of a copy
+    that holds most of its words (the latest of equals), when it holds half of them, else the piece with no day. A copy that
+    cannot be read adds the paragraph of the note itself closest to the question, of those no copy read holds when there are any;
+    with one note read it gives "". The lines share 4 * TEXT_CHARS, VOICE_CHARS each when they are too many for that. No model
+    call."""
+    own = [n for n in notes if not n.external]
+    listed: dict[str, Note] = {}  # path -> note
+    judged: dict[str, list[tuple[list[str], str, bool]]] = {}  # path -> the pieces of a text, as quoted, whether it differs
+    days: dict[str, str] = {}  # path -> the day of the excerpt the sentence of `voices` is in
+
+    def judge(note: Note, pieces: list[str], quoted: str, differs: bool) -> None:
+        listed.setdefault(note.rel, note)
+        judged.setdefault(note.rel, []).append((pieces, quoted, differs))
+
+    if refutation is not None:
+        judge(refutation.note, refutation.statement, _states(refutation), False)
+        read = {n.rel for n in notes}
+        others = [(n, text) for n, text in refutation.others if n.rel in read][:BY_DAY_MORE]
+        for note, text in [(refutation.by, refutation.text), *others]:
+            pieces = refutation.pieces if note is refutation.by and refutation.pieces else _BLANK_LINE.split(text)
+            judge(note, [p for p in pieces if p.strip()], _quoted(text, TEXT_CHARS), True)
+    elif len(notes) == 1:
+        listed = {n.rel: n for n in own}
+    else:
+        for _, note, sentence, day in _picked(question, own):
+            judge(note, [], sentence.translate(PLAIN), False)
+            days[note.rel] = day
+    lines: list[tuple[str, str, Note, str, set[str]]] = []  # day, author, note, text, the words it is cut around
+    for rel, note in listed.items():
+        texts = judged.get(rel, [])
+        asked = _words(" ".join([question, *(quoted for _, quoted, differs in texts if differs)]))
+        if len(note_sources(note.frontmatter)) < 2 or not _sources_say(note):
+            day = author = ""
+            if _sources_say(note):
+                day = days.get(rel) or note_day(note, raw_day).removeprefix(DAY_LABEL.format(day=""))
+                author = author_of(latest_source(note.frontmatter))
+            lines += [(day, author, note, quoted, asked) for _, quoted, _ in texts]
+            continue
+        copies = _copies(note, raw_day, read_raw)
+        readable = [(day, author, text) for day, author, text in copies if text is not None]
+        given = [(day, author, p) for day, author, text in readable if (p := _closest(asked, text))]
+        paragraphs = [(day, author, p.strip()) for day, author, text in readable for p in _BLANK_LINE.split(text) if p.strip()]
+        if len(readable) < len(copies):
+            if len(notes) == 1:
+                return ""
+            own_paragraphs = [p for section in _sections(note) for p in section]
+            unheld = [p for p in own_paragraphs if not any("".join(p.split()) in "".join(t.split()) for _, _, t in readable)]
+            body = ("", "", _closest(_words(question), "\n\n".join(unheld or own_paragraphs)))  # what the lost copy may say
+            given.append(body)
+            paragraphs.insert(0, body)
+        for piece in (p for pieces, _, _ in texts for p in pieces):
+            best = max(reversed(paragraphs), key=lambda x: _holds(x[2], piece), default=None)  # the latest of equals
+            if best is None or _holds(best[2], piece) < 0.5:
+                given.append(("", "", piece))
+            elif best not in given:
+                given.append(best)
+        lines += [(day, author, note, text, asked) for day, author, text in given]
+    if not lines:
+        return ""
+    room = max(4 * TEXT_CHARS, VOICE_CHARS * len(lines))  # with many lines a share of a fixed room would cut the values away
+    shares = map(len, _within([_quoted(text, len(text)) for _, _, _, text, _ in lines], room))
+    said = dict.fromkeys(
+        (day or "9999", f'- {", ".join(x for x in (day or NO_DAY, author) if x)}: [{note.rel}] says "{_around(text, asked, n)}"')
+        for (day, author, note, text, asked), n in zip(lines, shares, strict=True)
+    )
+    if len(said) < 2:
+        return ""
+    return "\n".join([BY_DAY_LEAD, *(one for _, one in sorted(said, key=lambda x: x[0]))])
 
 
 def side_by_side(refutation: Refutation) -> str:

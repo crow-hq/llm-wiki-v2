@@ -975,15 +975,16 @@ def _under(notes: Sequence[Note]) -> dict[str, Note]:
     return under
 
 
-def latest_raws(note: Note) -> list[str]:
-    """The raw copies a note cites, newest first, only the latest of each origin (older versions of a sheet left out)."""
+def latest_raws(note: Note, *, every: bool = False) -> list[str]:
+    """The raw copies a note cites, newest first, only the latest of each origin (older versions of a sheet left out). Without
+    the newest when the note is its very text, unless `every`."""
     seen: set[object] = set()
     out = []
     for source in reversed(note.frontmatter.get("sources") or []):
         if not isinstance(source, dict) or not is_raw(source.get("resource")):
             continue
         steps = source.get("steps")
-        if not seen and isinstance(steps, dict) and steps.get("name") == AS_NOTES:
+        if not every and not seen and isinstance(steps, dict) and steps.get("name") == AS_NOTES:
             continue  # the note is this very text, and nothing was filed in it since: no word of the copy is news
         origin = source.get("origin")
         key = (origin.get("source"), origin.get("account"), origin.get("id")) if isinstance(origin, dict) else source["resource"]

@@ -19,15 +19,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `answer_refute` (`OKF_ANSWER_REFUTE`, off by default, CROW with `answer_conflicts` on): the answer tests what the first note
   states (at most three sentences) against other notes (including notes found by one more word-only search for the
   statement's own words, never external or superseded notes) and another part of itself. Each note is shown to the classifier
-  with the day, the author and, when made of more sources, the words of each. Where CROW reorders the notes, one request
+  with the day, the author and, when made of more sources, the words of each (the latest copy of each origin). Where CROW reorders the notes, one request
   (`ask/together`) takes the place of the reordering and the conflict question and asks this too; where it cannot go out (the
   MCP client's own models, a known window, one note, reordering off, a request too large), `ask/conflict` and `ask/refute` are asked apart, and
   `ask/conflict` also of a single note made of more sources. How the notes stand to each other is asked too, so that two
   people who disagree are not taken for one note ruling out another; in the one request, when one author wrote all the texts
-  that help, on more than one day, it is taken as a change unless people differ. When the contrast is not open and a text rules the
+  that help, on more than one day, the contrast is open only if different accounts are the likeliest. When the contrast is not open and a text rules the
   statement out, a second, small request (`ask/refute_sentences`) picks at most three sentences of it that decide, both notes
   of the pair are kept among those read when they fit, the statement and the text are set side by side before the question,
-  and the answer gets a hint and weighs the notes first (`researcher/answer_weigh`). With the option off nothing changes. With
+  and the answer gets a hint and weighs the notes first (`researcher/answer_weigh`). A thing that changed with time is told
+  from a refutation and from a disagreement (the `conflict` decision is then `changed`): a question that asks about a time is
+  answered with what held then, any other with what holds by the latest note and what was before. Then nothing is weighed, and
+  in place of the two texts side by side what the notes tell of it is listed by day, with at most four
+  copies of a note made of more sources; when only one note is read and it cannot be listed, the answer is as with no contrast. With the option off nothing changes. With
   it on, an answer costs about a quarter more and takes from a quarter to a third longer, and a light model may see
   contradictions that are not there; turn it on when a wiki often holds indirect facts in other notes that can overturn a
   direct note.

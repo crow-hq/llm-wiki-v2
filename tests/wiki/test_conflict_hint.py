@@ -534,7 +534,7 @@ def test_the_contrast_with_how_the_notes_stand(
 @pytest.mark.parametrize(
     ("kind", "one_voice", "expected"),
     [
-        ({"accounts": 0.3, "changed": 0.7}, True, "excluded"),
+        ({"accounts": 0.3, "changed": 0.7}, True, "changed"),
         ({"accounts": 0.7, "changed": 0.3}, True, "open"),
         ({"accounts": 0.3, "changed": 0.7}, False, "open"),
         ({}, True, "open"),  # no answer on how they stand: as with more voices

@@ -251,8 +251,8 @@ and check on held-out questions, and again when the classifier version changes o
   questions and the hints (leaving the answer prompt unchanged).
   With `answer_refute = true` (`OKF_ANSWER_REFUTE`, off by default, and active only when `answer_conflicts` is on), the answer
   also tries to refute what the first note states, with one more word-only search. Each note is shown to the classifier with
-  the day and author of its source; of a note made of more sources, the paragraph of each of its latest four raw copies
-  closest to the question, oldest first (its body instead, when it was edited by hand, when it is of more sources and was not generated, or no copy can be read). Where CROW
+  the day and author of its source; of a note made of more
+  sources, the paragraph of each of its latest four raw copies (the latest of each origin) closest to the question, oldest first (its body instead, when it was edited by hand, when it is of more sources and was not generated, or no copy can be read). Where CROW
   reorders the notes, one request (`ask/together`) takes the place of `retrieve_note`, `ask/conflict` and `ask/refute`: which
   texts help, whether they disagree, how they stand to each other, and which text makes the statement impossible. It is asked
   of all the notes the search found. Where it cannot go out (the MCP client's own models, a model whose window is known, one
@@ -261,8 +261,9 @@ and check on held-out questions, and again when the classifier version changes o
   also asked of a single note made of more sources, so that note can get `OPEN_HINT`. With the option on, which hint the
   contrast gets is weighed from the two probabilities and from how the notes stand (they can all be true, people give
   different accounts, a fact rules one out, the thing has changed), so that two people who disagree are not taken for one
-  note ruling out another. Where one request asks and one author wrote all the texts that help, on more than one day, it is
-  taken as a change unless people differ. The statement is at most three sentences of the first non-external note that share most words with
+  note ruling out another. Where one request asks and one author wrote all the texts that help, on more than one day, the contrast is open only if
+  different accounts are the likeliest: else the thing has changed when "changed" is the likeliest, and a fact rules one out
+  when it is not. The statement is at most three sentences of the first non-external note that share most words with
   the question (table headers left out). Set against it are the other notes, those a word-only search for the statement's
   words adds (no embedder call), and another part of the first note. External notes and superseded notes never refute
   anything (and external notes are never the statement). When a text scores above the threshold, the contrast is not open and
@@ -273,7 +274,20 @@ and check on held-out questions, and again when the classifier version changes o
   answer weighs the notes first (`researcher/answer_weigh`); `EXCLUDED_HINT` is not used then. With no refutation to show (no
   score above the threshold, no pair to show, archived versions read), the answer is composed for its contrast alone. The two
   texts, their hint and the weighing go together or not at all (none with a custom answer step or a template that keeps the
-  question in place, when archived versions are read, or when the prompt has no room for the pair). An error of
+  question in place, when archived versions are read, or when the prompt has no room for the pair). A thing that changed with time is told from a refutation and from a disagreement: when the
+  accounts are not open and "changed" is the likeliest way the notes stand, the `conflict` decision is `changed`. Its hint is
+  `CHANGED_HINT`: a question that asks about a time of its own (a day, a period, before, at first) is answered with what held
+  then, any other with what the latest note tells and with what was before. There is no weighing, and what the notes tell of it is listed by day, with who says each, in at most four
+  times the characters of one text (260 characters a line when the lines are too many for that): the two notes of a refutation and at most two others that differ, from the notes the answer
+  reads, or with no text ruling the statement out the notes whose sentences would be set out. A note made of more sources gives a
+  line for each of at most four of its raw copies (the latest of each origin), the paragraph closest to the question and to
+  what differs; a piece of a judged text is added as the paragraph of a copy that holds half of its words, else as it is with no
+  day, and when a copy cannot be read the paragraph of the note is added with no day. When only one note is read, the decision
+  stays `changed` only with its list: with fewer than two lines (a note of one source that nothing rules out), a copy that cannot
+  be read, no room for the list, or an answer step that cannot show it, the decision is `none` and the prompt is that of
+  `none`. With two notes or more and no list, the hint goes alone. A pair shown as a refutation is also told to weigh the time each text speaks of when "changed" is
+  likelier than "ruled_out".
+  An error of
   `ask/together` keeps the order of the search and adds no hint. The `refute` decision records the path chosen, its score and
   the score of each text. With the option on, an answer costs about a quarter more and takes from a quarter to a
   third longer, and a light model may see contradictions that are not there; turn it on when a wiki often holds indirect facts in other notes
