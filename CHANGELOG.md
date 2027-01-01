@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2027-01-01
+
+When notes do not agree, an answer now tells apart two people who give different accounts, which it reports with who said what, and a fact
+told in passing that makes another note's statement impossible, which it starts from. An option, `answer_refute`, looks for such a fact
+before answering, and also tells a thing that changed with time from both. A short text with a title is filed as it is, with no call to the
+writer.
+
+No note is rewritten and no index is made again. See [Upgrading](docs/upgrading.md#from-22-to-23).
+
 ### Fixed
 
 - An answer asked just after a memory was filed no longer reads it twice, as its note and as `pending:<id>`.
@@ -33,8 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in place of the two texts side by side what the notes tell of it is listed by day, with at most four
   copies of a note made of more sources; when only one note is read and it cannot be listed, the answer is as with no contrast. With the option off nothing changes. With
   it on, an answer costs about a quarter more and takes from a quarter to a third longer, and a light model may see
-  contradictions that are not there; turn it on when a wiki often holds indirect facts in other notes that can overturn a
-  direct note.
+  contradictions that are not there; it also misses some, more often when the statement sits in a note merged with other
+  subjects. Turn it on when a wiki often holds indirect facts in other notes that can overturn a direct note.
 
 ### Changed
 
@@ -1816,6 +1825,7 @@ The first release of the `llm-wiki-v2` repository, built on Google's Open Knowle
 - The package and module are named `llmw2` and the command `llmwiki2`.
 - Dropped the OKF fork (own document parser, no viewer, no reference agent) and the Bifrost gateway.
 
+[2.3.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.3.0
 [2.2.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.2.0
 [2.1.1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.1.1
 [2.1.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.1.0
