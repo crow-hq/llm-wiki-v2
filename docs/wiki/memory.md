@@ -76,7 +76,7 @@ Cursor, VS Code and other clients take the same URL in their `mcp.json`:
 `{"mcpServers": {"llm-wiki": {"type": "http", "url": "http://127.0.0.1:8000/mcp"}}}`.
 The **Memory** page shows all three, with your own address, and a button to copy each.
 
-Filing a memory takes 10 to 60 seconds: one call to summarize, a few classifier decisions, and one call to write or merge.
+Filing a memory takes 10 to 60 seconds: one call to summarize (none for a short text with a title), a few classifier decisions, and one call to write or merge.
 Codex gives up on a tool after 60 seconds by default. If that happens, raise `tool_timeout_sec` under `[mcp_servers.llm-wiki]` in
 `~/.codex/config.toml`. Codex also asks before each `remember` and `reply`, since they write (`recall`, `search` and `read_note` are marked
 read-only). To let it go on without asking, as `codex exec` must, since it can't ask, add this:
@@ -402,7 +402,8 @@ that nothing relevant turned up, and proceed.
 What the memory gives this check, and where it stops:
 
 - `recall` reads the note of a later document after the note it changed and tells the answering model which is in force
-  (the update arcs, in CROW with a classifier), and gives it a hint when the notes it reads disagree (`answer_conflicts`).
+  (the update arcs, in CROW with a classifier), and gives it a hint when the notes it reads disagree or one rules out another
+  (`answer_conflicts`, with `answer_refute` as an opt-in check that also searches for a text that rules out what the first note states).
   `search` and `read_note` mark a replaced or amended note in `status` (naming the later note), without dropping or
   reordering it.
 - The sources are read for the words of the question: a `recall` that names the figure it needs is given the passage that

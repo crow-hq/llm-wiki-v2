@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from llmw2 import Wiki, WikiConfig
+from llmw2 import Wiki, WikiConfig, config
 from llmw2.models.usage import UsageTracker
 from tests.wiki.fakes import FakeClassifier, FakeLLM
 
@@ -80,6 +80,15 @@ def closed_wikis(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         for owner in reversed(bucket):
             with contextlib.suppress(Exception):  # a test may leave one in a state close() refuses: what it opened goes all the same
                 owner.close()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def writer_reads_short_sources() -> Iterator[None]:
+    """The suite files short texts with a scripted writer: `short_source` is 0 where a test does not set it, also in the fixtures
+    of a module (`test_short_sources.py` covers the source that is its own note, with the library's default)."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(config, "SHORT_SOURCE", 0)
+        yield
 
 
 @pytest.fixture(autouse=True)

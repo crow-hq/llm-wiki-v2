@@ -198,7 +198,8 @@ llmwiki2 sync ~/Vault --as-notes      # or take in an Obsidian vault or another 
 
 - **Drop anything:** text, Markdown, HTML, PDF, Word, PowerPoint, Excel, OpenDocument. Each lands in the right folder, merged with
   what the wiki already knows; a spreadsheet gives a note per sheet.
-- **Ask in plain words:** when the notes it reads disagree, the answer is prompted to give every value.
+- **Ask in plain words:** when the notes it reads give different accounts, the answer is asked to report them all; when one tells a
+  fact that rules another out, to start from what holds.
 - **It stays right as it grows:** on 1,000 Enron mails, the right note was among those CROW read every time, against 76% at the start falling to 60% at the end with the LLM deciding alone ([benchmarks](https://github.com/crow-hq/llm-wiki-v2/blob/main/benchmarks/README.md#crow-as-the-wiki-grows)).
 - **Your files, your areas:** plain Markdown in a folder, with an untouched copy of every source; create the top-level areas
   yourself, and every change is a line in `log.md`, with its author.
@@ -375,7 +376,7 @@ ask:     select notes (search; CROW reorders them with the classifier) → answe
 
 | Step | Classic mode (`OKF_MODE=classic`) | CROW mode (`OKF_MODE=crow`) |
 |---|---|---|
-| Summarize the source into a note | LLM | LLM (optional, `OKF_SUMMARIZE=false` files it verbatim) |
+| Summarize the source into a note | LLM | LLM; a short source with a title is filed as it is (`OKF_SHORT_SOURCE`), and with `OKF_SUMMARIZE=false` every source is |
 | Route: best folder, or a new one | LLM, one level at a time | one classifier Choice among every folder; per-level Choice and beam for an empty wiki or `None of these`; LLM fallback |
 | Same subject as an existing note? | LLM | classifier Noul per note, at most 24 (the folder's first, then the closest by BM25) |
 | Merge into it, or write a new note? | LLM | classifier Choice, unsure → new note |

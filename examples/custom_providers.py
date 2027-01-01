@@ -206,6 +206,12 @@ class MyClassifier(Classifier):
         return answers
 
     def _one(self, op: str, key: str, state: str, question: dict[str, Any]) -> dict[str, Any]:
+        # do the notes read disagree? Keyword rules cannot tell: never. A real classifier answers it (`ask/together`: with `answer_refute`,
+        # the same beside which notes help and which text rules a statement out)
+        if op in ("ask/conflict", "ask/together"):
+            if question["type"] == "choice":  # ... how they stand to each other, asked with `answer_refute`: no answer over another
+                return choice(dict.fromkeys(question["criteria"], 0.0))
+            return {"type": "noul", "noul": 0.0}
         if question["type"] == "choice":
             if set(question["criteria"]) == ARC_KINDS:  # how the document changes a note it names (asked with the yes/no below)
                 cue = ARC_CUE.search(state.lower())
@@ -218,8 +224,6 @@ class MyClassifier(Classifier):
             # routing: a folder whose description shares words with the note; a placement option wins when none does
             scores = {o: len(stems(state) & stems(f"{o} {d}")) for o, d in question["criteria"].items()}
             return choice({o: (1.5 if o in PLACEMENT else s) for o, s in scores.items()})
-        if op == "ask/conflict":  # do the notes read disagree? Keyword rules cannot tell: never. A real classifier answers it.
-            return {"type": "noul", "noul": 0.0}
         if key[0] == "u":  # does the document amend, replace or withdraw a note it names? How it does is the choice above
             return {"type": "noul", "noul": 0.9 if ARC_CUE.search(state.lower()) else 0.02}
         quoted = re.findall(r'"([^"]*)"', question["instructions"])  # the notes' title, summary and, for retrieval, passage
@@ -281,7 +285,8 @@ def build(bundle: Path, cache: DictCache) -> Stack:
     tracker = UsageTracker()  # the ledger of the wiki: both clients record into it
     llm, classifier, embedder = MyLLM(tracker), MyClassifier(tracker, cache), HashEmbedder()
     # mode="crow" needs a classifier: given here, so none is built from the settings (and none needs a key).
-    wiki = Wiki(WikiConfig(bundle=bundle, mode="crow"), llm=llm, classifier=classifier, embedder=embedder)
+    # short_source=0: these five texts are short, and the example is about what the writer is asked
+    wiki = Wiki(WikiConfig(bundle=bundle, mode="crow", short_source=0), llm=llm, classifier=classifier, embedder=embedder)
     wiki.init()
     return Stack(wiki, llm, classifier, embedder)
 

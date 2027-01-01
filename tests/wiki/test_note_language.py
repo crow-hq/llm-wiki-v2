@@ -299,6 +299,6 @@ def test_an_answer_names_the_language_of_the_question_not_of_the_hints_after_it(
     ctx.prompts.render = lambda name, **values: f"<{name}>"  # type: ignore[method-assign]
     llm.add("researcher/answer", "Sessanta giorni.")
 
-    classic.answer(ctx, f"Quali sono le condizioni di pagamento con il fornitore?\n\n{conflicts.CONFLICT_HINT}", [])
+    classic.answer(ctx, f"Quali sono le condizioni di pagamento con il fornitore?\n\n{conflicts.REFUTED_HINT}", [])
 
     assert llm.calls[0][1][-1]["content"].endswith("Write the whole answer in Italian.")

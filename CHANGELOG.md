@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2027-01-01
+
+When notes do not agree, an answer now tells apart two people who give different accounts, which it reports with who said what, and a fact
+told in passing that makes another note's statement impossible, which it starts from. An option, `answer_refute`, looks for such a fact
+before answering, and also tells a thing that changed with time from both. A short text with a title is filed as it is, with no call to the
+writer.
+
+No note is rewritten and no index is made again. See [Upgrading](docs/upgrading.md#from-22-to-23).
+
+### Fixed
+
+- An answer asked just after a memory was filed no longer reads it twice, as its note and as `pending:<id>`.
+- An answer no longer reads the note found first cut short with a passage of an earlier source of it and none of its latest one, so
+  that a value the latest document changed was missing and the old one passed for current. Now that note is read whole, in place of
+  passages ranked after its own; when it does not fit so, the answer reads what it read before.
+
+### Added
+
+- `answer_refute` (`OKF_ANSWER_REFUTE`, off by default, CROW with `answer_conflicts` on): the answer tests what the first note
+  states (at most three sentences) against other notes (including notes found by one more word-only search for the
+  statement's own words, never external or superseded notes) and another part of itself. Each note is shown to the classifier
+  with the day, the author and, when made of more sources, the words of each (the latest copy of each origin). Where CROW reorders the notes, one request
+  (`ask/together`) takes the place of the reordering and the conflict question and asks this too; where it cannot go out (the
+  MCP client's own models, a known window, one note, reordering off, a request too large), `ask/conflict` and `ask/refute` are asked apart, and
+  `ask/conflict` also of a single note made of more sources. How the notes stand to each other is asked too, so that two
+  people who disagree are not taken for one note ruling out another; in the one request, when one author wrote all the texts
+  that help, on more than one day, the contrast is open only if different accounts are the likeliest. When the contrast is not open and a text rules the
+  statement out, a second, small request (`ask/refute_sentences`) picks at most three sentences of it that decide, both notes
+  of the pair are kept among those read when they fit, the statement and the text are set side by side before the question,
+  and the answer gets a hint and weighs the notes first (`researcher/answer_weigh`). A thing that changed with time is told
+  from a refutation and from a disagreement (the `conflict` decision is then `changed`): a question that asks about a time is
+  answered with what held then, any other with what holds by the latest note and what was before. Then nothing is weighed, and
+  in place of the two texts side by side what the notes tell of it is listed by day, with at most four
+  copies of a note made of more sources; when only one note is read and it cannot be listed, the answer is as with no contrast. With the option off nothing changes. With
+  it on, an answer costs about a quarter more and takes from a quarter to a third longer, and a light model may see
+  contradictions that are not there; it also misses some, more often when the statement sits in a note merged with other
+  subjects. Turn it on when a wiki often holds indirect facts in other notes that can overturn a direct note.
+
+### Changed
+
+- In CROW mode the question whether the notes disagree is now two, asked in one request: whether one gives a value another
+  contradicts, and whether one tells something that makes the direct answer of another impossible. The two probabilities say
+  whether the contrast is open (different accounts of the same thing) or a fact that rules another out, each with its own hint.
+  With the first the answer is asked to report every account and declare none right; with the second, to start from what holds,
+  and it is a little slower because it weighs the notes first. Both probabilities are in the `conflict` decision, whose choice
+  is `none`, `open` or `excluded`.
+- When a fact rules another out, the library's answer step is asked to weigh the notes before it answers
+  (`researcher/answer_weigh`, in place of the instruction of `answer_reasoning` when that is on), and only the answer is given.
+  A reply that holds nothing but its reasoning is asked once more without the instruction. The decision hash of CROW changes,
+  except with `answer_conflicts` off; no note is rewritten.
+- An answer reads a note that says its summary word for word in its text without the "Summary:" line.
+- With the hint that the notes may disagree (CROW, `answer_conflicts`), the answer also reads the sentences of the notes closest
+  to the question, set out by day with who says them, in a second block right before the question. No model call is added; they
+  are left out when the prompt has no room for them.
+- In CROW mode a short source with a title of its own is filed as it is, with no call to the writer: its text is the note, its
+  first sentences the summary. When the title is a file name, the Markdown heading the text opens with is used; with no usable
+  title the writer is asked as before. A merge is still written by the writer. `short_source` (`OKF_SHORT_SOURCE`) is the most
+  characters such a source has, 1,500 by default; `0` asks the writer for every source, as before. The decision hash of CROW
+  changes, except with `0`; no note is rewritten.
+- A note whose text is that of its only source is read by an answer with the day of that source, as a passage of it is, and with
+  its author when the source has one.
+
 ## [2.2.0] - 2026-12-26
 
 One memory can serve several projects and agents: what is saved carries its labels and its author, and a question can keep to one project.
@@ -1763,6 +1825,7 @@ The first release of the `llm-wiki-v2` repository, built on Google's Open Knowle
 - The package and module are named `llmw2` and the command `llmwiki2`.
 - Dropped the OKF fork (own document parser, no viewer, no reference agent) and the Bifrost gateway.
 
+[2.3.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.3.0
 [2.2.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.2.0
 [2.1.1]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.1.1
 [2.1.0]: https://github.com/crow-hq/llm-wiki-v2/releases/tag/v2.1.0

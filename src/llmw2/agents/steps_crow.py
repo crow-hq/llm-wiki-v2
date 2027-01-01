@@ -686,31 +686,39 @@ def select(ctx: StepContext, root: Folder, question: str) -> list[Note]:
 
 def _found(ctx: StepContext, root: Folder, question: str) -> list[Note]:
     """The notes the search finds for `select`. With `ctx.found_hook` they are given to it, with how many the answer reads, before
-    `select` reorders them: the conflict question goes out then, beside the reordering (no wait)."""
+    `select` reorders them: the conflict question goes out then, beside the reordering (no wait), or in one request with it, whose
+    probabilities are left in `StepContext.helps` for the reordering."""
     if ctx.search is not None:
         found = ctx.search(question, SEARCH_K)
     else:
         notes = root.all_notes()  # a context built without the wiki's search: BM25 alone
         found = NoteSearch(None).search(notes, notes, question, SEARCH_K)
-    if ctx.found_hook is not None and len(found) > 1:
-        ctx.found_hook(found, ctx.cfg.crow.k)
+    ctx.helps = ctx.found_hook(found, ctx.cfg.crow.k) if ctx.found_hook is not None and len(found) > 1 else None
     return found
 
 
 def _reordered(ctx: StepContext, notes: list[Note], question: str) -> list[Note]:
-    """`notes` by the probability that each helps answer the question, one classifier call; their order when it fails."""
-    classifier = ctx.need_classifier("select")
-    questions = {
-        f"n{i}": ctx.prompts.render("classifier/retrieval_note", title=n.title, summary=n.summary, passage=passage(n, question))
-        for i, n in enumerate(notes)
-    }
-    try:
-        probs = classifier.nouls(question, questions, op="retrieve_note")
-    except ModelError as e:
-        log.warning("classifier failed on retrieval, the order of the search is kept: %s", e)
+    """`notes` by the probability that each helps answer the question, one classifier call; their order when it fails. None is
+    made when the probabilities were asked already (`StepContext.helps`)."""
+    if ctx.helps is None:
+        classifier = ctx.need_classifier("select")
+        questions = {
+            f"n{i}": ctx.prompts.render("classifier/retrieval_note", title=n.title, summary=n.summary, passage=passage(n, question))
+            for i, n in enumerate(notes)
+        }
+        try:
+            probs = classifier.nouls(question, questions, op="retrieve_note")
+        except ModelError as e:
+            log.warning("classifier failed on retrieval, the order of the search is kept: %s", e)
+            ctx.decide("retrieve_note", "classifier", "error", fallback=True)
+            return notes
+        helps = [probs[f"n{i}"] for i in range(len(notes))]
+    elif ctx.helps:
+        helps = [ctx.helps[n.rel] for n in notes]
+    else:  # the request that was to tell failed
         ctx.decide("retrieve_note", "classifier", "error", fallback=True)
         return notes
-    ranked = sorted(((probs[f"n{i}"], n) for i, n in enumerate(notes)), key=lambda x: x[0], reverse=True)
+    ranked = sorted(zip(helps, notes, strict=True), key=lambda x: x[0], reverse=True)
     ctx.decide("retrieve_note", "classifier", ", ".join(n.rel for _, n in ranked), scores={n.rel: p for p, n in ranked})
     return [n for _, n in ranked]
 

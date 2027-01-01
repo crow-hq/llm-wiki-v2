@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from llmw2 import CLASSIC, Wiki, WikiConfig
-from llmw2.agents.conflicts import CONFLICT_HINT
+from llmw2.agents.conflicts import EXCLUDED_HINT
 from llmw2.agents.prompts import Prompts
 from llmw2.agents.steps import decision_hash
 from llmw2.config import ClassifierConfig
@@ -138,7 +138,7 @@ def test_answer_conflicts_true_makes_the_call_and_adds_the_hint(bundle: Path, ll
 
     assert len(answer.notes) == 2
     assert classifier.ops.count(CONFLICT_OP) == 1
-    assert CONFLICT_HINT in crow_answer_prompt(llm)
+    assert EXCLUDED_HINT in crow_answer_prompt(llm)
 
 
 def test_answer_conflicts_false_makes_no_call_and_adds_no_hint_with_two_notes_read(
@@ -151,7 +151,7 @@ def test_answer_conflicts_false_makes_no_call_and_adds_no_hint_with_two_notes_re
     assert len(answer.notes) == 2
     assert CONFLICT_OP not in classifier.ops
     prompt = crow_answer_prompt(llm)
-    assert CONFLICT_HINT not in prompt
+    assert EXCLUDED_HINT not in prompt
     assert ASKED in prompt
 
 
@@ -161,7 +161,7 @@ def test_relate_rare_values_false_does_not_change_the_answer(bundle: Path, llm: 
     wiki.ask(ASKED)
 
     assert classifier.ops.count(CONFLICT_OP) == 1
-    assert CONFLICT_HINT in crow_answer_prompt(llm)
+    assert EXCLUDED_HINT in crow_answer_prompt(llm)
 
 
 # -- decision_hash --------------------------------------------------------------------------------------------

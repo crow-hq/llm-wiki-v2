@@ -19,7 +19,7 @@ under `src/llmw2/agents/prompts/`.
 
 | Step | Classic decider | CROW decider | Primitive | Threshold | Fallback |
 |---|---|---|---|---|---|
-| 0 summarize | LLM `librarian/summarize`. A source longer than one call (`OKF_LLM_READ_CHARS` less 6000 characters for the prompt) is read in parts: `librarian/summarize_part` takes notes on each block of it, in turn, and `librarian/summarize_combine` writes the note from them. A quotation of the note (and of its summary) the source does not have loses its quotation marks, in code (`quote_unquoted` in the decisions); so does one of a merged note the existing note and the source do not have. | same LLM step. `OKF_SUMMARIZE=false` files the source verbatim. | - | - | - |
+| 0 summarize | LLM `librarian/summarize`. A source longer than one call (`OKF_LLM_READ_CHARS` less 6000 characters for the prompt) is read in parts: `librarian/summarize_part` takes notes on each block of it, in turn, and `librarian/summarize_combine` writes the note from them. A quotation of the note (and of its summary) the source does not have loses its quotation marks, in code (`quote_unquoted` in the decisions); so does one of a merged note the existing note and the source do not have. | same LLM step, but for a source of at most `short_source` characters (`OKF_SHORT_SOURCE`, 1,500; `0` for none) with a title of its own, which is the note's text with no call (its first sentences are the summary; a title that is a file name gives way to the heading the text opens with; a spreadsheet sheet and a custom `summarize` step are not concerned). `OKF_SUMMARIZE=false` files every source verbatim. | - | - | - |
 | 1 route | LLM `librarian/route`, one level at a time | `classifier/route_direct`: one Choice among every folder of the tree (the option is the folder's path, its text the folder's description) and `None of these`. The folder with the highest probability is the route. If that probability is under `tau_route` and another folder ranks second, that folder's branch joins the folders step 2 looks in. When one request cannot hold every folder (255 options for Jev, or the `request_chars` of a classifier with a smaller context), the options are the folders a BM25 ranking against the note puts first, as many as fit (decision `route_cut`); `None of these` is always offered. In an empty wiki, on `None of these` or on a classifier error the per-level routing decides (`route_direct` in the decisions). The per-level routing is `classifier/route` at each level. Options are the subfolders, `Here` (not at the root, which holds no notes: in an empty wiki `New subfolder` is the one way and nothing is asked), `New subfolder` (below `OKF_MAX_DEPTH`) and `None of these` (not at the root). A path's score is the geometric mean of its edge probabilities. With `votes` above 1, a level whose confidence is within `vote_band` of `tau_route`, or whose top two options are closer than that, is asked `votes` times and the averaged answer decides; if the best path then scores within `vote_band` of `tau_path`, the beam runs once more with every level averaged. With `strict_new_folders` (the default) a `New subfolder` under `tau_route` cannot end a path: its probability goes to `Here` (at the root the other options are renormalised) and the adjusted probabilities rank the options, score the edge and, with the answer's confidence, decide how many are kept; `Here` and `New subfolder` are asked as "the folder's description covers the note" and "neither the description nor a subfolder covers it". `strict_new_folders = false` (`OKF_STRICT_NEW_FOLDERS`) keeps open per-level routing and its prompt, `classifier/route_open`. A document of a group (`plan_groups`, with `plan` set to `groups`) is not routed: it goes to its group's folder (decision `route` by `code`). | Choice | `tau_route` (second branch of the pool; per-level routing); `beam`, `tau_path`, `votes`, `vote_band` (per-level routing only) | On a classifier error, the per-level routing. In it, LLM `librarian/route_fallback`, when no path finishes or the best score is below `tau_path`. Its menu is the folders the classifier visited; with `fallback_menu` set to `tree` (an extension of the paper, as `relate` is) it also lists the other folders of the wiki, up to 8000 characters, the visited ones first. On error, LLM `librarian/route`; with a writer on Ollama, a `route_fallback` reply that stays invalid sends the note where the classifier's best path ended, or to a new top-level folder (decision `route` by `code`). An LLM that picks the root opens a new folder there instead. It may name a folder the classifier did not visit; a path that does not exist yet (`/finance/pricing` with no `pricing`) opens a new subfolder in the deepest folder of it that does. |
 | 2 relevance | LLM `librarian/find_match` | `classifier/note_relevance`: one Noul per note in the candidate folders, batched. At most 24 notes are asked about: those of the folder the document was routed to first, then the others ranked by BM25 on their text against the document's (decision `match_cut`), so the request stops growing with the wiki. The best note wins if its probability is above `tau_ing`. | Noul | `tau_ing` | Below `tau_ing`: no match. On error, LLM `librarian/find_match`. |
 | 3 consolidation | LLM `librarian/consolidate` | `classifier/consolidate`: a Choice between `Modify` and `New note`. It reads the source state (as routing does) when the source is at most twice `note_chars` long, else the candidate's compact form. The note is merged only if the choice is `Modify` with confidence at least `tau_cons`. | Choice | `tau_cons` | When unsure, a new note is written. On error, LLM `librarian/consolidate`. |
@@ -236,11 +236,62 @@ and check on held-out questions, and again when the classifier version changes o
   `fields` conflict with the fields the caller gave, is left to the usual way. The
   researcher, when a selected note has `previous_version` and the question asks about the past (`ask/historical`),
   reads the archived copy after the note, may cite it, and is told to answer with the earlier value
-  (`HISTORY_HINT`, added to the question). Whenever the researcher passes two or more notes to the answer, one typed
-  question (`ask/conflict`) reads the passage of each note closest to the question and asks whether the notes
-  disagree; above 0.4 the question gets `CONFLICT_HINT` (after the history hint), asking the answer to report every
-  value and say which note gives which and which source is more recent. `answer_conflicts = false`
-  (`OKF_ANSWER_CONFLICTS`) skips the question and the hint (leaving the answer prompt unchanged). In classic the `jev` checks are absent: code decides alone.
+  (`HISTORY_HINT`, added to the question). Whenever the researcher passes two or more notes to the answer, two typed
+  questions in one request (`ask/conflict`) read the passage of each note closest to the question and ask whether the notes
+  disagree (above 0.4) and whether one tells something that makes the direct answer of another impossible (above 0.3). Either
+  way the question gets a hint (after the history hint), of the kind the two probabilities say: when the first is above the
+  second by more than 0.35 the contrast is open (`OPEN_HINT`: report every account, with who gives it, and declare none right);
+  else a fact rules another out (`EXCLUDED_HINT`: begin with what holds and say from which fact it follows). (With
+  `answer_refute`, below, the kind is weighed otherwise.) With
+  either hint, the sentences of the notes closest to the question are set out by day, with who says them and no verdict, right
+  before the question (in code, when the prompt has room; not for external notes, nor when archived versions are read). When a
+  fact rules another out, the answer is also asked, after the question, to weigh the notes first (`researcher/answer_weigh`), in
+  a section that is not given (not with an answer step of your own, nor when archived versions are read); a reply with nothing but
+  that section is asked once more without the instruction. `answer_conflicts = false` (`OKF_ANSWER_CONFLICTS`) skips the
+  questions and the hints (leaving the answer prompt unchanged).
+  With `answer_refute = true` (`OKF_ANSWER_REFUTE`, off by default, and active only when `answer_conflicts` is on), the answer
+  also tries to refute what the first note states, with one more word-only search. Each note is shown to the classifier with
+  the day and author of its source; of a note made of more
+  sources, the paragraph of each of its latest four raw copies (the latest of each origin) closest to the question, oldest first (its body instead, when it was edited by hand, when it is of more sources and was not generated, or no copy can be read). Where CROW
+  reorders the notes, one request (`ask/together`) takes the place of `retrieve_note`, `ask/conflict` and `ask/refute`: which
+  texts help, whether they disagree, how they stand to each other, and which text makes the statement impossible. It is asked
+  of all the notes the search found. Where it cannot go out (the MCP client's own models, a model whose window is known, one
+  note, reordering off, a `select` step of your own, archived versions to read, a custom answer step or a template that keeps
+  the question in place, notes too long for half of the classifier's `request_chars`), `ask/conflict` and `ask/refute` are asked apart after the notes are chosen, and `ask/conflict` is
+  also asked of a single note made of more sources, so that note can get `OPEN_HINT`. With the option on, which hint the
+  contrast gets is weighed from the two probabilities and from how the notes stand (they can all be true, people give
+  different accounts, a fact rules one out, the thing has changed), so that two people who disagree are not taken for one
+  note ruling out another. Where one request asks and one author wrote all the texts that help, on more than one day, the contrast is open only if
+  different accounts are the likeliest: else the thing has changed when "changed" is the likeliest, and a fact rules one out
+  when it is not. The statement is at most three sentences of the first non-external note that share most words with
+  the question (table headers left out). Set against it are the other notes, those a word-only search for the statement's
+  words adds (no embedder call), and another part of the first note. External notes and superseded notes never refute
+  anything (and external notes are never the statement). When a text scores above the threshold, the contrast is not open and
+  the text is more than one sentence, a second, small request (`ask/refute_sentences`) asks about its sentences one by one,
+  and at most three sentences that decide are quoted (the whole text on an error); with the MCP client's own models each is a
+  request the client answers. Then both notes of the pair are kept among the notes read when they fit, the statement and the
+  text are set side by side before the question, the question gets a firm or careful hint depending on the score, and the
+  answer weighs the notes first (`researcher/answer_weigh`); `EXCLUDED_HINT` is not used then. With no refutation to show (no
+  score above the threshold, no pair to show, archived versions read), the answer is composed for its contrast alone. The two
+  texts, their hint and the weighing go together or not at all (none with a custom answer step or a template that keeps the
+  question in place, when archived versions are read, or when the prompt has no room for the pair). A thing that changed with time is told from a refutation and from a disagreement: when the
+  accounts are not open and "changed" is the likeliest way the notes stand, the `conflict` decision is `changed`. Its hint is
+  `CHANGED_HINT`: a question that asks about a time of its own (a day, a period, before, at first) is answered with what held
+  then, any other with what the latest note tells and with what was before. There is no weighing, and what the notes tell of it is listed by day, with who says each, in at most four
+  times the characters of one text (260 characters a line when the lines are too many for that): the two notes of a refutation and at most two others that differ, from the notes the answer
+  reads, or with no text ruling the statement out the notes whose sentences would be set out. A note made of more sources gives a
+  line for each of at most four of its raw copies (the latest of each origin), the paragraph closest to the question and to
+  what differs; a piece of a judged text is added as the paragraph of a copy that holds half of its words, else as it is with no
+  day, and when a copy cannot be read the paragraph of the note is added with no day. When only one note is read, the decision
+  stays `changed` only with its list: with fewer than two lines (a note of one source that nothing rules out), a copy that cannot
+  be read, no room for the list, or an answer step that cannot show it, the decision is `none` and the prompt is that of
+  `none`. With two notes or more and no list, the hint goes alone. A pair shown as a refutation is also told to weigh the time each text speaks of when "changed" is
+  likelier than "ruled_out".
+  An error of
+  `ask/together` keeps the order of the search and adds no hint. The `refute` decision records the path chosen, its score and
+  the score of each text. With the option on, an answer costs about a quarter more and takes from a quarter to a
+  third longer, and a light model may see contradictions that are not there; turn it on when a wiki often holds indirect facts in other notes
+  that can rule out what a direct note states. In classic mode these checks are absent: code decides alone.
 - **Update arcs (an extension).** When a document is filed, `match` also asks, in the same request, whether it amends, replaces or
   withdraws the notes whose sources it names or that share rare values with it (`classifier/update`, a Noul and a Choice each, at
   most 10 notes). Above 0.6 the code writes `changes` and `changed_by` in the frontmatter of both notes (`checked_on` on the

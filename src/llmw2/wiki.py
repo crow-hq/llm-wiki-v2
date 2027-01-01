@@ -1751,7 +1751,11 @@ class Wiki:
         else:
             raise InputError("`at` is a datetime with a time zone, or a date")
         chars = self.cfg.effective_note_chars  # an entry is read as long as a note may be
-        pending = [(self._pending_hit(p), self._pending_note(p, chars)) for p in self._pending(where)] if self.cfg.mode == "crow" else []
+        waiting = self._pending(where) if self.cfg.mode == "crow" else []
+        pending = [(self._pending_hit(p), self._pending_note(p, chars)) for p in waiting]
+        for p, (_, note) in zip(waiting, pending, strict=True):
+            if p.note:  # filed: the search of the answer may find that note, and the entry is then left out
+                note.frontmatter["filed_in"] = p.note
         # as before: a Researcher whose `ask` takes no `day`, or no `translation`, still answers
         more: dict[str, Any] = {k: v for k, v in (("day", day), ("translation", translation.strip())) if v}
         researcher = self.researcher()
